@@ -95,10 +95,33 @@ struct SyslogIn {
 }
 
 fn on_syslog(raw: &[u8], peer: &str, how: &SyslogIn, spool: &Mutex<Spool>, shared: &Shared) {
+    if let Some(line) = syslog_event(raw, peer, how, shared) {
+        keep(spool, shared, &line);
+    }
+}
+
+/// Pede ao sistema um buffer de recepção grande para uma porta UDP: é ele que segura o que
+/// chega enquanto o coletor trabalha. O sistema dá o que o limite dele deixa; se for pouco, é dito.
+fn roomy(socket: &UdpSocket, what: &str, shared: &Shared) {
+    let sock = socket2::SockRef::from(socket);
+    let _ = sock.set_recv_buffer_size(16 << 20);
+    if sock.recv_buffer_size().is_ok_and(|got| got < 1 << 20) {
+        let _ = sock.set_recv_buffer_size(4 << 20);
+    }
+    if let Ok(got) = sock.recv_buffer_size() {
+        if got < 1 << 20 {
+            (shared.log)(&format!("{what}: the system gives this port a receive buffer of only {} KB; a burst larger than that is lost (on Linux, raise net.core.rmem_max)", got / 1024));
+        }
+    }
+}
+
+/// O evento que uma mensagem de syslog vira, se ela passa pelo teto, pela severidade e pelas
+/// palavras a largar.
+fn syslog_event(raw: &[u8], peer: &str, how: &SyslogIn, shared: &Shared) -> Option<String> {
     shared.stats.received.fetch_add(1, Ordering::Relaxed);
     if how.rate > 0 && !how.limiter.lock().unwrap_or_else(|e| e.into_inner()).allows(peer, how.rate, std::time::Instant::now()) {
         shared.stats.limited.fetch_add(1, Ordering::Relaxed);
-        return;
+        return None;
     }
     let message = syslog::parse(raw);
     let unwanted = !how.drop.is_empty() && {
@@ -107,9 +130,9 @@ fn on_syslog(raw: &[u8], peer: &str, how: &SyslogIn, spool: &Mutex<Spool>, share
     };
     if message.severity > how.min || unwanted {
         shared.stats.filtered.fetch_add(1, Ordering::Relaxed);
-        return;
+        return None;
     }
-    keep(spool, shared, &event::with(&event::syslog(&shared.name, peer, SystemTime::now(), &message), "dup", &event::dup("syslog", peer, raw)));
+    Some(event::with(&event::syslog(&shared.name, peer, SystemTime::now(), &message), "dup", &event::dup("syslog", peer, raw)))
 }
 
 fn connection(mut stream: Conn, peer: String, min: Arc<SyslogIn>, spool: Arc<Mutex<Spool>>, shared: Arc<Shared>) {
@@ -341,16 +364,43 @@ pub fn start(config: &Config, sink: Arc<dyn Sink>, log: Arc<dyn Fn(&str) + Send 
             let socket = UdpSocket::bind(addr)?;
             socket.set_read_timeout(Some(TICK))?;
             running.syslog_udp = Some(socket.local_addr()?);
-            let (spool, shared, min, allow) = (spool.clone(), shared.clone(), min.clone(), config.syslog_allow.clone());
+            roomy(&socket, "syslog", &shared);
+            // Um fio só tira os datagramas da porta, o mais depressa que dá; outro os lê e
+            // os grava na fila, muitos de cada vez. Numa rajada, o que espera fica entre os
+            // dois, e não no buffer do sistema, que é pequeno e larga o que não cabe.
+            let (hand, take) = std::sync::mpsc::sync_channel::<(Vec<u8>, std::net::IpAddr)>(65_536);
+            let (reading, allow) = (shared.clone(), config.syslog_allow.clone());
             running.threads.push(named("syslog-udp").spawn(move || {
                 let mut buffer = vec![0u8; MAX_MESSAGE];
-                while !shared.stop.load(Ordering::Relaxed) {
+                while !reading.stop.load(Ordering::Relaxed) {
                     if let Ok((n, peer)) = socket.recv_from(&mut buffer) {
                         if !allow.allows(peer.ip()) {
-                            shared.stats.denied.fetch_add(1, Ordering::Relaxed);
+                            reading.stats.denied.fetch_add(1, Ordering::Relaxed);
                             continue;
                         }
-                        on_syslog(&buffer[..n], &peer.ip().to_string(), &min, &spool, &shared);
+                        if hand.send((buffer[..n].to_vec(), peer.ip())).is_err() {
+                            return;
+                        }
+                    }
+                }
+            })?);
+            let (spool, shared, min) = (spool.clone(), shared.clone(), min.clone());
+            running.threads.push(named("syslog-queue").spawn(move || {
+                let mut lines: Vec<String> = Vec::with_capacity(512);
+                // Termina quando o fio que lê a porta termina, depois de gravar o que ele deixou.
+                while let Ok(first) = take.recv() {
+                    lines.clear();
+                    let mut next = Some(first);
+                    while let Some((raw, peer)) = next {
+                        if let Some(line) = syslog_event(&raw, &peer.to_string(), &min, &shared) {
+                            lines.push(line);
+                        }
+                        next = if lines.len() < 512 { take.try_recv().ok() } else { None };
+                    }
+                    let kept = spool.lock().unwrap_or_else(|e| e.into_inner()).push_all(&lines);
+                    if let Err(e) = kept {
+                        shared.stats.lost.fetch_add(lines.len() as u64, Ordering::Relaxed);
+                        (shared.log)(&format!("{} events could not be written to the queue: {e}", lines.len()));
                     }
                 }
             })?);
@@ -397,6 +447,7 @@ pub fn start(config: &Config, sink: Arc<dyn Sink>, log: Arc<dyn Fn(&str) + Send 
         if let Some(addr) = input.udp {
             let socket = UdpSocket::bind(addr)?;
             socket.set_read_timeout(Some(TICK))?;
+            roomy(&socket, "snmp", &shared);
             running.snmp_udp = Some(socket.local_addr()?);
             let (spool, shared, names, users) = (spool.clone(), shared.clone(), config.trap_names.clone(), config.snmp_users.clone());
             let (allow, rate, objects) = (config.snmp_allow.clone(), config.snmp_rate, config.objects.clone());

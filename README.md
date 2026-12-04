@@ -127,9 +127,7 @@ collector.key_file = /etc/vigia-coletor.key
 - **TLS na entrada:** com `tls.cert_file` e `tls.key_file`, o syslog é aceito sob TLS em `syslog.tls` (RFC 5425) e o e-mail aceita `STARTTLS`. Com `tls.client_ca_file`, só entra quem mostra um certificado assinado por aquelas autoridades. Não há senha de SMTP nem a porta de TLS direto (465). A chave é RSA, ECDSA ou Ed25519, sem senha. Testado contra o `openssl s_client` e o `smtplib` do Python.
 - **O proxy foi testado com um proxy de mentira, em HTTP.** O túnel para HTTPS e o
   certificado da casa não foram testados contra um proxy ou um servidor de verdade.
-- **UDP não tem garantia.** Medido nesta máquina, em laço local: 50 mil mensagens por
-  segundo, sustentadas, sem perda. Numa rajada de 330 mil por segundo, um terço se perdeu
-  no buffer do sistema antes de o coletor ler.
+- **UDP não tem garantia.** Medido nesta máquina, em laço local, com syslog: 200 mil mensagens por segundo, sustentadas, sem perda, com 10 MB de memória. Numa rajada de 500 mil por segundo, 17% se perderam antes de o coletor ler. O coletor pede ao sistema um buffer de recepção de 16 MB em cada porta UDP; no Linux o sistema só dá o que `net.core.rmem_max` deixa, e o coletor avisa quando recebe menos de 1 MB.
 - Não foi testado contra equipamentos de verdade. O SNMP (v2c e v3) foi testado contra o
   `snmptrap` do net-snmp, e o e-mail contra a biblioteca SMTP do Python; o resto, contra
   pacotes montados nos testes.

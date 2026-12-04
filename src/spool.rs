@@ -78,10 +78,37 @@ impl Spool {
         if self.file.is_none() {
             self.file = Some(OpenOptions::new().create(true).append(true).open(segment_path(&self.dir, self.writing))?);
         }
-        let file = self.file.as_mut().expect("just opened");
-        file.write_all(line.as_bytes())?;
-        file.write_all(b"\n")?;
-        self.written += line.len() as u64 + 1;
+        // A linha e a quebra dela vão ao sistema de uma vez só.
+        let mut whole = Vec::with_capacity(line.len() + 1);
+        whole.extend_from_slice(line.as_bytes());
+        whole.push(b'\n');
+        self.file.as_mut().expect("just opened").write_all(&whole)?;
+        self.written += whole.len() as u64;
+        Ok(())
+    }
+
+    /// Guarda vários eventos de uma vez: uma só ida ao sistema para todos. É o que deixa o
+    /// coletor acompanhar uma rajada.
+    pub fn push_all(&mut self, lines: &[String]) -> io::Result<()> {
+        if lines.is_empty() {
+            return Ok(());
+        }
+        if self.written >= SEGMENT_BYTES {
+            self.file = None;
+            self.writing += 1;
+            self.written = 0;
+            self.trim()?;
+        }
+        if self.file.is_none() {
+            self.file = Some(OpenOptions::new().create(true).append(true).open(segment_path(&self.dir, self.writing))?);
+        }
+        let mut whole = Vec::with_capacity(lines.iter().map(|l| l.len() + 1).sum());
+        for line in lines {
+            whole.extend_from_slice(line.as_bytes());
+            whole.push(b'\n');
+        }
+        self.file.as_mut().expect("just opened").write_all(&whole)?;
+        self.written += whole.len() as u64;
         Ok(())
     }
 
@@ -187,6 +214,26 @@ impl Spool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keeps_many_events_in_one_go_as_it_keeps_them_one_by_one() {
+        let dir = std::env::temp_dir().join(format!("vigia-coletor-spool-many-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut spool = Spool::open(&dir, 64 << 20).unwrap();
+        spool.push("one").unwrap();
+        spool.push_all(&["two".to_string(), "three".to_string()]).unwrap();
+        spool.push_all(&[]).unwrap();
+        spool.push("four").unwrap();
+        let (lines, to) = spool.peek(10, 1 << 20).unwrap();
+        assert_eq!(lines, ["one", "two", "three", "four"]);
+        spool.commit(to).unwrap();
+        // reaberta, continua de onde parou, e o que entra em lote vai para o fim
+        drop(spool);
+        let mut spool = Spool::open(&dir, 64 << 20).unwrap();
+        spool.push_all(&["five".to_string()]).unwrap();
+        assert_eq!(spool.peek(10, 1 << 20).unwrap().0, ["five"]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     fn temp(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("vigia-coletor-{}-{}", name, std::process::id()));
