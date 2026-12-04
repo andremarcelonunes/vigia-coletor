@@ -95,6 +95,8 @@ pub struct Remote {
     /// O que a máquina deixa ser decidido de longe: ler arquivos dela, e rodar comandos nela.
     pub allow_file: bool,
     pub allow_exec: bool,
+    /// E trocar o próprio programa pelo que o vigia oferece.
+    pub allow_update: bool,
 }
 
 impl Config {
@@ -441,15 +443,16 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
     };
     let remote = match own {
         Some(key) => {
-            let (mut allow_file, mut allow_exec) = (false, false);
+            let (mut allow_file, mut allow_exec, mut allow_update) = (false, false, false);
             for what in get("collector.allow").unwrap_or_default().split(',').map(str::trim).filter(|w| !w.is_empty()) {
                 match what {
                     "file" => allow_file = true,
                     "exec" => allow_exec = true,
-                    _ => return Err(Invalid(format!("`collector.allow`: {what:?} is not `file` or `exec`"))),
+                    "update" => allow_update = true,
+                    _ => return Err(Invalid(format!("`collector.allow`: {what:?} is not `file`, `exec` or `update`"))),
                 }
             }
-            Some(Remote { key, every: number("collector.every", 30, 5, 3600)?, allow_file, allow_exec })
+            Some(Remote { key, every: number("collector.every", 30, 5, 3600)?, allow_file, allow_exec, allow_update })
         }
         None => None,
     };
@@ -533,12 +536,12 @@ mod tests {
         assert_eq!((c.files[1].matches.len(), c.files[1].severity.as_str()), (0, "err"));
         // gerido de longe: sem entrada nenhuma, com a chave do coletor valendo para as que vierem
         let m = parse("vigia = https://v\ndir = /q\ncollector.key = vgk_col", &no_files).unwrap();
-        assert_eq!(m.remote, Some(Remote { key: "vgk_col".into(), every: 30, allow_file: false, allow_exec: false }));
+        assert_eq!(m.remote, Some(Remote { key: "vgk_col".into(), every: 30, allow_file: false, allow_exec: false, allow_update: false }));
         assert!(m.syslog.is_none() && m.heartbeat.is_none());
-        let m = parse("vigia = https://v\ndir = /q\ncollector.key = vgk_col\ncollector.every = 10\ncollector.allow = exec, file\nsyslog.udp = 0.0.0.0:514\nsnmp.udp = 0.0.0.0:162\nsnmp.key = other\nheartbeat.every = 30", &no_files).unwrap();
-        assert_eq!(m.remote, Some(Remote { key: "vgk_col".into(), every: 10, allow_file: true, allow_exec: true }));
+        let m = parse("vigia = https://v\ndir = /q\ncollector.key = vgk_col\ncollector.every = 10\ncollector.allow = exec, file, update\nsyslog.udp = 0.0.0.0:514\nsnmp.udp = 0.0.0.0:162\nsnmp.key = other\nheartbeat.every = 30", &no_files).unwrap();
+        assert_eq!(m.remote, Some(Remote { key: "vgk_col".into(), every: 10, allow_file: true, allow_exec: true, allow_update: true }));
         assert_eq!((m.syslog.unwrap().key.as_str(), m.snmp.unwrap().key.as_str(), m.heartbeat.unwrap().key.as_str()), ("vgk_col", "other", "vgk_col"));
-        for (bad, want) in [("collector.every = 10", "need `collector.key`"), ("collector.key = k\ncollector.allow = shell", "is not `file` or `exec`"), ("collector.key = k\ncollector.every = 1", "between 5 and 3600"), ("collector.key = k\ncollector.key_file = /k", "give one of them"), ("collector.key_file = /k", "could not be read")] {
+        for (bad, want) in [("collector.every = 10", "need `collector.key`"), ("collector.key = k\ncollector.allow = shell", "is not `file`, `exec` or `update`"), ("collector.key = k\ncollector.every = 1", "between 5 and 3600"), ("collector.key = k\ncollector.key_file = /k", "give one of them"), ("collector.key_file = /k", "could not be read")] {
             assert!(parse(&format!("vigia = https://v\ndir = /q\n{bad}"), &no_files).unwrap_err().0.contains(want), "{bad}");
         }
         // quem pode mandar, quanto, e o que não se envia

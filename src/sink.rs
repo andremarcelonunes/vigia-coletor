@@ -114,13 +114,31 @@ impl crate::manage::Control for Http {
         match request.send_string(status) {
             Ok(response) => {
                 let version = response.header("X-Vigia-Collector-Version").and_then(|v| v.trim().parse().ok()).ok_or("the answer has no version: is this address vigia's?")?;
+                let program = response.header("X-Vigia-Collector-Program").map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
                 let config = if response.status() == 204 { None } else { Some(response.into_string().map_err(|e| e.to_string())?) };
-                Ok(crate::manage::Told { version, config })
+                Ok(crate::manage::Told { version, config, program })
             }
             Err(ureq::Error::Status(code, response)) => {
                 let said = response.into_string().unwrap_or_default();
                 Err(format!("HTTP {code}: {}", said.trim().chars().take(200).collect::<String>()))
             }
+            Err(other) => Err(other.to_string()),
+        }
+    }
+
+    fn program(&self, name: &str, key: &str, system: &str, arch: &str) -> Result<(Vec<u8>, String), String> {
+        use std::io::Read;
+        let url = format!("{}/collectors/{}/program", self.base, name);
+        let request = self.agent.get(&url).timeout(Duration::from_secs(120)).query("os", system).query("arch", arch).set("Authorization", &format!("Bearer {key}"));
+        match request.call() {
+            Ok(response) => {
+                let sum = response.header("X-Vigia-Collector-Program-Sha256").map(str::to_string).ok_or("the answer does not say the SHA-256 of the program")?;
+                // Um teto: um programa do coletor tem poucos megabytes.
+                let mut bytes = Vec::new();
+                response.into_reader().take(64 << 20).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+                Ok((bytes, sum))
+            }
+            Err(ureq::Error::Status(code, response)) => Err(format!("HTTP {code}: {}", response.into_string().unwrap_or_default().trim().chars().take(200).collect::<String>())),
             Err(other) => Err(other.to_string()),
         }
     }

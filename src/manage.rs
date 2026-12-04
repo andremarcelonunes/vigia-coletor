@@ -16,11 +16,74 @@ use std::sync::Arc;
 pub struct Told {
     pub version: u64,
     pub config: Option<String>,
+    /// A versão do programa que o vigia oferece, se oferece alguma.
+    pub program: Option<String>,
 }
 
 /// A porta por onde o coletor se apresenta.
 pub trait Control: Send + Sync {
     fn sync(&self, name: &str, key: &str, status: &str) -> Result<Told, String>;
+    /// O programa do coletor para este sistema, e o SHA-256 que o vigia diz que ele tem.
+    fn program(&self, name: &str, key: &str, system: &str, arch: &str) -> Result<(Vec<u8>, String), String>;
+}
+
+/// O sistema e a arquitetura desta máquina, como os arquivos de uma versão os nomeiam.
+pub fn platform() -> (&'static str, &'static str) {
+    let arch = match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        other => other,
+    };
+    (std::env::consts::OS, arch)
+}
+
+/// Põe o programa recebido no lugar do que está rodando. Antes de trocar, confere que os
+/// bytes são os que o vigia disse e que o arquivo roda e é a versão pedida: um programa que
+/// não sobe não toma o lugar de um que funciona.
+pub fn replace(exe: &std::path::Path, bytes: &[u8], sum: &str, version: &str) -> Result<(), String> {
+    use sha2::{Digest, Sha256};
+    let got: String = Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect();
+    if !got.eq_ignore_ascii_case(sum.trim()) {
+        return Err(format!("what arrived is not what vigia said it sent (SHA-256 {got})"));
+    }
+    let name = exe.file_name().and_then(|n| n.to_str()).ok_or("the path of the program cannot be read")?;
+    let beside = exe.with_file_name(if cfg!(windows) { format!("{name}.new.exe") } else { format!("{name}.new") });
+    let wrote = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o755);
+        }
+        let mut file = options.open(&beside)?;
+        file.write_all(bytes)?;
+        file.sync_all()
+    })();
+    let undo = |why: String| {
+        let _ = std::fs::remove_file(&beside);
+        Err(why)
+    };
+    if let Err(e) = wrote {
+        return undo(format!("the new program could not be written beside the current one ({}): {e}", beside.display()));
+    }
+    match std::process::Command::new(&beside).arg("--version").stdin(std::process::Stdio::null()).output() {
+        Ok(out) if out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == format!("vigia-coletor {version}") => {}
+        Ok(out) => return undo(format!("the new program does not say it is version {version}: it says {:?}", String::from_utf8_lossy(&out.stdout).trim())),
+        Err(e) => return undo(format!("the new program does not run on this machine: {e}")),
+    }
+    // No Windows o programa em uso não pode ser sobrescrito, mas pode mudar de nome.
+    if cfg!(windows) {
+        let old = exe.with_file_name(format!("{name}.old"));
+        let _ = std::fs::remove_file(&old);
+        if let Err(e) = std::fs::rename(exe, &old) {
+            return undo(format!("the current program could not be moved aside: {e}"));
+        }
+    }
+    if let Err(e) = std::fs::rename(&beside, exe) {
+        return undo(format!("the new program could not take the place of the current one: {e}"));
+    }
+    Ok(())
 }
 
 /// Onde fica guardado o que foi dito por último, para o coletor subir com isso mesmo sem o vigia.
@@ -126,6 +189,13 @@ pub struct Manager {
     said: String,
     /// O que já tinha sido contado antes da última troca de configuração.
     before: [u64; 3],
+    /// Onde está o programa em uso, quando ele pode ser trocado; a versão que rodava quando
+    /// subiu; a que não pôde ser posta no lugar, e por quê; e se já foi trocado.
+    exe: Option<std::path::PathBuf>,
+    running_version: String,
+    failed_program: String,
+    program_error: String,
+    replaced: bool,
 }
 
 impl Manager {
@@ -150,7 +220,19 @@ impl Manager {
             finish(&mut config)?;
         }
         let running = run::start(&config, sink.clone(), log.clone()).map_err(|e| format!("could not start: {e}"))?;
-        Ok(Manager { local: local.to_string(), read, sink, control, log, config, running: Some(running), applied, failed: 0, error: String::new(), said: String::new(), before: [0; 3] })
+        Ok(Manager { local: local.to_string(), read, sink, control, log, config, running: Some(running), applied, failed: 0, error: String::new(), said: String::new(), before: [0; 3], exe: None, running_version: env!("CARGO_PKG_VERSION").to_string(), failed_program: String::new(), program_error: String::new(), replaced: false })
+    }
+
+    /// Diz onde está o programa em uso, para ele poder ser trocado quando o vigia oferecer
+    /// outro e a máquina deixar. `version` é a que este programa diz ter.
+    pub fn updates(&mut self, exe: std::path::PathBuf, version: &str) {
+        self.exe = Some(exe);
+        self.running_version = version.to_string();
+    }
+
+    /// O programa foi trocado: quem o roda deve subir de novo, para passar ao novo.
+    pub fn replaced(&self) -> bool {
+        self.replaced
     }
 
     pub fn config(&self) -> &Config {
@@ -188,8 +270,9 @@ impl Manager {
         let [received, sent, dropped, queued] = self.counted();
         let mut o = Object::new();
         o.str("app_version", env!("CARGO_PKG_VERSION")).uint("applied", self.applied);
-        if !self.error.is_empty() {
-            o.str("error", &self.error);
+        let error = [self.error.as_str(), self.program_error.as_str()].iter().filter(|e| !e.is_empty()).copied().collect::<Vec<_>>().join("; ");
+        if !error.is_empty() {
+            o.str("error", &error);
         }
         o.uint("received", received).uint("sent", sent).uint("dropped", dropped).uint("queued_bytes", queued);
         o.finish()
@@ -214,6 +297,7 @@ impl Manager {
             (self.log)("reporting in to vigia again");
             self.said.clear();
         }
+        self.update(told.program.as_deref(), &remote);
         let Some(text) = told.config else { return };
         if told.version == self.applied || told.version == self.failed {
             return;
@@ -227,6 +311,29 @@ impl Manager {
                 self.failed = told.version;
                 self.error = format!("version {}: {e}", told.version);
                 (self.log)(&format!("what was told from afar was not applied; going on as before. {}", self.error));
+            }
+        }
+    }
+
+    /// Troca o programa pelo que o vigia oferece, se oferece outro, a máquina deixa, e ainda
+    /// não se tentou esse. Uma tentativa que falha é dita ao vigia e não se repete.
+    fn update(&mut self, offered: Option<&str>, remote: &Remote) {
+        let (Some(offered), Some(exe)) = (offered, self.exe.clone()) else { return };
+        if !remote.allow_update || self.replaced || offered == self.running_version || offered == self.failed_program {
+            return;
+        }
+        let (system, arch) = platform();
+        let done = self.control.program(&self.config.name, &remote.key, system, arch).and_then(|(bytes, sum)| replace(&exe, &bytes, &sum, offered));
+        match done {
+            Ok(()) => {
+                self.replaced = true;
+                self.program_error.clear();
+                (self.log)(&format!("the program was replaced by version {offered}; starting again to run it"));
+            }
+            Err(e) => {
+                self.failed_program = offered.to_string();
+                self.program_error = format!("program {offered}: {e}");
+                (self.log)(&format!("the program was not updated; going on with this one. {}", self.program_error));
             }
         }
     }
@@ -274,7 +381,7 @@ mod tests {
     use super::*;
 
     fn remote(allow_file: bool, allow_exec: bool) -> Remote {
-        Remote { key: "k".into(), every: 30, allow_file, allow_exec }
+        Remote { key: "k".into(), every: 30, allow_file, allow_exec, allow_update: false }
     }
 
     #[test]

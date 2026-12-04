@@ -1,6 +1,6 @@
 [package]
 name = "vigia-coletor"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2021"
 description = "Coletor do vigia: recebe syslog e traps SNMP na rede do cliente e os envia ao vigia por HTTPS"
 license = "UNLICENSED"

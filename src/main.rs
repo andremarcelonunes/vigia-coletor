@@ -67,7 +67,7 @@ fn listening(manager: &manage::Manager) {
 
 /// Fica no ar até `stop` virar verdade. De minuto em minuto, uma linha com o que se passou;
 /// e, gerido de longe, apresenta-se ao vigia de tempos em tempos.
-fn serve(ready: Ready, stop: &AtomicBool) -> Result<(), String> {
+fn serve(ready: Ready, stop: &AtomicBool) -> Result<bool, String> {
     let Ready { text, config, http, .. } = ready;
     if let Some(path) = &config.log {
         let file = std::fs::OpenOptions::new().create(true).append(true).open(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -75,6 +75,10 @@ fn serve(ready: Ready, stop: &AtomicBool) -> Result<(), String> {
     }
     let http = Arc::new(http);
     let mut manager = manage::Manager::start(&text, Box::new(read_file), http.clone(), http, Arc::new(log))?;
+    // Onde este programa está, para poder ser trocado pelo que o vigia oferecer.
+    if let Ok(exe) = std::env::current_exe() {
+        manager.updates(exe, env!("CARGO_PKG_VERSION"));
+    }
     listening(&manager);
     log(&format!("vigia-coletor {} sending to {} as \"{}\"", env!("CARGO_PKG_VERSION"), config.vigia, config.name));
     let every = config.remote.as_ref().map(|r| Duration::from_secs(r.every));
@@ -91,6 +95,10 @@ fn serve(ready: Ready, stop: &AtomicBool) -> Result<(), String> {
                 manager.sync();
                 if manager.applied() != before {
                     listening(&manager);
+                }
+                if manager.replaced() {
+                    manager.stop();
+                    return Ok(true);
                 }
             }
         }
@@ -118,7 +126,31 @@ fn serve(ready: Ready, stop: &AtomicBool) -> Result<(), String> {
     }
     log("stopping");
     manager.stop();
-    Ok(())
+    Ok(false)
+}
+
+/// Sobe de novo, agora com o programa novo no lugar do antigo.
+fn start_again() -> ! {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let exe = std::env::current_exe().unwrap_or_else(|_| "vigia-coletor".into());
+    #[cfg(unix)]
+    {
+        // No mesmo processo: quem o vigia (o systemd, um contêiner) não vê ninguém sair.
+        use std::os::unix::process::CommandExt;
+        let failed = std::process::Command::new(&exe).args(&args).exec();
+        log(&format!("the new program could not be started: {failed}"));
+        std::process::exit(1);
+    }
+    #[cfg(not(unix))]
+    {
+        match std::process::Command::new(&exe).args(&args).spawn() {
+            Ok(_) => std::process::exit(0),
+            Err(e) => {
+                log(&format!("the new program could not be started: {e}"));
+                std::process::exit(1);
+            }
+        }
+    }
 }
 
 /// O coletor como serviço do Windows: apresenta-se ao sistema, fica no ar, e para quando o
@@ -171,6 +203,11 @@ mod service {
         if let Err(e) = &outcome {
             log(&format!("vigia-coletor: {e}"));
         }
+        // O programa foi trocado: sair sem se despedir faz o Windows subir o serviço de novo,
+        // como o instalador o configurou, já com o programa novo.
+        if matches!(outcome, Ok(true)) {
+            std::process::exit(1);
+        }
         let _ = handle.set_service_status(status(ServiceState::Stopped, if outcome.is_ok() { 0 } else { 1 }));
     }
 }
@@ -220,7 +257,8 @@ fn main() {
     if check {
         println!("a configuração está certa: envia a {} como \"{}\"", ready.config.vigia, ready.config.name);
         if let Some(remote) = &ready.config.remote {
-            println!("gerido pelo vigia: apresenta-se a cada {} s; de longe {} mandar ler arquivos e {} mandar rodar comandos", remote.every, if remote.allow_file { "pode" } else { "não pode" }, if remote.allow_exec { "pode" } else { "não pode" });
+            let may = |yes: bool| if yes { "pode" } else { "não pode" };
+            println!("gerido pelo vigia: apresenta-se a cada {} s; de longe {} mandar ler arquivos, {} mandar rodar comandos e {} trocar o programa", remote.every, may(remote.allow_file), may(remote.allow_exec), may(remote.allow_update));
         }
         if let Some((files, found, added)) = ready.from_mibs {
             println!("MIBs: {files} arquivos lidos, {found} notificações, {added} nomes acrescentados, {} variáveis com nome", ready.config.objects.len());
@@ -228,7 +266,9 @@ fn main() {
         return;
     }
     // Como programa comum, fica no ar até ser morto: o que está na fila fica no disco.
-    if let Err(e) = serve(ready, &AtomicBool::new(false)) {
-        fail(e);
+    match serve(ready, &AtomicBool::new(false)) {
+        Ok(true) => start_again(),
+        Ok(false) => {}
+        Err(e) => fail(e),
     }
 }
