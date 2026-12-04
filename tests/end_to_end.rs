@@ -384,8 +384,10 @@ fn snmptrap(args: &[&str], to: std::net::SocketAddr) -> bool {
 
 #[test]
 fn traps_from_a_real_sender_are_read_in_every_version() {
-    if std::process::Command::new("snmptrap").arg("-V").output().is_err() {
-        eprintln!("skipped: no snmptrap (net-snmp) on this machine");
+    // O Windows tem um snmptrap.exe próprio, que é outro programa: só serve o do net-snmp.
+    let version = std::process::Command::new("snmptrap").arg("-V").output().map(|o| format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))).unwrap_or_default();
+    if !version.contains("NET-SNMP") {
+        eprintln!("skipped: no snmptrap of net-snmp on this machine");
         return;
     }
     use vigia_coletor::usm::{Auth, Privacy, User};
