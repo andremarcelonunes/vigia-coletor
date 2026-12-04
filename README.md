@@ -50,6 +50,9 @@ em minuto o coletor escreve uma linha com o que recebeu, enviou, filtrou e tem n
 | Syslog e e-mail sob TLS | Com o certificado do coletor: syslog em `syslog.tls` e `STARTTLS` no e-mail |
 | Sinal de vida | A cada minuto diz ao vigia que está no ar, com os contadores; se faltar, o vigia avisa |
 
+O que isso dá para capturar na prática, em cada setor (bancos, telecom, varejo, saúde,
+indústria, energia, data centers), e o que fica de fora: [docs/cobertura.md](docs/cobertura.md).
+
 Sai por HTTPS, por um proxy HTTP (`proxy`) se preciso, e aceita o certificado de uma
 autoridade da casa (`ca_file`), além das públicas.
 
