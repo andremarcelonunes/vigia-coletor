@@ -46,7 +46,8 @@ jobs:
           bin=target/${{ matrix.target }}/release/vigia-coletor
           [ -f "$bin.exe" ] && bin="$bin.exe"
           cp "$bin" "${{ matrix.name }}"
-          shasum -a 256 "${{ matrix.name }}" > "${{ matrix.name }}.sha256"
+          # sha256sum existe no Linux e no Windows; no macOS, é shasum.
+          if command -v sha256sum >/dev/null; then sha256sum "${{ matrix.name }}"; else shasum -a 256 "${{ matrix.name }}"; fi > "${{ matrix.name }}.sha256"
       - uses: softprops/action-gh-release@v2
         with:
           files: |

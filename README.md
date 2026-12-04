@@ -4,7 +4,7 @@ Recebe **syslog**, **traps SNMP**, **e-mail** e **linhas de arquivos de log** na
 e os envia ao vigia por HTTPS. É para o que não sabe fazer um pedido HTTP: roteador, switch,
 firewall, nobreak, storage, e a ferramenta que só avisa por e-mail.
 
-Um binário só, de 1,4 MB, sem dependências para instalar. Em repouso usa cerca de 2,5 MB
+Um binário só, de 1,3 MB, sem dependências para instalar. Em repouso usa cerca de 2,5 MB
 de memória. Só faz conexões de saída: não é preciso abrir porta no firewall para o vigia
 chegar à rede do cliente.
 
