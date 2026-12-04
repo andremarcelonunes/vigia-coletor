@@ -443,3 +443,26 @@ fn traps_from_a_real_sender_are_read_in_every_version() {
     running.stop();
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn the_output_of_a_command_becomes_events() {
+    let (url, vigia) = vigia();
+    let dir = temp("exec");
+    let mut cfg = Config::bare(&url, &dir);
+    cfg.name = "teste".into();
+    // Um comando que escreve três linhas e fica no ar, como um que acompanha um log.
+    let command = if cfg!(windows) { r#"echo {"id": 7036, "message": "service stopped"}& echo plain failed line& echo noise& ping -n 600 127.0.0.1 > nul"# } else { r#"echo '{"id": 7036, "message": "service stopped"}'; echo 'plain failed line'; echo noise; sleep 600"# };
+    cfg.execs = vec![vigia_coletor::config::ExecInput { name: "eventos".into(), command: command.into(), matches: vec!["stopped".into(), "FAILED".into()], severity: "warning".into(), source: "comando".into(), key: "vgk_exec".into() }];
+    let started = Instant::now();
+    let running = run::start(&cfg, http(&url), Arc::new(|_: &str| {})).unwrap();
+    eventually("the two lines that matter", || lines(&vigia, "/in/comando").len() == 2);
+    let got = lines(&vigia, "/in/comando");
+    assert!(got[0].contains(r#""command":"eventos""#) && got[0].contains(r#""data":{"id": 7036, "message": "service stopped"}"#) && got[0].contains(r#""match":"stopped""#), "{}", got[0]);
+    assert!(got[1].contains(r#""line":"plain failed line""#) && got[1].contains(r#""severity":"warning""#), "{}", got[1]);
+    assert_eq!(vigia.lock().unwrap().got[0].1, "Bearer vgk_exec");
+    assert_eq!(running.stats.filtered.load(Ordering::Relaxed), 1);
+    // Parar o coletor mata o comando: não espera os dez minutos dele.
+    running.stop();
+    assert!(started.elapsed() < Duration::from_secs(60), "stopping waited for the command");
+    std::fs::remove_dir_all(dir).unwrap();
+}

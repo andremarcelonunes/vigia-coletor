@@ -80,6 +80,23 @@ pub fn file(collector: &str, path: &str, line: &str, matched: &str, severity: &s
     o.finish()
 }
 
+/// Uma linha escrita por um comando, como vai para o vigia. Se a linha é um objeto JSON, vai
+/// inteira em `data`, para a fonte ler os campos dela; senão, vai como texto.
+pub fn exec(collector: &str, name: &str, line: &str, matched: &str, severity: &str, received: SystemTime) -> String {
+    let mut o = Object::new();
+    o.str("kind", "exec").str("collector", collector).str("command", name).str("severity", severity);
+    if !matched.is_empty() {
+        o.str("match", matched);
+    }
+    if crate::json::is_object(line) {
+        o.raw("data", line.trim());
+    } else {
+        o.str("line", line);
+    }
+    o.str("ts", &rfc3339(received));
+    o.finish()
+}
+
 /// O sinal de vida do coletor: que está no ar, e como vai.
 #[allow(clippy::too_many_arguments)]
 pub fn heartbeat(collector: &str, version: &str, received: u64, sent: u64, refused: u64, lost: u64, dropped: u64, queued_bytes: u64, at: SystemTime) -> String {
@@ -197,6 +214,15 @@ mod tests {
             r#"{"kind":"file","collector":"dc-sp","path":"/var/log/app.log","severity":"err","match":"ERROR","line":"2026 ERROR \"disk\"","ts":"1970-01-01T00:00:00.000Z"}"#
         );
         assert!(!file("c", "/a", "l", "", "err", at(0, 0)).contains("match"));
+        // a saída de um comando: um objeto JSON vai inteiro, o resto vai como texto
+        assert_eq!(
+            exec("dc-sp", "eventos", r#" {"id": 7036, "message": "parou"} "#, "", "err", at(0, 0)),
+            r#"{"kind":"exec","collector":"dc-sp","command":"eventos","severity":"err","data":{"id": 7036, "message": "parou"},"ts":"1970-01-01T00:00:00.000Z"}"#
+        );
+        assert_eq!(
+            exec("dc-sp", "journal", "{not json", "", "warning", at(0, 0)),
+            r#"{"kind":"exec","collector":"dc-sp","command":"journal","severity":"warning","line":"{not json","ts":"1970-01-01T00:00:00.000Z"}"#
+        );
         assert_eq!(
             heartbeat("dc-sp", "0.2.0", 10, 9, 0, 0, 1, 2048, at(0, 0)),
             r#"{"type":"collector_heartbeat","collector":"dc-sp","version":"0.2.0","received":10,"sent":9,"refused":0,"lost":0,"dropped":1,"queued_bytes":2048,"ts":"1970-01-01T00:00:00.000Z"}"#

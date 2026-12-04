@@ -44,6 +44,28 @@ jobs:
           if (-not (Select-String -Path "$dir\coletor.log" -Pattern "stopping" -Quiet)) { throw "o serviço não parou com ordem" }
           $fila = Get-ChildItem "$dir\fila\syslog\*.q" | Get-Content -Raw
           if ($fila -notmatch "from the service test") { throw "a mensagem não chegou à fila" }
+      # E o log de eventos do Windows: um evento de erro criado agora tem de chegar à fila.
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $dir = "$env:RUNNER_TEMP\eventos"
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $script = (Resolve-Path .\packaging\eventos-windows.ps1).Path
+          $linhas = "vigia = http://127.0.0.1:9", "name = ci", "dir = $dir\fila", "exec.1.name = eventos", "exec.1.source = windows", "exec.1.key = k",
+            "exec.1.command = powershell -NoProfile -ExecutionPolicy Bypass -File `"$script`" -Every 2"
+          [IO.File]::WriteAllLines("$dir\coletor.conf", $linhas)
+          $p = Start-Process -FilePath .\target\release\vigia-coletor.exe -ArgumentList "--config", "$dir\coletor.conf" -PassThru -WindowStyle Hidden
+          Start-Sleep -Seconds 6
+          eventcreate /T ERROR /ID 999 /L APPLICATION /SO vigia-teste /D "from the event log test" | Out-Null
+          $achou = $false
+          foreach ($i in 1..20) {
+            Start-Sleep -Seconds 2
+            $fila = Get-ChildItem "$dir\fila\exec-eventos\*.q" -ErrorAction SilentlyContinue | Get-Content -Raw
+            if ($fila -match "from the event log test") { $achou = $true; break }
+          }
+          Stop-Process -Id $p.Id -Force
+          if (-not $achou) { Write-Output $fila; throw "o evento do Windows não chegou à fila" }
+          ($fila -split "`n" | Select-String "from the event log test" | Select-Object -First 1).Line
 
   binaries:
     if: startsWith(github.ref, 'refs/tags/v')

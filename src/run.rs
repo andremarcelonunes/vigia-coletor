@@ -397,6 +397,83 @@ pub fn start(config: &Config, sink: Arc<dyn Sink>, log: Arc<dyn Fn(&str) + Send 
         running.threads.push(named("file-out").spawn(move || deliver(input, spool, sink, shared))?);
     }
 
+    // Cada comando roda em seu processo, e cada linha que ele escreve vira um evento. Se o
+    // comando termina, é rodado de novo depois de uma pausa: um script que cai não some.
+    for exec in &config.execs {
+        let spool = Arc::new(Mutex::new(Spool::open(&config.dir.join(format!("exec-{}", exec.name)), config.queue_bytes)?));
+        running.spools.push(spool.clone());
+        let (input, out, shared_in) = (exec.clone(), spool.clone(), shared.clone());
+        running.threads.push(named("exec").spawn(move || {
+            use std::io::BufRead;
+            use std::process::{Command, Stdio};
+            let mut said = false;
+            while !shared_in.stop.load(Ordering::Relaxed) {
+                let mut command = if cfg!(windows) { Command::new("cmd") } else { Command::new("sh") };
+                command.arg(if cfg!(windows) { "/C" } else { "-c" }).arg(&input.command).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+                // Num grupo só dele: parar o coletor encerra o comando e tudo o que ele lançou.
+                #[cfg(unix)]
+                {
+                    use std::os::unix::process::CommandExt;
+                    command.process_group(0);
+                }
+                match command.spawn() {
+                    Ok(mut child) => {
+                        said = false;
+                        let lines = std::io::BufReader::new(child.stdout.take().expect("piped"));
+                        // Quem lê a saída fica preso até a próxima linha: outro fio mata o processo quando o coletor para.
+                        let (id, stop) = (child.id(), shared_in.stop.clone());
+                        let done = Arc::new(AtomicBool::new(false));
+                        let finished = done.clone();
+                        let watcher = thread::spawn(move || {
+                            while !stop.load(Ordering::Relaxed) && !finished.load(Ordering::Relaxed) {
+                                thread::sleep(TICK);
+                            }
+                            if !finished.load(Ordering::Relaxed) {
+                                // O grupo inteiro (ou a árvore, no Windows): o filho de um shell segura a saída aberta.
+                                let _ = if cfg!(windows) {
+                                    Command::new("taskkill").args(["/F", "/T", "/PID", &id.to_string()]).stdout(Stdio::null()).stderr(Stdio::null()).status()
+                                } else {
+                                    Command::new("kill").args(["-TERM", "--", &format!("-{id}")]).stderr(Stdio::null()).status()
+                                };
+                            }
+                        });
+                        for line in lines.split(b'\n') {
+                            let Ok(line) = line else { break };
+                            let line = String::from_utf8_lossy(&line);
+                            let line = line.trim_end_matches('\r');
+                            if line.trim().is_empty() || line.len() > MAX_MESSAGE {
+                                continue;
+                            }
+                            shared_in.stats.received.fetch_add(1, Ordering::Relaxed);
+                            match tail::matches(line, &input.matches) {
+                                Some(word) => keep(&out, &shared_in, &event::exec(&shared_in.name, &input.name, line, word, &input.severity, SystemTime::now())),
+                                None => {
+                                    shared_in.stats.filtered.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                        }
+                        done.store(true, Ordering::Relaxed);
+                        let _ = child.wait();
+                        let _ = watcher.join();
+                    }
+                    Err(e) if !said => {
+                        said = true;
+                        (shared_in.log)(&format!("the command {:?} could not be run: {e}", input.name));
+                    }
+                    Err(_) => {}
+                }
+                // Antes de rodar de novo, uma pausa: um comando que cai sem parar não gira o processador.
+                let until = std::time::Instant::now() + Duration::from_secs(5);
+                while std::time::Instant::now() < until && !shared_in.stop.load(Ordering::Relaxed) {
+                    thread::sleep(TICK);
+                }
+            }
+        })?);
+        let lane = Input { udp: None, tcp: None, source: exec.source.clone(), key: exec.key.clone() };
+        let (sink, shared) = (sink.clone(), shared.clone());
+        running.threads.push(named("exec-out").spawn(move || deliver(lane, spool, sink, shared))?);
+    }
+
     // O sinal de vida não passa pela fila: um sinal de vida de ontem não diz nada de hoje.
     if let Some(input) = &config.heartbeat {
         let (input, sink, shared, every, spools) = (input.clone(), sink.clone(), shared.clone(), Duration::from_secs(config.heartbeat_secs), running.spools.clone());

@@ -44,6 +44,7 @@ em minuto o coletor escreve uma linha com o que recebeu, enviou, filtrou e tem n
 | Traps SNMP | v1, v2c e **v3** (com autenticação MD5, SHA-1 e SHA-2, e cifra DES e AES), e INFORM v1/v2c (respondido). As notificações padrão (`linkDown`, `linkUp`, `coldStart`...) vão com nome, e `linkUp` vai como a volta de `linkDown`. As de fabricante ganham nome pelas MIBs de um diretório (`snmp.mibs_dir`) ou por um arquivo seu (`snmp.names_file`) |
 | E-mail (SMTP) | Recebe a mensagem de quem só avisa por e-mail, lê assunto e corpo (texto, base64, quoted-printable, partes) e tira do assunto se é a ida ou a volta |
 | Arquivos de log | Acompanha arquivos, segue a rotação, retoma de onde parou, e envia só as linhas com as palavras pedidas |
+| Saída de um comando | Roda um comando e transforma cada linha que ele escreve num evento: é como entram o **log de eventos do Windows** (`packaging/eventos-windows.ps1`), o **journal do systemd** (`journalctl -f -o json`) e um script seu que busca numa ferramenta sem webhook |
 | Sinal de vida | A cada minuto diz ao vigia que está no ar, com os contadores; se faltar, o vigia avisa |
 
 Sai por HTTPS, por um proxy HTTP (`proxy`) se preciso, e aceita o certificado de uma
@@ -54,8 +55,9 @@ autoridade da casa (`ca_file`), além das públicas.
 - **Linux:** `packaging/vigia-coletor.service` é a unidade do systemd, com o usuário próprio
   e só a permissão de abrir portas baixas.
 - **Docker:** `packaging/Dockerfile` gera uma imagem só com o binário.
-- **Windows:** o binário roda, mas ainda não se registra como serviço do Windows; por ora,
-  use o Agendador de Tarefas ou um invólucro de serviço.
+- **Windows:** `packaging/instalar-windows.ps1` instala o coletor como serviço do sistema
+  (`--service`), com reinício automático; a rotina de build o instala, roda e para num
+  Windows de verdade a cada mudança.
 
 ## Limites
 
@@ -66,8 +68,8 @@ autoridade da casa (`ca_file`), além das públicas.
 - **SNMP v3 não protege contra repetição**: numa trap quem manda é a autoridade do relógio, e o coletor não tem como conferi-lo. Uma trap capturada na rede pode ser reenviada.
 - **AES-192 e AES-256 só com SHA-224 ou maior.** As extensões que esticam a chave de um resumo curto não são padrão e não foram feitas.
 - **A leitura de MIBs é parcial.** Com `snmp.mibs_dir`, o coletor tira dos arquivos de MIB o nome e o lugar de cada notificação. Não é um compilador: não lê tipos nem descrições. Se a ida ou a volta é adivinhada pelo nome (`...Down`/`...Up`, `...Failed`/`...Ok`); onde o palpite erra, o arquivo de nomes (`snmp.names_file`) corrige.
-- **Log de eventos do Windows não é lido**, nem o journal do systemd: só arquivos de texto.
-- **Não busca nada por conta própria** em ferramentas sem webhook (vCenter, SCOM).
+- **O log de eventos do Windows e o journal entram por um comando**, não pela API do sistema: o coletor roda um script (ou o `journalctl`) e lê a saída. Funciona, mas depende do PowerShell ou do `journalctl` na máquina, e o script do Windows consulta o log a cada poucos segundos, em vez de ser avisado.
+- **Para buscar numa ferramenta sem webhook** (vCenter, SCOM) é preciso escrever o script que busca: o coletor só roda o comando e lê a saída.
 - **Syslog sobre TLS e SMTP com TLS ou senha não são aceitos na entrada.** O coletor fica na
   rede de quem manda.
 - **O proxy foi testado com um proxy de mentira, em HTTP.** O túnel para HTTPS e o

@@ -40,6 +40,8 @@ pub struct Config {
     /// Arquivos de log a acompanhar, e a fonte para onde vão.
     pub file: Option<Input>,
     pub files: Vec<FileInput>,
+    /// Comandos cuja saída vira evento, linha a linha.
+    pub execs: Vec<ExecInput>,
     /// Sinal de vida: a fonte de fatos que o recebe, e de quanto em quanto tempo.
     pub heartbeat: Option<Input>,
     pub heartbeat_secs: u64,
@@ -71,6 +73,7 @@ impl Config {
             email_problem: ["problem", "problema", "alert", "firing", "critical"].map(String::from).to_vec(),
             file: None,
             files: Vec::new(),
+            execs: Vec::new(),
             heartbeat: None,
             heartbeat_secs: 60,
             proxy: None,
@@ -102,6 +105,19 @@ impl Config {
         }
         added
     }
+}
+
+/// Um comando que o coletor roda e cuja saída acompanha: o log de eventos do Windows, o
+/// journal do systemd, ou um script que busca numa ferramenta sem webhook.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecInput {
+    /// O nome dele nos eventos, e na fila em disco.
+    pub name: String,
+    pub command: String,
+    pub matches: Vec<String>,
+    pub severity: String,
+    pub source: String,
+    pub key: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -168,7 +184,8 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
         let numbered = key.strip_prefix("file.").and_then(|r| r.split_once('.')).is_some_and(|(n, f)| n.parse::<u32>().is_ok() && matches!(f, "path" | "match" | "severity"));
         // E os usuários de SNMP v3: snmp.v3.1.user, .auth, .auth_password, .priv, .priv_password (ou *_password_file).
         let user = key.strip_prefix("snmp.v3.").and_then(|r| r.split_once('.')).is_some_and(|(n, f)| n.parse::<u32>().is_ok() && matches!(f, "user" | "auth" | "auth_password" | "auth_password_file" | "priv" | "priv_password" | "priv_password_file"));
-        if !KNOWN.contains(&key) && !numbered && !user {
+        let exec = key.strip_prefix("exec.").and_then(|r| r.split_once('.')).is_some_and(|(n, f)| n.parse::<u32>().is_ok() && matches!(f, "command" | "name" | "match" | "severity" | "source" | "key" | "key_file"));
+        if !KNOWN.contains(&key) && !numbered && !user && !exec {
             return Err(Invalid(format!("line {}: `{key}` is not a setting of the collector", n + 1)));
         }
         if seen.insert(key.to_string(), value.to_string()).is_some() {
@@ -230,7 +247,23 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
         let key = key_of("file")?.ok_or_else(|| Invalid("`file.key` is required: the key of the source in vigia".into()))?;
         Some(Input { udp: None, tcp: None, source: source_of("file", "arquivo")?, key })
     };
-    if syslog.is_none() && snmp.is_none() && email.is_none() && file.is_none() {
+    let mut execs = Vec::new();
+    let mut numbers: Vec<u32> = seen.keys().filter_map(|k| k.strip_prefix("exec.")?.split_once('.')?.0.parse().ok()).collect();
+    numbers.sort_unstable();
+    numbers.dedup();
+    for n in numbers {
+        let prefix = format!("exec.{n}");
+        let command = get(&format!("{prefix}.command")).ok_or_else(|| Invalid(format!("`{prefix}.command` is required: the command to run")))?;
+        let name = get(&format!("{prefix}.name")).unwrap_or_else(|| format!("exec-{n}"));
+        if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+            return Err(Invalid(format!("`{prefix}.name`: {name:?} has only letters, digits, - and _")));
+        }
+        let severity = get(&format!("{prefix}.severity")).unwrap_or_else(|| "err".into());
+        let severity = SEVERITIES[severity_number(&severity).ok_or_else(|| Invalid(format!("`{prefix}.severity`: {severity:?} is not a severity")))? as usize].to_string();
+        let key = key_of(&prefix)?.ok_or_else(|| Invalid(format!("`{prefix}.key` is required: the key of the source in vigia")))?;
+        execs.push(ExecInput { name, command, matches: get(&format!("{prefix}.match")).map(|m| m.split(',').map(|w| w.trim().to_string()).filter(|w| !w.is_empty()).collect()).unwrap_or_default(), severity, source: source_of(&prefix, "comando")?, key });
+    }
+    if syslog.is_none() && snmp.is_none() && email.is_none() && file.is_none() && execs.is_empty() {
         return Err(Invalid("nothing to listen to: set `syslog.udp`, `syslog.tcp`, `snmp.udp`, `email.smtp` or `file.1.path`".into()));
     }
     let mut snmp_users = Vec::new();
@@ -319,6 +352,7 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
         email_problem: words("email.problem_words", "problem,problema,alert,alerta,firing,critical,crítico,warning,triggered"),
         file,
         files,
+        execs,
         heartbeat,
         heartbeat_secs: number("heartbeat.every", 60, 5, 3600)?,
         proxy,
@@ -369,6 +403,9 @@ mod tests {
         assert_eq!((c.file.unwrap().source.as_str(), c.files.len()), ("arquivo", 2));
         assert_eq!((c.files[0].path.to_str(), c.files[0].matches.clone(), c.files[0].severity.as_str()), (Some("/var/log/a.log"), vec!["ERROR".to_string(), "fatal".to_string()], "crit"));
         assert_eq!((c.files[1].matches.len(), c.files[1].severity.as_str()), (0, "err"));
+        // um comando basta como entrada
+        let e = parse("vigia = https://v\ndir = /q\nexec.2.command = journalctl -f -o json -p warning\nexec.2.name = journal\nexec.2.source = journald\nexec.2.key = kj\nexec.2.match = failed\nexec.2.severity = warning", &no_files).unwrap();
+        assert_eq!(e.execs, vec![ExecInput { name: "journal".into(), command: "journalctl -f -o json -p warning".into(), matches: vec!["failed".into()], severity: "warning".into(), source: "journald".into(), key: "kj".into() }]);
         let h = c.heartbeat.unwrap();
         assert_eq!((h.source.as_str(), h.key.as_str(), c.heartbeat_secs), ("coletor", "kh", 30));
         assert_eq!(c.trap_names.len(), 3);
@@ -430,6 +467,9 @@ mod tests {
             (&format!("{base}file.1.path = /var/log/a.log"), "`file.key` is required"),
             (&format!("{base}file.1.path = /a\nfile.key = k\nfile.1.severity = loud"), "is not a severity"),
             (&format!("{base}file.x.path = /a"), "is not a setting"),
+            (&format!("{base}exec.1.key = k"), "`exec.1.command` is required"),
+            (&format!("{base}exec.1.command = journalctl -f"), "`exec.1.key` is required"),
+            (&format!("{base}exec.1.command = x\nexec.1.key = k\nexec.1.name = a b"), "only letters"),
             (&format!("{base}snmp.udp = 0.0.0.0:162\nsnmp.key = k\nsnmp.names_file = /nope"), "could not be read"),
             (&format!("{base}snmp.udp = 0.0.0.0:162\nsnmp.key = k\nproxy = socks5://p"), "starting with http://"),
             (&format!("{base}snmp.udp = 0.0.0.0:162\nsnmp.key = k\nheartbeat.key = h\nheartbeat.every = 1"), "between 5 and 3600"),
