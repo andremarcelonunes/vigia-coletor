@@ -301,10 +301,12 @@ END
     #[test]
     fn reads_the_real_mibs_of_this_machine() {
         let dir = std::path::Path::new("/usr/share/snmp/mibs");
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            eprintln!("skipped: no MIBs in /usr/share/snmp/mibs");
+        // Algumas distribuições têm o diretório quase vazio, sem as MIBs das RFCs.
+        if !dir.join("IF-MIB.txt").exists() || !dir.join("SNMPv2-MIB.txt").exists() {
+            eprintln!("skipped: the standard MIBs are not in /usr/share/snmp/mibs");
             return;
-        };
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
         let texts: Vec<String> = entries.flatten().filter_map(|e| std::fs::read(e.path()).ok()).map(|b| String::from_utf8_lossy(&b).into_owned()).collect();
         let got = notifications(&texts);
         let oid_of = |name: &str| got.iter().find(|n| n.name == name).map(|n| n.oid.as_str());
