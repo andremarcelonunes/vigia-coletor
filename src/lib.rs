@@ -1,0 +1,13 @@
+//! O coletor do vigia: recebe syslog e traps SNMP na rede do cliente e os envia ao vigia.
+//!
+//! As camadas apontam para dentro, como no vigia: `syslog`, `snmp`, `json` e `event` não
+//! conhecem rede nem disco; `sink` é a porta de saída e `spool` a fila; `run` junta tudo; e
+//! só `main` sabe que o destino é HTTP.
+pub mod config;
+pub mod event;
+pub mod json;
+pub mod run;
+pub mod sink;
+pub mod snmp;
+pub mod spool;
+pub mod syslog;

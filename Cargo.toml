@@ -1,0 +1,18 @@
+[package]
+name = "vigia-coletor"
+version = "0.1.0"
+edition = "2021"
+description = "Coletor do vigia: recebe syslog e traps SNMP na rede do cliente e os envia ao vigia por HTTPS"
+license = "UNLICENSED"
+publish = false
+
+[dependencies]
+# A única dependência: o cliente HTTP com TLS. O resto (BER, syslog, JSON, fila) é daqui.
+ureq = { version = "2", default-features = false, features = ["tls"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
