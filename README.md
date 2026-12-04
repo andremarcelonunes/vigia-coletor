@@ -41,10 +41,12 @@ em minuto o coletor escreve uma linha com o que recebeu, enviou, filtrou e tem n
 | Entrada | O que entende |
 |---|---|
 | Syslog UDP e TCP | RFC 3164 (o antigo) e RFC 5424; em TCP, mensagens por linha ou contadas. O que não segue nenhum formato vai com o texto inteiro |
-| Traps SNMP | v1, v2c e **v3** (com autenticação MD5, SHA-1 e SHA-2, e cifra DES e AES), e INFORM v1, v2c e **v3** (respondidos). As notificações padrão (`linkDown`, `linkUp`, `coldStart`...) vão com nome, e `linkUp` vai como a volta de `linkDown`. As de fabricante ganham nome pelas MIBs de um diretório (`snmp.mibs_dir`) ou por um arquivo seu (`snmp.names_file`) |
+| Traps SNMP | v1, v2c e **v3** (com autenticação MD5, SHA-1 e SHA-2, e cifra DES e AES), e INFORM v1, v2c e **v3** (respondidos). As notificações padrão (`linkDown`, `linkUp`, `coldStart`...) vão com nome, e `linkUp` vai como a volta de `linkDown`. Com as MIBs de um diretório (`snmp.mibs_dir`), as de fabricante ganham nome, e as variáveis vão também pelo nome, com os números trocados pelo que querem dizer (`ifOperStatus.7: down`). Um arquivo seu (`snmp.names_file`) corrige o que for preciso |
 | E-mail (SMTP) | Recebe a mensagem de quem só avisa por e-mail, lê assunto e corpo (texto, base64, quoted-printable, partes) e tira do assunto se é a ida ou a volta |
 | Arquivos de log | Acompanha arquivos, segue a rotação, retoma de onde parou, e envia só as linhas com as palavras pedidas |
-| Saída de um comando | Roda um comando e transforma cada linha que ele escreve num evento: é como entram o **log de eventos do Windows** (`packaging/eventos-windows.ps1`), o **journal do systemd** (`journalctl -f -o json`) e um script seu que busca numa ferramenta sem webhook |
+| Log de eventos do Windows | Pela API do sistema (`winlog.channels = System, Application`): avisado a cada evento, com um marcador em disco para não perder nem repetir ao reiniciar |
+| Saída de um comando | Roda um comando e transforma cada linha que ele escreve num evento: é como entram o **journal do systemd** (`journalctl -f -o json --cursor-file=...`), os **conectores prontos** e um script seu |
+| Conectores prontos | Em `conectores/`: **VMware vCenter**, **Microsoft SCOM**, **SolarWinds Orion** e **Nagios**. Cada um pergunta o que está disparado e diz só o que mudou |
 | Syslog e e-mail sob TLS | Com o certificado do coletor: syslog em `syslog.tls` e `STARTTLS` no e-mail |
 | Sinal de vida | A cada minuto diz ao vigia que está no ar, com os contadores; se faltar, o vigia avisa |
 
@@ -53,12 +55,27 @@ autoridade da casa (`ca_file`), além das públicas.
 
 ## Instalar
 
-- **Linux:** `packaging/vigia-coletor.service` é a unidade do systemd, com o usuário próprio
-  e só a permissão de abrir portas baixas.
-- **Docker:** `packaging/Dockerfile` gera uma imagem só com o binário.
-- **Windows:** `packaging/instalar-windows.ps1` instala o coletor como serviço do sistema
-  (`--service`), com reinício automático; a rotina de build o instala, roda e para num
-  Windows de verdade a cada mudança.
+- **Linux:** os pacotes `.deb` e `.rpm` de cada versão instalam o programa, a unidade do systemd (com usuário próprio e só a permissão de abrir portas baixas), os conectores e um arquivo de configuração de exemplo. A rotina de build instala o `.deb`, sobe o serviço e manda uma mensagem por ele a cada versão.
+- **Contêiner:** `ghcr.io/andremarcelonunes/vigia-coletor`, para x86_64 e arm64, só com o binário. `packaging/Dockerfile` constrói a mesma imagem do código.
+- **Windows:** o `.msi` (ou o `.zip`) de cada versão traz o programa, os conectores e `instalar-windows.ps1`, que registra o coletor como serviço do sistema (`--service`), com reinício automático. A rotina de build instala o MSI e o serviço num Windows de verdade a cada versão.
+- **Os arquivos não são assinados.** A rotina assina os do Windows quando o certificado está nos segredos do repositório (`WINDOWS_CERT_PFX`, `WINDOWS_CERT_PASSWORD`); sem ele, o Windows avisa ao instalar. O binário do macOS não é assinado nem reconhecido pela Apple.
+
+## Quem pode mandar, e quanto
+
+```
+allow = 10.0.0.0/8, 192.168.0.0/16     # de que redes se aceita; ou por entrada: syslog.allow, snmp.allow, email.allow
+syslog.max_per_second = 200            # o teto de cada um que manda; também snmp.max_per_second
+syslog.drop = keepalive, debug         # mensagens com estas palavras não são enviadas
+```
+
+O que vem de fora da lista é recusado na porta; quem passa do teto tem o excesso largado, e
+os outros não pagam por ele. A linha de cada minuto conta os recusados (`denied`) e os
+largados (`limited`).
+
+**Dois coletores para o mesmo equipamento.** Cada evento de syslog e de trap sai com `dup`,
+um identificador de quem mandou e do que mandou, igual em qualquer coletor que o receba. O
+vigia, com `-ingest-dedup-field dup`, fica com uma cópia só. Não há um endereço único que
+passe de um coletor ao outro: é o equipamento que manda para os dois.
 
 ## Gerido pelo vigia
 
@@ -96,22 +113,18 @@ collector.key_file = /etc/vigia-coletor.key
 
 - **A troca de configuração para e sobe as entradas.** A fila em disco não se perde, mas o
   que chegar por UDP durante a troca (uma fração de segundo) se perde.
-- **A configuração guardada no vigia e em `dir/remote.conf` fica em texto**, com as senhas
-  de SNMP que tiver. No vigia, só quem pode alterar a lê.
-- **A gestão de longe não atualiza o programa**, só a configuração. Foi testada com um
-  coletor e um vigia de verdade nesta máquina; não com muitos coletores, nem através de um
-  proxy.
+- **O que vem de longe pode ter senhas de SNMP.** No vigia, fica cifrado se ele tiver a chave (`-secret-key-file`), e só quem pode alterar o lê. No coletor, fica em `dir/remote.conf`, em texto, num arquivo que só o usuário do coletor lê.
+- **Trocar o próprio programa** só onde a máquina deixou (`collector.allow = update`) e onde o usuário do coletor pode escrever o arquivo do programa: instalado pelo pacote, em `/usr/bin`, ele não pode, e a atualização vem pelo pacote. O coletor confere o SHA-256 que o vigia diz e que o programa novo roda e é a versão pedida; não há assinatura do arquivo.
+- A gestão de longe foi testada com um coletor e um vigia de verdade nesta máquina, inclusive a troca do programa; não através de um proxy.
 
-- **Os testes rodam em Linux, Windows e macOS** a cada mudança (`.github/workflows/ci.yml`), e
-  uma etiqueta de versão publica os binários. Fora dos testes, o coletor só foi posto no ar
-  em macOS: em Linux e Windows ele ainda não rodou como serviço, com equipamentos de verdade.
+- **Os testes rodam em Linux, Windows e macOS** a cada mudança (`.github/workflows/ci.yml`), e uma etiqueta de versão publica os binários, os pacotes e a imagem. Como serviço, o coletor sobe a cada versão no Linux e no Windows da rotina de build. Com equipamentos de verdade, ainda não rodou.
 - **INFORM de SNMP v3:** o coletor é a autoridade, com identificador próprio (guardado em `dir/snmp.engine`) e relógio. Quem manda pergunta antes quem ele é; um INFORM assinado com o relógio fora de 150 s é recusado e corrigido. Testado contra o `snmpinform` do net-snmp, não contra equipamentos.
 - **Uma trap de SNMP v3 não é protegida contra repetição**: numa trap quem manda é a autoridade do relógio, e o coletor não tem como conferi-lo. Uma trap capturada na rede pode ser reenviada. Um INFORM v3 assinado é protegido.
 - **AES-192 e AES-256 só com SHA-224 ou maior.** As extensões que esticam a chave de um resumo curto não são padrão e não foram feitas.
-- **A leitura de MIBs é parcial.** Com `snmp.mibs_dir`, o coletor tira dos arquivos de MIB o nome e o lugar de cada notificação. Não é um compilador: não lê tipos nem descrições. Se a ida ou a volta é adivinhada pelo nome (`...Down`/`...Up`, `...Failed`/`...Ok`); onde o palpite erra, o arquivo de nomes (`snmp.names_file`) corrige.
-- **O log de eventos do Windows e o journal entram por um comando**, não pela API do sistema: o coletor roda um script (ou o `journalctl`) e lê a saída. Funciona, mas depende do PowerShell ou do `journalctl` na máquina, e o script do Windows consulta o log a cada poucos segundos, em vez de ser avisado.
-- **Para buscar numa ferramenta sem webhook** (vCenter, SCOM) é preciso escrever o script que busca: o coletor só roda o comando e lê a saída.
-- **TLS na entrada:** com `tls.cert_file` e `tls.key_file`, o syslog é aceito sob TLS em `syslog.tls` (RFC 5425) e o e-mail aceita `STARTTLS`. O coletor mostra o certificado e não pede o de quem manda; não há senha de SMTP nem a porta de TLS direto (465). A chave é RSA, ECDSA ou Ed25519, sem senha. Testado contra o `openssl s_client` e o `smtplib` do Python.
+- **A leitura de MIBs não é um compilador.** Tira dos arquivos o nome e o lugar de cada notificação e de cada variável, e o que os números de uma variável querem dizer. Não lê descrições nem confere os tipos. Se uma notificação é a ida ou a volta é adivinhado pelo nome (`...Down`/`...Up`, `...Failed`/`...Ok`); onde o palpite erra, o arquivo de nomes (`snmp.names_file`) corrige.
+- **O journal do systemd entra por um comando** (`journalctl`), não pela biblioteca do sistema. Com `--cursor-file` ele continua de onde parou. O script `eventos-windows.ps1` continua no pacote, para quem prefere o comando à API.
+- **Os conectores prontos saíram da documentação de cada ferramenta.** Os de Nagios e SolarWinds são testados com dados de exemplo e um servidor de mentira; os de vCenter e SCOM, com consultas simuladas, nos dois PowerShell. Nenhum rodou contra a ferramenta de verdade. Os de vCenter e SCOM pedem PowerShell e o módulo da ferramenta; os outros, Python 3.
+- **TLS na entrada:** com `tls.cert_file` e `tls.key_file`, o syslog é aceito sob TLS em `syslog.tls` (RFC 5425) e o e-mail aceita `STARTTLS`. Com `tls.client_ca_file`, só entra quem mostra um certificado assinado por aquelas autoridades. Não há senha de SMTP nem a porta de TLS direto (465). A chave é RSA, ECDSA ou Ed25519, sem senha. Testado contra o `openssl s_client` e o `smtplib` do Python.
 - **O proxy foi testado com um proxy de mentira, em HTTP.** O túnel para HTTPS e o
   certificado da casa não foram testados contra um proxy ou um servidor de verdade.
 - **UDP não tem garantia.** Medido nesta máquina, em laço local: 50 mil mensagens por
