@@ -25,6 +25,10 @@ install -D -m 0644 "$here/vigia-coletor.service" "$root/lib/systemd/system/vigia
 sed -i 's#/usr/local/bin/vigia-coletor#/usr/bin/vigia-coletor#g' "$root/lib/systemd/system/vigia-coletor.service"
 install -D -m 0640 "$here/../coletor.exemplo.conf" "$root/etc/vigia-coletor.conf"
 install -D -m 0644 "$here/../README.md" "$root/usr/share/doc/vigia-coletor/README.md"
+# Os conectores prontos: scripts que o coletor roda para buscar em ferramentas sem webhook.
+for f in comum.py nagios.py solarwinds.py comum.ps1 vcenter.ps1 scom.ps1; do
+  install -D -m 0644 "$here/../conectores/$f" "$root/usr/share/vigia-coletor/conectores/$f"
+done
 
 cat > "$work/postinst" <<'SH'
 #!/bin/sh
@@ -92,6 +96,7 @@ cp -a $root/. %{buildroot}/
 %attr(0644,root,root) /lib/systemd/system/vigia-coletor.service
 %config(noreplace) %attr(0640,root,root) /etc/vigia-coletor.conf
 %doc /usr/share/doc/vigia-coletor/README.md
+/usr/share/vigia-coletor
 %post
 $(sed 1,2d "$work/postinst")
 %preun

@@ -23,6 +23,15 @@ jobs:
       - uses: actions/checkout@v4
       - run: cargo test --locked
       - run: cargo build --release --locked
+      # Os conectores prontos: os de Python, e os de PowerShell com as consultas simuladas.
+      - shell: bash
+        run: if command -v python3 >/dev/null; then python3 conectores/teste_conectores.py; else python conectores/teste_conectores.py; fi
+      - shell: pwsh
+        run: pwsh -NoProfile -File conectores/teste-conectores.ps1
+      # E no PowerShell que todo Windows já traz, que é mais antigo.
+      - if: runner.os == 'Windows'
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File conectores\teste-conectores.ps1
       # No Windows, o coletor é instalado como serviço de verdade, recebe uma mensagem e é parado.
       - if: runner.os == 'Windows'
         shell: pwsh
@@ -108,6 +117,7 @@ jobs:
           packaging/pacotes.sh "dist/${{ matrix.name }}" ${{ matrix.arch }} ${{ steps.version.outputs.version }} dist
           sudo dpkg -i dist/*.deb
           test "$(vigia-coletor --version)" = "vigia-coletor ${{ steps.version.outputs.version }}"
+          test -f /usr/share/vigia-coletor/conectores/nagios.py
           getent passwd vigia-coletor && test -d /var/lib/vigia-coletor && systemctl cat vigia-coletor | grep -q /usr/bin/vigia-coletor
           sudo stat -c '%a %G' /etc/vigia-coletor.conf | grep -q '640 vigia-coletor'
           # o pacote sobe de verdade como serviço, com uma configuração mínima
@@ -127,6 +137,8 @@ jobs:
           New-Item -ItemType Directory -Force -Path pacote | Out-Null
           Copy-Item "dist\${{ matrix.name }}" pacote\vigia-coletor.exe
           Copy-Item packaging\instalar-windows.ps1, packaging\eventos-windows.ps1, coletor.exemplo.conf, README.md pacote\
+          New-Item -ItemType Directory -Force -Path pacote\conectores | Out-Null
+          Copy-Item conectores\comum.ps1, conectores\vcenter.ps1, conectores\scom.ps1, conectores\comum.py, conectores\nagios.py, conectores\solarwinds.py pacote\conectores\
           Compress-Archive -Path pacote\* -DestinationPath "dist\vigia-coletor-$v-windows-x86_64.zip"
           # O WiX que a máquina da rotina já traz; sem ele, não há MSI, e isso é um erro.
           $wix = if ($env:WIX) { Join-Path $env:WIX 'bin' } else { (Get-ChildItem 'C:\Program Files (x86)\WiX Toolset*' -ErrorAction SilentlyContinue | Select-Object -First 1 | ForEach-Object { Join-Path $_.FullName 'bin' }) }
@@ -141,6 +153,7 @@ jobs:
           if ($p.ExitCode -ne 0) { throw "o MSI nao instalou: $($p.ExitCode)" }
           $dito = & "$env:ProgramFiles\vigia-coletor\vigia-coletor.exe" --version
           if ($dito -ne "vigia-coletor $v") { throw "instalado, o programa diz: $dito" }
+          if (-not (Test-Path "$env:ProgramFiles\vigia-coletor\conectores\scom.ps1")) { throw "os conectores nao foram instalados" }
       # Assinatura do Windows: só quando o certificado está nos segredos do repositório.
       - if: runner.os == 'Windows' && env.WINDOWS_CERT_PFX != ''
         shell: pwsh

@@ -16,11 +16,22 @@
             <File Id="Exemplo" Source="$(var.Source)\coletor.exemplo.conf" />
             <File Id="Leia" Source="$(var.Source)\README.md" />
           </Component>
+          <Directory Id="CONECTORES" Name="conectores">
+            <Component Id="Conectores" Guid="5d1f0c0a-93b4-4e0b-b7a5-4a1c2f6e8d22" Win64="yes">
+              <File Id="ComumPs" Source="$(var.Source)\conectores\comum.ps1" KeyPath="yes" />
+              <File Id="Vcenter" Source="$(var.Source)\conectores\vcenter.ps1" />
+              <File Id="Scom" Source="$(var.Source)\conectores\scom.ps1" />
+              <File Id="ComumPy" Source="$(var.Source)\conectores\comum.py" />
+              <File Id="Nagios" Source="$(var.Source)\conectores\nagios.py" />
+              <File Id="Solarwinds" Source="$(var.Source)\conectores\solarwinds.py" />
+            </Component>
+          </Directory>
         </Directory>
       </Directory>
     </Directory>
     <Feature Id="Tudo" Title="vigia-coletor" Level="1">
       <ComponentRef Id="Programa" />
+      <ComponentRef Id="Conectores" />
     </Feature>
   </Product>
 </Wix>
