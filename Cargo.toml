@@ -1,6 +1,6 @@
 [package]
 name = "vigia-coletor"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Coletor do vigia: recebe syslog e traps SNMP na rede do cliente e os envia ao vigia por HTTPS"
 license = "UNLICENSED"
@@ -8,7 +8,17 @@ publish = false
 
 [dependencies]
 # A única dependência: o cliente HTTP com TLS. O resto (BER, syslog, JSON, fila) é daqui.
-ureq = { version = "2", default-features = false, features = ["tls"] }
+ureq = { version = "2", default-features = false }
+# As mesmas bibliotecas de TLS que o cliente HTTP já traz: aqui só para aceitar as
+# autoridades certificadoras da casa além das públicas.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+webpki-roots = { version = "0.26", optional = true }
+
+[features]
+# Com TLS por padrão. Sem ele o coletor só fala HTTP: serve para conferir, de uma máquina,
+# que o código compila para outro sistema, sem o compilador C que a criptografia pede.
+default = ["tls"]
+tls = ["ureq/tls", "dep:rustls", "dep:webpki-roots"]
 
 [profile.release]
 opt-level = "z"

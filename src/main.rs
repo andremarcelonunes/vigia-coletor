@@ -57,21 +57,41 @@ fn main() {
             std::process::exit(1);
         }
     };
+    let authorities = match &config.ca_file {
+        Some(file) => match std::fs::read_to_string(file) {
+            Ok(pem) => Some(pem),
+            Err(e) => {
+                eprintln!("vigia-coletor: {}: {e}", file.display());
+                std::process::exit(1);
+            }
+        },
+        None => None,
+    };
+    let http = match sink::Http::new(&config.vigia, config.proxy.as_deref(), authorities.as_deref()) {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("vigia-coletor: {path}: {e}");
+            std::process::exit(1);
+        }
+    };
     if check {
         println!("a configuração está certa: envia a {} como \"{}\"", config.vigia, config.name);
         return;
     }
-    let running = match run::start(&config, Arc::new(sink::Http::new(&config.vigia)), Arc::new(log)) {
+    let running = match run::start(&config, Arc::new(http), Arc::new(log)) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("vigia-coletor: could not start: {e}");
             std::process::exit(1);
         }
     };
-    for (what, addr) in [("syslog udp", running.syslog_udp), ("syslog tcp", running.syslog_tcp), ("snmp udp", running.snmp_udp)] {
+    for (what, addr) in [("syslog udp", running.syslog_udp), ("syslog tcp", running.syslog_tcp), ("snmp udp", running.snmp_udp), ("email smtp", running.email_smtp)] {
         if let Some(addr) = addr {
             log(&format!("listening: {what} on {addr}"));
         }
+    }
+    for f in &config.files {
+        log(&format!("following: {}", f.path.display()));
     }
     log(&format!("sending to {} as \"{}\"", config.vigia, config.name));
     // De minuto em minuto, uma linha com o que se passou: é o que se lê quando algo parece errado.

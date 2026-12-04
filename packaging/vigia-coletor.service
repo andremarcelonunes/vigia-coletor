@@ -1,0 +1,35 @@
+# systemd: /etc/systemd/system/vigia-coletor.service
+#   useradd --system --home /var/lib/vigia-coletor --shell /usr/sbin/nologin vigia-coletor
+#   install -d -o vigia-coletor -g vigia-coletor -m 0750 /var/lib/vigia-coletor
+#   install -m 0640 -g vigia-coletor coletor.conf /etc/vigia-coletor.conf
+#   systemctl daemon-reload && systemctl enable --now vigia-coletor
+[Unit]
+Description=vigia-coletor: syslog, traps SNMP, e-mail e arquivos de log para o vigia
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStartPre=/usr/local/bin/vigia-coletor --config /etc/vigia-coletor.conf --check
+ExecStart=/usr/local/bin/vigia-coletor --config /etc/vigia-coletor.conf
+User=vigia-coletor
+Group=vigia-coletor
+Restart=always
+RestartSec=5
+
+# As portas 514, 162 e 25 pedem privilégio: só o de abrir portas baixas, e mais nenhum.
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6
+ReadWritePaths=/var/lib/vigia-coletor
+# Para acompanhar arquivos de log de outros serviços, dê leitura ao grupo certo:
+# SupplementaryGroups=adm
+
+[Install]
+WantedBy=multi-user.target

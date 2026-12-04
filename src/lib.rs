@@ -11,3 +11,6 @@ pub mod sink;
 pub mod snmp;
 pub mod spool;
 pub mod syslog;
+pub mod text;
+pub mod email;
+pub mod tail;

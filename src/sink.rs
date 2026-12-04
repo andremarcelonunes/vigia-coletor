@@ -27,10 +27,62 @@ pub struct Http {
 }
 
 impl Http {
-    pub fn new(base: &str) -> Http {
-        let agent = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(10)).timeout(Duration::from_secs(30)).user_agent(concat!("vigia-coletor/", env!("CARGO_PKG_VERSION"))).build();
-        Http { base: base.trim_end_matches('/').to_string(), agent }
+    /// O vigia em `base`. `proxy` é um proxy HTTP por onde sair; `ca_pem` são autoridades
+    /// certificadoras a aceitar além das públicas, para o vigia com certificado da casa.
+    pub fn new(base: &str, proxy: Option<&str>, ca_pem: Option<&str>) -> Result<Http, String> {
+        let mut builder = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(10)).timeout(Duration::from_secs(30)).user_agent(concat!("vigia-coletor/", env!("CARGO_PKG_VERSION")));
+        if let Some(proxy) = proxy {
+            builder = builder.proxy(ureq::Proxy::new(proxy).map_err(|e| format!("the proxy {proxy:?} cannot be used: {e}"))?);
+        }
+        if let Some(pem) = ca_pem {
+            builder = with_authorities(builder, pem)?;
+        }
+        Ok(Http { base: base.trim_end_matches('/').to_string(), agent: builder.build() })
     }
+}
+
+/// Os certificados de um arquivo PEM, em DER.
+pub fn certificates(pem: &str) -> Result<Vec<Vec<u8>>, String> {
+    let mut out = Vec::new();
+    let mut rest = pem;
+    while let Some(start) = rest.find("-----BEGIN CERTIFICATE-----") {
+        let after = &rest[start + 27..];
+        let end = after.find("-----END CERTIFICATE-----").ok_or("a certificate that does not end")?;
+        let der = crate::text::base64(&after[..end]).filter(|d| !d.is_empty()).ok_or("a certificate that is not base64")?;
+        out.push(der);
+        rest = &after[end + 25..];
+    }
+    if out.is_empty() {
+        return Err("no certificate in the file: it must be PEM, with BEGIN CERTIFICATE lines".into());
+    }
+    Ok(out)
+}
+
+#[cfg(feature = "tls")]
+fn with_authorities(builder: ureq::AgentBuilder, pem: &str) -> Result<ureq::AgentBuilder, String> {
+    use std::sync::Arc;
+    // As públicas continuam valendo: o arquivo acrescenta, não substitui.
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    for der in certificates(pem)? {
+        roots.add(rustls::pki_types::CertificateDer::from(der)).map_err(|e| format!("a certificate of the file is not accepted: {e}"))?;
+    }
+    // O mesmo provedor de criptografia que o cliente HTTP usa. A biblioteca o marca como
+    // antigo por não ter algoritmos pós-quânticos; trocá-lo é trocar o do cliente junto.
+    #[allow(deprecated)]
+    let provider = rustls::crypto::ring::default_provider();
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| e.to_string())?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(builder.tls_config(Arc::new(config)))
+}
+
+#[cfg(not(feature = "tls"))]
+fn with_authorities(_: ureq::AgentBuilder, pem: &str) -> Result<ureq::AgentBuilder, String> {
+    certificates(pem)?;
+    Err("this build has no TLS, so a file of certificate authorities has no use".into())
 }
 
 impl Sink for Http {
@@ -51,5 +103,35 @@ impl Sink for Http {
             }
             Err(other) => Outcome::Later(other.to_string()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Um certificado de teste, autoassinado, que não protege nada.
+    const PEM: &str = "-----BEGIN CERTIFICATE-----\nMIIBfTCCASOgAwIBAgIUfXoQm0yXv0m7m3wq7l6yJ4b3mXkwCgYIKoZIzj0EAwIwFDES\nMBAGA1UEAwwJdGVzdGUtY2EwHhcNMjYxMjA0MDAwMDAwWhcNMzYxMjAxMDAwMDAwWjAU\nMRIwEAYDVQQDDAl0ZXN0ZS1jYTBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABFv3\n-----END CERTIFICATE-----\n";
+
+    #[test]
+    fn reads_the_certificates_of_a_pem_file() {
+        let two = format!("texto antes\n{PEM}no meio\n{PEM}");
+        let certs = certificates(&two).unwrap();
+        assert_eq!(certs.len(), 2);
+        assert_eq!(certs[0][0], 0x30, "DER starts with a sequence");
+        assert_eq!(certs[0], certs[1]);
+        for (bad, want) in [("", "no certificate"), ("just text", "no certificate"), ("-----BEGIN CERTIFICATE-----\nAAAA", "does not end"), ("-----BEGIN CERTIFICATE-----\n***\n-----END CERTIFICATE-----", "not base64")] {
+            assert!(certificates(bad).unwrap_err().contains(want), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn refuses_a_proxy_or_authorities_it_cannot_use() {
+        assert!(Http::new("https://v", None, None).is_ok());
+        assert!(Http::new("https://v", Some("http://proxy.local:3128"), None).is_ok());
+        // a forma do proxy é conferida na configuração, que exige http://
+        assert!(Http::new("https://v", None, Some("not pem")).err().unwrap().contains("no certificate"));
+        // um arquivo com forma de certificado, mas que não é um, é recusado ao subir, e não ao enviar
+        assert!(Http::new("https://v", None, Some(PEM)).is_err());
     }
 }

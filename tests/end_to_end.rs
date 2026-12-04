@@ -72,15 +72,16 @@ fn temp(name: &str) -> PathBuf {
 
 fn config(url: &str, dir: &PathBuf) -> Config {
     let any = "127.0.0.1:0".parse().ok();
-    Config {
-        vigia: url.to_string(),
-        name: "teste".into(),
-        dir: dir.clone(),
-        queue_bytes: 16 << 20,
-        syslog: Some(Input { udp: any, tcp: any, source: "syslog".into(), key: "vgk_sys".into() }),
-        syslog_min: 4,
-        snmp: Some(Input { udp: any, tcp: None, source: "rede".into(), key: "vgk_snmp".into() }),
-    }
+    let mut c = Config::bare(url, dir);
+    c.name = "teste".into();
+    c.queue_bytes = 16 << 20;
+    c.syslog = Some(Input { udp: any, tcp: any, source: "syslog".into(), key: "vgk_sys".into() });
+    c.snmp = Some(Input { udp: any, tcp: None, source: "rede".into(), key: "vgk_snmp".into() });
+    c
+}
+
+fn http(url: &str) -> Arc<sink::Http> {
+    Arc::new(sink::Http::new(url, None, None).unwrap())
 }
 
 fn eventually(what: &str, mut ok: impl FnMut() -> bool) {
@@ -115,7 +116,7 @@ fn syslog_and_traps_reach_vigia_each_as_its_own_source() {
     let dir = temp("reach");
     let logged = Arc::new(Mutex::new(Vec::<String>::new()));
     let log = logged.clone();
-    let running = run::start(&config(&url, &dir), Arc::new(sink::Http::new(&url)), Arc::new(move |l: &str| log.lock().unwrap().push(l.to_string()))).unwrap();
+    let running = run::start(&config(&url, &dir), http(&url), Arc::new(move |l: &str| log.lock().unwrap().push(l.to_string()))).unwrap();
     let from = UdpSocket::bind("127.0.0.1:0").unwrap();
 
     // syslog por UDP: o erro segue; o informativo fica, por estar abaixo do mínimo
@@ -162,7 +163,7 @@ fn nothing_is_lost_while_vigia_is_away_or_the_collector_restarts() {
     let log = logged.clone();
     let mut cfg = config(&url, &dir);
     cfg.snmp = None;
-    let running = run::start(&cfg, Arc::new(sink::Http::new(&url)), Arc::new(move |l: &str| log.lock().unwrap().push(l.to_string()))).unwrap();
+    let running = run::start(&cfg, http(&url), Arc::new(move |l: &str| log.lock().unwrap().push(l.to_string()))).unwrap();
     let from = UdpSocket::bind("127.0.0.1:0").unwrap();
     for n in 0..5 {
         from.send_to(format!("<27>Oct 11 22:14:15 h app: event {n}").as_bytes(), running.syslog_udp.unwrap()).unwrap();
@@ -186,7 +187,7 @@ fn nothing_is_lost_while_vigia_is_away_or_the_collector_restarts() {
     assert_eq!(lines(&vigia, "/in/syslog").len(), 5);
     // Outro coletor, na mesma pasta, com o vigia de volta: entrega o que ficou.
     vigia.lock().unwrap().answers.clear();
-    let again = run::start(&cfg, Arc::new(sink::Http::new(&url)), Arc::new(|_: &str| {})).unwrap();
+    let again = run::start(&cfg, http(&url), Arc::new(|_: &str| {})).unwrap();
     eventually("what was on disk to be delivered", || lines(&vigia, "/in/syslog").len() == 6);
     assert!(lines(&vigia, "/in/syslog")[5].contains("kept on disk"));
 
@@ -207,7 +208,7 @@ fn an_inform_is_answered() {
     let dir = temp("inform");
     let mut cfg = config(&url, &dir);
     cfg.syslog = None;
-    let running = run::start(&cfg, Arc::new(sink::Http::new(&url)), Arc::new(|_: &str| {})).unwrap();
+    let running = run::start(&cfg, http(&url), Arc::new(|_: &str| {})).unwrap();
     let from = UdpSocket::bind("127.0.0.1:0").unwrap();
     from.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let mut inform = link_down();
@@ -218,6 +219,156 @@ fn an_inform_is_answered() {
     let (n, _) = from.recv_from(&mut answer).expect("the sender of an INFORM gets its answer");
     assert_eq!(n, inform.len());
     assert_eq!(answer[at], 0xa2);
+    running.stop();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Conversa SMTP como uma ferramenta faria, e devolve o que o coletor respondeu a cada passo.
+fn send_mail(to: std::net::SocketAddr, lines: &[&str]) -> Vec<String> {
+    let stream = TcpStream::connect(to).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut writer = stream;
+    let mut answers = Vec::new();
+    let mut read = |answers: &mut Vec<String>| {
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        answers.push(line.trim_end().to_string());
+    };
+    read(&mut answers);
+    let mut in_data = false;
+    for line in lines {
+        writer.write_all(format!("{line}\r\n").as_bytes()).unwrap();
+        if !in_data || *line == "." {
+            read(&mut answers);
+        }
+        in_data = (in_data || *line == "DATA") && *line != ".";
+    }
+    answers
+}
+
+#[test]
+fn mail_log_lines_and_the_heartbeat_reach_vigia() {
+    let (url, vigia) = vigia();
+    let dir = temp("more");
+    std::fs::create_dir_all(&dir).unwrap();
+    let log_file = dir.join("app.log");
+    std::fs::write(&log_file, "what was there before\n").unwrap();
+    let mut cfg = Config::bare(&url, &dir);
+    cfg.name = "teste".into();
+    cfg.email = Some(Input { udp: None, tcp: "127.0.0.1:0".parse().ok(), source: "email".into(), key: "vgk_mail".into() });
+    cfg.file = Some(Input { udp: None, tcp: None, source: "arquivo".into(), key: "vgk_file".into() });
+    cfg.files = vec![vigia_coletor::config::FileInput { path: log_file.clone(), matches: vec!["ERROR".into()], severity: "crit".into() }];
+    cfg.heartbeat = Some(Input { udp: None, tcp: None, source: "coletor".into(), key: "vgk_beat".into() });
+    cfg.heartbeat_secs = 5;
+    let running = run::start(&cfg, http(&url), Arc::new(|_: &str| {})).unwrap();
+
+    // Um e-mail de problema e o de recuperação dele, na mesma conexão.
+    let answers = send_mail(
+        running.email_smtp.unwrap(),
+        &[
+            "EHLO tool.local",
+            "MAIL FROM:<nagios@tool.local>",
+            "RCPT TO:<noc@acme.com>",
+            "DATA",
+            "From: Nagios <nagios@tool.local>",
+            "Subject: PROBLEM: Disk full on db-1",
+            "",
+            "/var is at 97%",
+            ".",
+            "MAIL FROM:<nagios@tool.local>",
+            "RCPT TO:<noc@acme.com>",
+            "DATA",
+            "Subject: RECOVERY: Disk full on db-1",
+            "",
+            "back to 60%",
+            ".",
+            "QUIT",
+        ],
+    );
+    assert_eq!(answers[0], "220 vigia-coletor");
+    assert_eq!(answers.iter().filter(|a| *a == "250 kept").count(), 2, "{answers:?}");
+    assert_eq!(answers.last().unwrap(), "221 bye");
+    eventually("the two mails", || lines(&vigia, "/in/email").len() == 2);
+    let mails = lines(&vigia, "/in/email");
+    assert!(mails[0].contains(r#""state":"triggered","object":"disk full on db-1""#) && mails[0].contains(r#""body":"/var is at 97%""#) && mails[0].contains(r#""from":"Nagios <nagios@tool.local>""#), "{}", mails[0]);
+    assert!(mails[1].contains(r#""state":"recovered","object":"disk full on db-1""#), "{}", mails[1]);
+
+    // Linhas novas no arquivo: só a que interessa segue; a que já estava lá não é novidade.
+    {
+        let mut f = std::fs::OpenOptions::new().append(true).open(&log_file).unwrap();
+        f.write_all(b"2026-12-04 INFO all good\n2026-12-04 ERROR \"disk\" failed\n").unwrap();
+    }
+    eventually("the line that matters", || lines(&vigia, "/in/arquivo").len() == 1);
+    let line = &lines(&vigia, "/in/arquivo")[0];
+    assert!(line.contains(r#""line":"2026-12-04 ERROR \"disk\" failed""#) && line.contains(r#""severity":"crit""#) && line.contains(r#""match":"ERROR""#) && line.contains("app.log"), "{line}");
+
+    // O sinal de vida sai logo ao subir, com os contadores.
+    eventually("the heartbeat", || !lines(&vigia, "/in/coletor").is_empty());
+    let beat = &lines(&vigia, "/in/coletor")[0];
+    assert!(beat.contains(r#""type":"collector_heartbeat","collector":"teste""#) && beat.contains(r#""version":""#) && beat.contains(r#""queued_bytes":"#), "{beat}");
+    for (path, auth, _) in &vigia.lock().unwrap().got {
+        let want = match path.as_str() {
+            "/in/email" => "Bearer vgk_mail",
+            "/in/arquivo" => "Bearer vgk_file",
+            _ => "Bearer vgk_beat",
+        };
+        assert_eq!(auth, want, "{path}");
+    }
+    running.stop();
+
+    // Parado e de volta: as linhas escritas enquanto estava fora seguem, e nenhuma se repete.
+    {
+        let mut f = std::fs::OpenOptions::new().append(true).open(&log_file).unwrap();
+        f.write_all(b"ERROR while it was away\n").unwrap();
+    }
+    cfg.heartbeat = None;
+    let again = run::start(&cfg, http(&url), Arc::new(|_: &str| {})).unwrap();
+    eventually("the line written while it was away", || lines(&vigia, "/in/arquivo").len() == 2);
+    assert!(lines(&vigia, "/in/arquivo")[1].contains("while it was away"));
+    again.stop();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn the_collector_goes_out_through_a_proxy() {
+    // Um proxy de mentira: para HTTP, o cliente lhe pede o endereço inteiro do destino.
+    let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+    let asked = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen = asked.clone();
+    std::thread::spawn(move || {
+        for stream in proxy.incoming().flatten() {
+            let mut reader = BufReader::new(stream);
+            let mut first = String::new();
+            let _ = reader.read_line(&mut first);
+            let mut length = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0u8; length];
+            let _ = reader.read_exact(&mut body);
+            seen.lock().unwrap().push(first.trim_end().to_string());
+            let mut stream: TcpStream = reader.into_inner();
+            let _ = write!(stream, "HTTP/1.1 202 X\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}");
+        }
+    });
+    let dir = temp("proxy");
+    // O destino não existe: se o pedido chega, é porque passou pelo proxy.
+    let mut cfg = Config::bare("http://vigia.invalid:8080/api", &dir);
+    cfg.syslog = Some(Input { udp: "127.0.0.1:0".parse().ok(), tcp: None, source: "syslog".into(), key: "k".into() });
+    let through = Arc::new(sink::Http::new(&cfg.vigia, Some(&proxy_url), None).unwrap());
+    let running = run::start(&cfg, through, Arc::new(|_: &str| {})).unwrap();
+    UdpSocket::bind("127.0.0.1:0").unwrap().send_to(b"<27>Oct 11 22:14:15 h app: via proxy", running.syslog_udp.unwrap()).unwrap();
+    eventually("the request at the proxy", || !asked.lock().unwrap().is_empty());
+    assert_eq!(asked.lock().unwrap()[0], "POST http://vigia.invalid:8080/api/in/syslog HTTP/1.1");
+    eventually("the event to be counted as sent", || running.stats.sent.load(Ordering::Relaxed) == 1);
     running.stop();
     std::fs::remove_dir_all(dir).unwrap();
 }

@@ -6,8 +6,10 @@
 use crate::config::{Config, Input};
 use crate::sink::{Outcome, Sink};
 use crate::spool::Spool;
+use crate::email::{Reply, Session};
+use crate::tail::{self, Tail};
 use crate::{event, snmp, syslog};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -36,6 +38,7 @@ pub struct Running {
     pub syslog_udp: Option<SocketAddr>,
     pub syslog_tcp: Option<SocketAddr>,
     pub snmp_udp: Option<SocketAddr>,
+    pub email_smtp: Option<SocketAddr>,
     pub stats: Arc<Stats>,
     spools: Vec<Arc<Mutex<Spool>>>,
     stop: Arc<AtomicBool>,
@@ -109,6 +112,84 @@ fn connection(mut stream: TcpStream, peer: String, min: u8, spool: Arc<Mutex<Spo
     shared.stats.connections.fetch_sub(1, Ordering::Relaxed);
 }
 
+/// Uma conversa SMTP: recebe mensagens e as põe na fila. Só confirma uma mensagem ao cliente
+/// depois de ela estar gravada.
+fn smtp(mut stream: TcpStream, peer: String, config: Arc<Config>, spool: Arc<Mutex<Spool>>, shared: Arc<Shared>) {
+    let _ = stream.set_read_timeout(Some(TICK));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    let say = |stream: &mut TcpStream, line: &str| stream.write_all(format!("{line}\r\n").as_bytes()).is_ok();
+    if !say(&mut stream, "220 vigia-coletor") {
+        shared.stats.connections.fetch_sub(1, Ordering::Relaxed);
+        return;
+    }
+    let mut session = Session::new(config.email_max_bytes);
+    let mut buffer: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let started = std::time::Instant::now();
+    'conversation: while !shared.stop.load(Ordering::Relaxed) && started.elapsed() < Duration::from_secs(300) {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => buffer.extend_from_slice(&chunk[..n]),
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted) => continue,
+            Err(_) => break,
+        }
+        while let Some(end) = buffer.iter().position(|b| *b == b'\n') {
+            let mut line: Vec<u8> = buffer.drain(..=end).collect();
+            line.pop();
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+            let ok = match session.line(&line) {
+                Reply::Line("") => true,
+                Reply::Line(text) => say(&mut stream, text),
+                Reply::StartData => say(&mut stream, "354 end with a dot on a line by itself"),
+                Reply::Accepted(mail) => {
+                    shared.stats.received.fetch_add(1, Ordering::Relaxed);
+                    keep(&spool, &shared, &event::email(&shared.name, &peer, SystemTime::now(), &mail, &config.email_recovered, &config.email_problem));
+                    say(&mut stream, "250 kept")
+                }
+                Reply::Quit => {
+                    say(&mut stream, "221 bye");
+                    break 'conversation;
+                }
+            };
+            if !ok {
+                break 'conversation;
+            }
+        }
+        // Uma linha de comando que não acaba não é SMTP.
+        if buffer.len() > config.email_max_bytes.max(MAX_MESSAGE) {
+            break;
+        }
+    }
+    shared.stats.connections.fetch_sub(1, Ordering::Relaxed);
+}
+
+/// Aceita conexões e entrega cada uma a `serve`, com um teto de conexões ao mesmo tempo.
+fn accept(listener: TcpListener, shared: Arc<Shared>, serve: impl Fn(TcpStream, String) + Send + Sync + 'static) {
+    let serve = Arc::new(serve);
+    let mut workers: Vec<JoinHandle<()>> = Vec::new();
+    while !shared.stop.load(Ordering::Relaxed) {
+        match listener.accept() {
+            Ok((stream, peer)) => {
+                // Um teto de conexões: quem escuta numa rede não escolhe quem liga.
+                if shared.stats.connections.load(Ordering::Relaxed) >= MAX_CONNECTIONS {
+                    continue;
+                }
+                shared.stats.connections.fetch_add(1, Ordering::Relaxed);
+                let _ = stream.set_nonblocking(false);
+                let serve = serve.clone();
+                workers.retain(|w| !w.is_finished());
+                workers.push(thread::spawn(move || serve(stream, peer.ip().to_string())));
+            }
+            Err(_) => thread::sleep(Duration::from_millis(50)),
+        }
+    }
+    for w in workers {
+        let _ = w.join();
+    }
+}
+
 /// Envia o que está na fila, em ordem, e só tira dela o que o vigia aceitou.
 fn deliver(input: Input, spool: Arc<Mutex<Spool>>, sink: Arc<dyn Sink>, shared: Arc<Shared>) {
     let mut wait = Duration::from_millis(500);
@@ -179,7 +260,8 @@ pub fn start(config: &Config, sink: Arc<dyn Sink>, log: Arc<dyn Fn(&str) + Send 
     let stats = Arc::new(Stats::default());
     let stop = Arc::new(AtomicBool::new(false));
     let shared = Arc::new(Shared { name: config.name.clone(), stats: stats.clone(), stop: stop.clone(), log });
-    let mut running = Running { syslog_udp: None, syslog_tcp: None, snmp_udp: None, stats, spools: Vec::new(), stop, threads: Vec::new() };
+    let mut running = Running { syslog_udp: None, syslog_tcp: None, snmp_udp: None, email_smtp: None, stats, spools: Vec::new(), stop, threads: Vec::new() };
+    let whole = Arc::new(config.clone());
     let named = |what: &str| thread::Builder::new().name(what.to_string());
 
     if let Some(input) = &config.syslog {
@@ -206,26 +288,8 @@ pub fn start(config: &Config, sink: Arc<dyn Sink>, log: Arc<dyn Fn(&str) + Send 
             running.syslog_tcp = Some(listener.local_addr()?);
             let (spool, shared) = (spool.clone(), shared.clone());
             running.threads.push(named("syslog-tcp").spawn(move || {
-                let mut workers: Vec<JoinHandle<()>> = Vec::new();
-                while !shared.stop.load(Ordering::Relaxed) {
-                    match listener.accept() {
-                        Ok((stream, peer)) => {
-                            // Um teto de conexões: quem escuta numa rede não escolhe quem liga.
-                            if shared.stats.connections.load(Ordering::Relaxed) >= MAX_CONNECTIONS {
-                                continue;
-                            }
-                            shared.stats.connections.fetch_add(1, Ordering::Relaxed);
-                            let _ = stream.set_nonblocking(false);
-                            let (spool, shared) = (spool.clone(), shared.clone());
-                            workers.retain(|w| !w.is_finished());
-                            workers.push(thread::spawn(move || connection(stream, peer.ip().to_string(), min, spool, shared)));
-                        }
-                        Err(_) => thread::sleep(Duration::from_millis(50)),
-                    }
-                }
-                for w in workers {
-                    let _ = w.join();
-                }
+                let each = shared.clone();
+                accept(listener, shared, move |stream, peer| connection(stream, peer, min, spool.clone(), each.clone()))
             })?);
         }
         let (input, sink, shared) = (input.clone(), sink.clone(), shared.clone());
@@ -239,7 +303,7 @@ pub fn start(config: &Config, sink: Arc<dyn Sink>, log: Arc<dyn Fn(&str) + Send 
             let socket = UdpSocket::bind(addr)?;
             socket.set_read_timeout(Some(TICK))?;
             running.snmp_udp = Some(socket.local_addr()?);
-            let (spool, shared) = (spool.clone(), shared.clone());
+            let (spool, shared, names) = (spool.clone(), shared.clone(), config.trap_names.clone());
             running.threads.push(named("snmp-udp").spawn(move || {
                 let mut buffer = vec![0u8; MAX_MESSAGE];
                 while !shared.stop.load(Ordering::Relaxed) {
@@ -247,7 +311,7 @@ pub fn start(config: &Config, sink: Arc<dyn Sink>, log: Arc<dyn Fn(&str) + Send 
                     shared.stats.received.fetch_add(1, Ordering::Relaxed);
                     match snmp::parse(&buffer[..n]) {
                         Ok(trap) => {
-                            keep(&spool, &shared, &event::snmp(&shared.name, &peer.ip().to_string(), SystemTime::now(), &trap));
+                            keep(&spool, &shared, &event::snmp(&shared.name, &peer.ip().to_string(), SystemTime::now(), &trap, &names));
                             // Quem mandou um INFORM espera a resposta, e repete se não a recebe.
                             if let Some(reply) = &trap.reply {
                                 let _ = socket.send_to(reply, peer);
@@ -262,6 +326,99 @@ pub fn start(config: &Config, sink: Arc<dyn Sink>, log: Arc<dyn Fn(&str) + Send 
         }
         let (input, sink, shared) = (input.clone(), sink.clone(), shared.clone());
         running.threads.push(named("snmp-out").spawn(move || deliver(input, spool, sink, shared))?);
+    }
+
+    if let Some(input) = &config.email {
+        let spool = Arc::new(Mutex::new(Spool::open(&config.dir.join("email"), config.queue_bytes)?));
+        running.spools.push(spool.clone());
+        if let Some(addr) = input.tcp {
+            let listener = TcpListener::bind(addr)?;
+            listener.set_nonblocking(true)?;
+            running.email_smtp = Some(listener.local_addr()?);
+            let (spool, shared, whole) = (spool.clone(), shared.clone(), whole.clone());
+            running.threads.push(named("email-smtp").spawn(move || {
+                let each = shared.clone();
+                accept(listener, shared, move |stream, peer| smtp(stream, peer, whole.clone(), spool.clone(), each.clone()))
+            })?);
+        }
+        let (input, sink, shared) = (input.clone(), sink.clone(), shared.clone());
+        running.threads.push(named("email-out").spawn(move || deliver(input, spool, sink, shared))?);
+    }
+
+    if let Some(input) = &config.file {
+        let spool = Arc::new(Mutex::new(Spool::open(&config.dir.join("file"), config.queue_bytes)?));
+        running.spools.push(spool.clone());
+        let positions = config.dir.join("file-positions");
+        std::fs::create_dir_all(&positions)?;
+        let (files, out, shared_in) = (config.files.clone(), spool.clone(), shared.clone());
+        running.threads.push(named("file-tail").spawn(move || {
+            let mut tails: Vec<Tail> = files.iter().enumerate().map(|(n, f)| Tail::open(&f.path, &positions.join(format!("{n}.pos")))).collect();
+            let mut complained = vec![false; files.len()];
+            while !shared_in.stop.load(Ordering::Relaxed) {
+                for (n, tail) in tails.iter_mut().enumerate() {
+                    match tail.poll() {
+                        Ok(lines) => {
+                            complained[n] = false;
+                            if lines.is_empty() {
+                                continue;
+                            }
+                            for line in &lines {
+                                shared_in.stats.received.fetch_add(1, Ordering::Relaxed);
+                                match tail::matches(line, &files[n].matches) {
+                                    Some(word) => keep(&out, &shared_in, &event::file(&shared_in.name, &files[n].path.to_string_lossy(), line, word, &files[n].severity, SystemTime::now())),
+                                    None => {
+                                        shared_in.stats.filtered.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                }
+                            }
+                            // A posição só anda depois de as linhas estarem na fila.
+                            if let Err(e) = tail.save() {
+                                (shared_in.log)(&format!("the position in {} could not be saved: {e}", files[n].path.display()));
+                            }
+                        }
+                        // Dito uma vez, até o arquivo voltar a ser lido.
+                        Err(e) if !complained[n] => {
+                            complained[n] = true;
+                            (shared_in.log)(&format!("{} cannot be read: {e}", files[n].path.display()));
+                        }
+                        Err(_) => {}
+                    }
+                }
+                thread::sleep(TICK);
+            }
+        })?);
+        let (input, sink, shared) = (input.clone(), sink.clone(), shared.clone());
+        running.threads.push(named("file-out").spawn(move || deliver(input, spool, sink, shared))?);
+    }
+
+    // O sinal de vida não passa pela fila: um sinal de vida de ontem não diz nada de hoje.
+    if let Some(input) = &config.heartbeat {
+        let (input, sink, shared, every, spools) = (input.clone(), sink.clone(), shared.clone(), Duration::from_secs(config.heartbeat_secs), running.spools.clone());
+        running.threads.push(named("heartbeat").spawn(move || {
+            let mut next = std::time::Instant::now();
+            let mut said = false;
+            while !shared.stop.load(Ordering::Relaxed) {
+                if std::time::Instant::now() < next {
+                    thread::sleep(TICK);
+                    continue;
+                }
+                next = std::time::Instant::now() + every;
+                let (dropped, queued) = spools.iter().fold((0, 0), |(d, q), s| {
+                    let s = s.lock().unwrap_or_else(|e| e.into_inner());
+                    (d + s.dropped, q + s.pending_bytes())
+                });
+                let s = &shared.stats;
+                let body = event::heartbeat(&shared.name, env!("CARGO_PKG_VERSION"), s.received.load(Ordering::Relaxed), s.sent.load(Ordering::Relaxed), s.refused.load(Ordering::Relaxed), s.lost.load(Ordering::Relaxed), dropped, queued, SystemTime::now());
+                match sink.send(&input.source, &input.key, body.as_bytes()) {
+                    Outcome::Accepted => said = false,
+                    Outcome::Later(why) | Outcome::Unauthorized(why) | Outcome::Refused(why) if !said => {
+                        said = true;
+                        (shared.log)(&format!("the heartbeat could not be sent: {why}"));
+                    }
+                    _ => {}
+                }
+            }
+        })?);
     }
     Ok(running)
 }

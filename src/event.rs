@@ -53,15 +53,55 @@ const IF_INDEX: &str = "1.3.6.1.2.1.2.2.1.1.";
 const IF_DESCR: &str = "1.3.6.1.2.1.2.2.1.2.";
 const IF_NAME: &str = "1.3.6.1.2.1.31.1.1.1.1.";
 
-/// Uma trap, como vai para o vigia. A comunidade não vai: é uma senha.
-pub fn snmp(collector: &str, peer: &str, received: SystemTime, t: &Trap) -> String {
+/// Uma mensagem de e-mail, como vai para o vigia. O estado e o que alerta saem do assunto.
+pub fn email(collector: &str, peer: &str, received: SystemTime, mail: &crate::email::Mail, recovered: &[String], problem: &[String]) -> String {
+    let m = crate::email::parse(&mail.data);
+    let (state, object) = crate::email::reading(&m.subject, recovered, problem);
+    let mut o = Object::new();
+    o.str("kind", "email").str("collector", collector).str("peer", peer);
+    // Quem mandou: o que a mensagem diz, ou o que a conversa SMTP disse.
+    o.str("from", m.from.as_deref().unwrap_or(&mail.from)).str("sender", &mail.from).str("to", &mail.to.join(", "));
+    o.str("subject", &m.subject).str("state", state).str("object", &object);
+    o.opt("message_id", m.id.as_deref()).opt("date", m.date.as_deref());
+    // O corpo vai cortado: é para ler, não para guardar o anexo de alguém.
+    o.str("body", &m.body.chars().take(4000).collect::<String>());
+    o.str("ts", &rfc3339(received));
+    o.finish()
+}
+
+/// Uma linha de um arquivo de log, como vai para o vigia.
+pub fn file(collector: &str, path: &str, line: &str, matched: &str, severity: &str, received: SystemTime) -> String {
+    let mut o = Object::new();
+    o.str("kind", "file").str("collector", collector).str("path", path).str("severity", severity);
+    if !matched.is_empty() {
+        o.str("match", matched);
+    }
+    o.str("line", line).str("ts", &rfc3339(received));
+    o.finish()
+}
+
+/// O sinal de vida do coletor: que está no ar, e como vai.
+#[allow(clippy::too_many_arguments)]
+pub fn heartbeat(collector: &str, version: &str, received: u64, sent: u64, refused: u64, lost: u64, dropped: u64, queued_bytes: u64, at: SystemTime) -> String {
+    let mut o = Object::new();
+    o.str("type", "collector_heartbeat").str("collector", collector).str("version", version);
+    o.uint("received", received).uint("sent", sent).uint("refused", refused).uint("lost", lost).uint("dropped", dropped).uint("queued_bytes", queued_bytes);
+    o.str("ts", &rfc3339(at));
+    o.finish()
+}
+
+/// Uma trap, como vai para o vigia. A comunidade não vai: é uma senha. `names` dá nome às
+/// traps de fabricante, que de outro modo seguem só pelo OID.
+pub fn snmp(collector: &str, peer: &str, received: SystemTime, t: &Trap, names: &[(String, crate::config::TrapName)]) -> String {
     let mut o = Object::new();
     o.str("kind", "snmp").str("collector", collector).str("peer", peer).str("version", t.version).str("trap_oid", &t.trap_oid);
     // As notificações que todo equipamento manda têm nome, e dizem se é a ida ou a volta; as
     // de fabricante seguem pelo OID, como um disparo.
-    match snmp::standard(&t.trap_oid) {
-        Some((name, object, state)) => o.str("trap", name).str("object", object).str("state", state),
-        None => o.str("object", &t.trap_oid).str("state", "triggered"),
+    match (names.iter().find(|(oid, _)| *oid == t.trap_oid), snmp::standard(&t.trap_oid)) {
+        // O nome que a casa deu vale mais do que o padrão.
+        (Some((_, n)), _) => o.str("trap", &n.name).str("object", &n.object).str("state", &n.state),
+        (None, Some((name, object, state))) => o.str("trap", name).str("object", object).str("state", state),
+        (None, None) => o.str("object", &t.trap_oid).str("state", "triggered"),
     };
     o.opt("enterprise", t.enterprise.as_deref()).opt("agent", t.agent.as_deref());
     if let Some(up) = t.uptime {
@@ -124,16 +164,42 @@ mod tests {
         use crate::snmp::tests::{v1, v2c, var};
         let t = crate::snmp::parse(&v2c(0xa7, "1.3.6.1.6.3.1.1.5.3", &[var("1.3.6.1.2.1.2.2.1.1.3", 0x02, &[3]), var("1.3.6.1.2.1.2.2.1.2.3", 0x04, b"Gi0/3"), var("1.3.6.1.4.1.9.1", 0x05, &[])])).unwrap();
         assert_eq!(
-            snmp("dc-sp", "10.0.0.1", at(0, 0), &t),
+            snmp("dc-sp", "10.0.0.1", at(0, 0), &t, &[]),
             r#"{"kind":"snmp","collector":"dc-sp","peer":"10.0.0.1","version":"2c","trap_oid":"1.3.6.1.6.3.1.1.5.3","trap":"linkDown","object":"link","state":"triggered","uptime":66051,"if_index":3,"if_name":"Gi0/3","vars":{"1.3.6.1.2.1.2.2.1.1.3":3,"1.3.6.1.2.1.2.2.1.2.3":"Gi0/3","1.3.6.1.4.1.9.1":null},"ts":"1970-01-01T00:00:00.000Z"}"#
         );
         // a volta do link tem o mesmo objeto, e diz que é a volta
         let up = crate::snmp::parse(&v2c(0xa7, "1.3.6.1.6.3.1.1.5.4", &[])).unwrap();
-        assert!(snmp("c", "p", at(0, 0), &up).contains(r#""trap":"linkUp","object":"link","state":"recovered""#));
+        assert!(snmp("c", "p", at(0, 0), &up, &[]).contains(r#""trap":"linkUp","object":"link","state":"recovered""#));
         // a de um fabricante segue pelo OID, e a comunidade nunca vai
         let vendor = crate::snmp::parse(&v1("1.3.6.1.4.1.2636.4.1", 6, 7, &[])).unwrap();
-        let event = snmp("c", "p", at(0, 0), &vendor);
+        let event = snmp("c", "p", at(0, 0), &vendor, &[]);
         assert!(event.contains(r#""object":"1.3.6.1.4.1.2636.4.1.0.7","state":"triggered","enterprise":"1.3.6.1.4.1.2636.4.1","agent":"10.0.0.7""#), "{event}");
         assert!(!event.contains("public"));
+        // com um nome dado pela casa, a de fabricante deixa de ser só um número, e pode ter volta
+        let names = vec![("1.3.6.1.4.1.2636.4.1.0.7".to_string(), crate::config::TrapName { name: "jnxPowerSupplyOK".into(), object: "power supply".into(), state: "recovered".into() })];
+        assert!(snmp("c", "p", at(0, 0), &vendor, &names).contains(r#""trap":"jnxPowerSupplyOK","object":"power supply","state":"recovered""#));
+    }
+
+    #[test]
+    fn an_email_a_log_line_and_a_heartbeat_as_events() {
+        let mail = crate::email::Mail { from: "nagios@tool.local".into(), to: vec!["noc@acme.com".into()], data: b"From: Nagios <n@tool.local>\r\nSubject: RECOVERY: Disk full on db-1\r\nMessage-ID: <1@tool>\r\n\r\nok now".to_vec() };
+        let rec = vec!["recovery".to_string()];
+        let prob = vec!["problem".to_string()];
+        assert_eq!(
+            email("dc-sp", "10.0.0.5", at(0, 0), &mail, &rec, &prob),
+            r#"{"kind":"email","collector":"dc-sp","peer":"10.0.0.5","from":"Nagios <n@tool.local>","sender":"nagios@tool.local","to":"noc@acme.com","subject":"RECOVERY: Disk full on db-1","state":"recovered","object":"disk full on db-1","message_id":"1@tool","body":"ok now","ts":"1970-01-01T00:00:00.000Z"}"#
+        );
+        // um corpo enorme vai cortado
+        let big = crate::email::Mail { from: "a@b".into(), to: vec![], data: format!("Subject: x\r\n\r\n{}", "y".repeat(10_000)).into_bytes() };
+        assert!(email("c", "p", at(0, 0), &big, &rec, &prob).len() < 4500);
+        assert_eq!(
+            file("dc-sp", "/var/log/app.log", "2026 ERROR \"disk\"", "ERROR", "err", at(0, 0)),
+            r#"{"kind":"file","collector":"dc-sp","path":"/var/log/app.log","severity":"err","match":"ERROR","line":"2026 ERROR \"disk\"","ts":"1970-01-01T00:00:00.000Z"}"#
+        );
+        assert!(!file("c", "/a", "l", "", "err", at(0, 0)).contains("match"));
+        assert_eq!(
+            heartbeat("dc-sp", "0.2.0", 10, 9, 0, 0, 1, 2048, at(0, 0)),
+            r#"{"type":"collector_heartbeat","collector":"dc-sp","version":"0.2.0","received":10,"sent":9,"refused":0,"lost":0,"dropped":1,"queued_bytes":2048,"ts":"1970-01-01T00:00:00.000Z"}"#
+        );
     }
 }

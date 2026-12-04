@@ -1,7 +1,7 @@
 //! A configuração do coletor: um arquivo de `chave = valor`, curto o bastante para ser
 //! gerado por uma tela e lido por uma pessoa.
 
-use crate::syslog::severity_number;
+use crate::syslog::{severity_number, SEVERITIES};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
@@ -26,6 +26,90 @@ pub struct Config {
     /// Só o que for desta severidade ou mais grave segue (0 é a mais grave).
     pub syslog_min: u8,
     pub snmp: Option<Input>,
+    /// Nomes para traps de fabricante: OID -> (nome, o que alerta, estado).
+    pub trap_names: Vec<(String, TrapName)>,
+    /// E-mail: onde o SMTP escuta (em `tcp`), e como o assunto é lido.
+    pub email: Option<Input>,
+    pub email_max_bytes: usize,
+    pub email_recovered: Vec<String>,
+    pub email_problem: Vec<String>,
+    /// Arquivos de log a acompanhar, e a fonte para onde vão.
+    pub file: Option<Input>,
+    pub files: Vec<FileInput>,
+    /// Sinal de vida: a fonte de fatos que o recebe, e de quanto em quanto tempo.
+    pub heartbeat: Option<Input>,
+    pub heartbeat_secs: u64,
+    /// Um proxy HTTP para sair, e um arquivo com as autoridades certificadoras da casa.
+    pub proxy: Option<String>,
+    pub ca_file: Option<PathBuf>,
+}
+
+impl Config {
+    /// Uma configuração sem entrada nenhuma, com os valores de quando nada é dito: o ponto de
+    /// partida de quem a monta por código.
+    pub fn bare(vigia: &str, dir: &std::path::Path) -> Config {
+        Config {
+            vigia: vigia.trim_end_matches('/').to_string(),
+            name: "coletor".into(),
+            dir: dir.to_path_buf(),
+            queue_bytes: 256 << 20,
+            syslog: None,
+            syslog_min: 4,
+            snmp: None,
+            trap_names: Vec::new(),
+            email: None,
+            email_max_bytes: 512 << 10,
+            email_recovered: ["recovery", "recovered", "resolved", "resolvido"].map(String::from).to_vec(),
+            email_problem: ["problem", "problema", "alert", "firing", "critical"].map(String::from).to_vec(),
+            file: None,
+            files: Vec::new(),
+            heartbeat: None,
+            heartbeat_secs: 60,
+            proxy: None,
+            ca_file: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrapName {
+    pub name: String,
+    pub object: String,
+    pub state: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileInput {
+    pub path: PathBuf,
+    /// Só as linhas com alguma destas palavras seguem; vazio, todas.
+    pub matches: Vec<String>,
+    pub severity: String,
+}
+
+/// Lê o arquivo de nomes de traps: `OID = nome [, o que alerta [, triggered|recovered]]`.
+pub fn trap_names(text: &str) -> Result<Vec<(String, TrapName)>, Invalid> {
+    let mut out = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let bad = || Invalid(format!("trap names, line {}: expected `OID = name[, object[, triggered|recovered]]`", n + 1));
+        let (oid, rest) = line.split_once('=').ok_or_else(bad)?;
+        let oid = oid.trim().trim_start_matches('.');
+        if oid.is_empty() || !oid.chars().all(|c| c.is_ascii_digit() || c == '.') {
+            return Err(bad());
+        }
+        let mut parts = rest.split(',').map(str::trim);
+        let name = parts.next().filter(|s| !s.is_empty()).ok_or_else(bad)?.to_string();
+        let object = parts.next().filter(|s| !s.is_empty()).unwrap_or(&name).to_string();
+        let state = parts.next().unwrap_or("triggered").to_string();
+        if state != "triggered" && state != "recovered" {
+            return Err(bad());
+        }
+        out.push((oid.to_string(), TrapName { name, object, state }));
+    }
+    Ok(out)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -49,11 +133,14 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
             return Err(Invalid(format!("line {}: expected `name = value`", n + 1)));
         };
         let (key, value) = (key.trim(), value.trim());
-        const KNOWN: [&str; 15] = [
-            "vigia", "name", "dir", "queue.max_mb", "syslog.udp", "syslog.tcp", "syslog.source", "syslog.key", "syslog.key_file", "syslog.min_severity", "snmp.udp", "snmp.source", "snmp.key",
-            "snmp.key_file", "snmp.tcp",
+        const KNOWN: [&str; 32] = [
+            "vigia", "name", "dir", "queue.max_mb", "proxy", "ca_file", "syslog.udp", "syslog.tcp", "syslog.source", "syslog.key", "syslog.key_file", "syslog.min_severity", "snmp.udp", "snmp.source",
+            "snmp.key", "snmp.key_file", "snmp.names_file", "email.smtp", "email.source", "email.key", "email.key_file", "email.max_kb", "email.recovered_words", "email.problem_words", "file.source",
+            "file.key", "file.key_file", "heartbeat.source", "heartbeat.key", "heartbeat.key_file", "heartbeat.every", "heartbeat.off",
         ];
-        if !KNOWN.contains(&key) || key == "snmp.tcp" {
+        // Os arquivos são numerados: file.1.path, file.1.match, file.1.severity.
+        let numbered = key.strip_prefix("file.").and_then(|r| r.split_once('.')).is_some_and(|(n, f)| n.parse::<u32>().is_ok() && matches!(f, "path" | "match" | "severity"));
+        if !KNOWN.contains(&key) && !numbered {
             return Err(Invalid(format!("line {}: `{key}` is not a setting of the collector", n + 1)));
         }
         if seen.insert(key.to_string(), value.to_string()).is_some() {
@@ -69,26 +156,73 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
     if !(vigia.starts_with("https://") || vigia.starts_with("http://")) {
         return Err(Invalid("`vigia` is an address starting with https://".into()));
     }
-    let input = |prefix: &str, default_source: &str| -> Result<Option<Input>, Invalid> {
-        let (udp, tcp) = (addr(&format!("{prefix}.udp"))?, if prefix == "syslog" { addr("syslog.tcp")? } else { None });
-        if udp.is_none() && tcp.is_none() {
-            return Ok(None);
+    let key_of = |prefix: &str| -> Result<Option<String>, Invalid> {
+        match (get(&format!("{prefix}.key")), get(&format!("{prefix}.key_file"))) {
+            (Some(_), Some(_)) => Err(Invalid(format!("`{prefix}.key` and `{prefix}.key_file`: give one of them"))),
+            (Some(k), None) => Ok(Some(k)),
+            (None, Some(path)) => read(&path).map(|k| k.trim().to_string()).filter(|k| !k.is_empty()).map(Some).ok_or_else(|| Invalid(format!("`{prefix}.key_file`: {path} could not be read, or is empty"))),
+            (None, None) => Ok(None),
         }
-        let key = match (get(&format!("{prefix}.key")), get(&format!("{prefix}.key_file"))) {
-            (Some(_), Some(_)) => return Err(Invalid(format!("`{prefix}.key` and `{prefix}.key_file`: give one of them"))),
-            (Some(k), None) => k,
-            (None, Some(path)) => read(&path).map(|k| k.trim().to_string()).filter(|k| !k.is_empty()).ok_or_else(|| Invalid(format!("`{prefix}.key_file`: {path} could not be read, or is empty")))?,
-            (None, None) => return Err(Invalid(format!("`{prefix}.key` is required: the key of the source in vigia"))),
-        };
-        let source = get(&format!("{prefix}.source")).unwrap_or_else(|| default_source.to_string());
+    };
+    let source_of = |prefix: &str, default: &str| -> Result<String, Invalid> {
+        let source = get(&format!("{prefix}.source")).unwrap_or_else(|| default.to_string());
         if source.contains('/') || source.contains(' ') || source.contains('?') {
             return Err(Invalid(format!("`{prefix}.source`: {source:?} is not the name of a source")));
         }
-        Ok(Some(Input { udp, tcp, source, key }))
+        Ok(source)
     };
-    let (syslog, snmp) = (input("syslog", "syslog")?, input("snmp", "snmp")?);
-    if syslog.is_none() && snmp.is_none() {
-        return Err(Invalid("nothing to listen to: set `syslog.udp`, `syslog.tcp` or `snmp.udp`".into()));
+    let words = |key: &str, default: &str| -> Vec<String> { get(key).unwrap_or_else(|| default.to_string()).split(',').map(|w| w.trim().to_lowercase()).filter(|w| !w.is_empty()).collect() };
+    let input = |prefix: &str, default_source: &str| -> Result<Option<Input>, Invalid> {
+        let (udp, tcp) = match prefix {
+            "syslog" => (addr("syslog.udp")?, addr("syslog.tcp")?),
+            "email" => (None, addr("email.smtp")?),
+            _ => (addr(&format!("{prefix}.udp"))?, None),
+        };
+        if udp.is_none() && tcp.is_none() {
+            return Ok(None);
+        }
+        let key = key_of(prefix)?.ok_or_else(|| Invalid(format!("`{prefix}.key` is required: the key of the source in vigia")))?;
+        Ok(Some(Input { udp, tcp, source: source_of(prefix, default_source)?, key }))
+    };
+    let (syslog, snmp, email) = (input("syslog", "syslog")?, input("snmp", "snmp")?, input("email", "email")?);
+    // Os arquivos a acompanhar, na ordem dos números.
+    let mut numbers: Vec<u32> = seen.keys().filter_map(|k| k.strip_prefix("file.")?.split_once('.')?.0.parse().ok()).collect();
+    numbers.sort_unstable();
+    numbers.dedup();
+    let mut files = Vec::new();
+    for n in numbers {
+        let path = get(&format!("file.{n}.path")).ok_or_else(|| Invalid(format!("`file.{n}.path` is required: the file to follow")))?;
+        let severity = get(&format!("file.{n}.severity")).unwrap_or_else(|| "err".into());
+        let severity = SEVERITIES[severity_number(&severity).ok_or_else(|| Invalid(format!("`file.{n}.severity`: {severity:?} is not a severity")))? as usize].to_string();
+        files.push(FileInput { path: PathBuf::from(path), matches: get(&format!("file.{n}.match")).map(|m| m.split(',').map(|w| w.trim().to_string()).filter(|w| !w.is_empty()).collect()).unwrap_or_default(), severity });
+    }
+    let file = if files.is_empty() {
+        None
+    } else {
+        let key = key_of("file")?.ok_or_else(|| Invalid("`file.key` is required: the key of the source in vigia".into()))?;
+        Some(Input { udp: None, tcp: None, source: source_of("file", "arquivo")?, key })
+    };
+    if syslog.is_none() && snmp.is_none() && email.is_none() && file.is_none() {
+        return Err(Invalid("nothing to listen to: set `syslog.udp`, `syslog.tcp`, `snmp.udp`, `email.smtp` or `file.1.path`".into()));
+    }
+    let trap_names = match get("snmp.names_file") {
+        Some(path) => trap_names(&read(&path).ok_or_else(|| Invalid(format!("`snmp.names_file`: {path} could not be read")))?)?,
+        None => Vec::new(),
+    };
+    // O sinal de vida só existe com uma chave: é uma fonte à parte, de fatos.
+    let heartbeat = match key_of("heartbeat")? {
+        Some(key) if get("heartbeat.off").is_none() => Some(Input { udp: None, tcp: None, source: source_of("heartbeat", "coletor")?, key }),
+        _ => None,
+    };
+    let number = |key: &str, default: u64, min: u64, max: u64| -> Result<u64, Invalid> {
+        match get(key) {
+            Some(v) => v.parse().ok().filter(|n| (min..=max).contains(n)).ok_or_else(|| Invalid(format!("`{key}`: {v:?} is not a number between {min} and {max}"))),
+            None => Ok(default),
+        }
+    };
+    let proxy = get("proxy");
+    if proxy.as_ref().is_some_and(|p| !p.starts_with("http://")) {
+        return Err(Invalid("`proxy` is an address starting with http://".into()));
     }
     let syslog_min = match get("syslog.min_severity") {
         Some(name) => severity_number(&name).ok_or_else(|| Invalid(format!("`syslog.min_severity`: {name:?} is not a severity (emerg, alert, crit, err, warning, notice, info, debug)")))?,
@@ -98,7 +232,26 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
         Some(v) => v.parse().ok().filter(|n| (1..=65_536).contains(n)).ok_or_else(|| Invalid(format!("`queue.max_mb`: {v:?} is not a number of megabytes")))?,
         None => 256,
     };
-    Ok(Config { vigia, name: get("name").unwrap_or_else(|| "coletor".into()), dir: PathBuf::from(need("dir")?), queue_bytes: queue_mb << 20, syslog, syslog_min, snmp })
+    Ok(Config {
+        vigia,
+        name: get("name").unwrap_or_else(|| "coletor".into()),
+        dir: PathBuf::from(need("dir")?),
+        queue_bytes: queue_mb << 20,
+        syslog,
+        syslog_min,
+        snmp,
+        trap_names,
+        email,
+        email_max_bytes: (number("email.max_kb", 512, 1, 65_536)? as usize) << 10,
+        email_recovered: words("email.recovered_words", "recovery,recovered,resolved,resolvido,resolvida,normalizado,normalizada,cleared,[ok]"),
+        email_problem: words("email.problem_words", "problem,problema,alert,alerta,firing,critical,crítico,warning,triggered"),
+        file,
+        files,
+        heartbeat,
+        heartbeat_secs: number("heartbeat.every", 60, 5, 3600)?,
+        proxy,
+        ca_file: get("ca_file").map(PathBuf::from),
+    })
 }
 
 #[cfg(test)]
@@ -125,6 +278,32 @@ mod tests {
         // o mínimo: um destino, uma pasta e uma entrada
         let c = parse("vigia=http://127.0.0.1:8080\ndir=/tmp/q\nsnmp.udp=127.0.0.1:1162\nsnmp.key=k", &no_files).unwrap();
         assert_eq!((c.name.as_str(), c.queue_bytes, c.syslog_min, c.syslog), ("coletor", 256 << 20, 4, None));
+        assert_eq!((c.heartbeat, c.email, c.file, c.proxy, c.ca_file, c.trap_names.len()), (None, None, None, None, None, 0));
+    }
+
+    #[test]
+    fn reads_the_other_inputs_and_the_way_out() {
+        let c = parse(
+            "vigia = https://v\ndir = /q\nproxy = http://proxy.acme.local:3128\nca_file = /etc/ssl/acme.pem\nemail.smtp = 0.0.0.0:2525\nemail.key = ke\nemail.max_kb = 64\nemail.recovered_words = OK, Voltou\nfile.2.path = /var/log/b.log\nfile.1.path = /var/log/a.log\nfile.1.match = ERROR, fatal\nfile.1.severity = critical\nfile.key = kf\nheartbeat.key = kh\nheartbeat.every = 30\nsnmp.udp = 0.0.0.0:162\nsnmp.key = ks\nsnmp.names_file = /etc/traps\n",
+            &|path| (path == "/etc/traps").then(|| "# cisco\n.1.3.6.1.4.1.9.9.41.2.0.1 = clogMessageGenerated\n1.3.6.1.4.1.9.0.1 = bgpDown, bgp peer\n1.3.6.1.4.1.9.0.2 = bgpUp, bgp peer, recovered\n".to_string()),
+        )
+        .unwrap();
+        assert_eq!((c.proxy.as_deref(), c.ca_file.as_deref()), (Some("http://proxy.acme.local:3128"), Some(std::path::Path::new("/etc/ssl/acme.pem"))));
+        let e = c.email.unwrap();
+        assert_eq!((e.tcp.unwrap().port(), e.udp, e.source.as_str(), e.key.as_str()), (2525, None, "email", "ke"));
+        assert_eq!((c.email_max_bytes, c.email_recovered), (64 << 10, vec!["ok".to_string(), "voltou".to_string()]));
+        assert!(c.email_problem.contains(&"problema".to_string()));
+        assert_eq!((c.file.unwrap().source.as_str(), c.files.len()), ("arquivo", 2));
+        assert_eq!((c.files[0].path.to_str(), c.files[0].matches.clone(), c.files[0].severity.as_str()), (Some("/var/log/a.log"), vec!["ERROR".to_string(), "fatal".to_string()], "crit"));
+        assert_eq!((c.files[1].matches.len(), c.files[1].severity.as_str()), (0, "err"));
+        let h = c.heartbeat.unwrap();
+        assert_eq!((h.source.as_str(), h.key.as_str(), c.heartbeat_secs), ("coletor", "kh", 30));
+        assert_eq!(c.trap_names.len(), 3);
+        assert_eq!(c.trap_names[0], ("1.3.6.1.4.1.9.9.41.2.0.1".to_string(), TrapName { name: "clogMessageGenerated".into(), object: "clogMessageGenerated".into(), state: "triggered".into() }));
+        assert_eq!(c.trap_names[2].1, TrapName { name: "bgpUp".into(), object: "bgp peer".into(), state: "recovered".into() });
+        for bad in ["not a line", "abc = name", "1.3 = ", "1.3 = n, o, maybe"] {
+            assert!(trap_names(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
@@ -135,6 +314,14 @@ mod tests {
             ("vigia = v.acme.com\ndir = /q\nsnmp.udp = 0.0.0.0:162\nsnmp.key = k", "starting with https://"),
             ("vigia = https://v\nsnmp.udp = 0.0.0.0:162\nsnmp.key = k", "`dir` is required"),
             (base, "nothing to listen to"),
+            (&format!("{base}email.smtp = 0.0.0.0:2525"), "`email.key` is required"),
+            (&format!("{base}file.1.match = error\nfile.key = k"), "`file.1.path` is required"),
+            (&format!("{base}file.1.path = /var/log/a.log"), "`file.key` is required"),
+            (&format!("{base}file.1.path = /a\nfile.key = k\nfile.1.severity = loud"), "is not a severity"),
+            (&format!("{base}file.x.path = /a"), "is not a setting"),
+            (&format!("{base}snmp.udp = 0.0.0.0:162\nsnmp.key = k\nsnmp.names_file = /nope"), "could not be read"),
+            (&format!("{base}snmp.udp = 0.0.0.0:162\nsnmp.key = k\nproxy = socks5://p"), "starting with http://"),
+            (&format!("{base}snmp.udp = 0.0.0.0:162\nsnmp.key = k\nheartbeat.key = h\nheartbeat.every = 1"), "between 5 and 3600"),
             (&format!("{base}syslog.udp = 514\nsyslog.key = k"), "is not an address"),
             (&format!("{base}syslog.udp = 0.0.0.0:514"), "`syslog.key` is required"),
             (&format!("{base}syslog.udp = 0.0.0.0:514\nsyslog.key = k\nsyslog.key_file = f"), "give one of them"),
