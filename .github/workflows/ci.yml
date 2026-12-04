@@ -67,7 +67,8 @@ jobs:
           [IO.File]::WriteAllLines("$dir\coletor.conf", $linhas)
           $p = Start-Process -FilePath .\target\release\vigia-coletor.exe -ArgumentList "--config", "$dir\coletor.conf" -PassThru -WindowStyle Hidden
           Start-Sleep -Seconds 6
-          eventcreate /T ERROR /ID 999 /L APPLICATION /SO vigia-teste /D "from the event log test" | Out-Null
+          # O eventcreate do Windows às vezes responde "Access is denied" sem motivo: tenta de novo.
+          foreach ($vez in 1..5) { eventcreate /T ERROR /ID 999 /L APPLICATION /SO vigia-teste /D "from the event log test" | Out-Null; if ($LASTEXITCODE -eq 0) { break }; Start-Sleep -Seconds 2 }
           $achou = $false
           foreach ($i in 1..20) {
             Start-Sleep -Seconds 2
@@ -177,7 +178,7 @@ jobs:
           $msiVersion = ($v -split '-')[0]
           & "$wix\candle.exe" -nologo -arch x64 "-dVersion=$msiVersion" "-dSource=$PWD\pacote" -out pacote\coletor.wixobj packaging\vigia-coletor.wxs
           if ($LASTEXITCODE -ne 0) { throw "candle falhou" }
-          & "$wix\light.exe" -nologo -sval -out "dist\vigia-coletor-$v-windows-x86_64.msi" pacote\coletor.wixobj
+          & "$wix\light.exe" -nologo -sval -spdb -out "dist\vigia-coletor-$v-windows-x86_64.msi" pacote\coletor.wixobj
           if ($LASTEXITCODE -ne 0) { throw "light falhou" }
           # Instalado aqui mesmo, para conferir que instala e que o programa roda de lá.
           $p = Start-Process msiexec -ArgumentList "/i", "dist\vigia-coletor-$v-windows-x86_64.msi", "/qn", "/norestart" -Wait -PassThru
