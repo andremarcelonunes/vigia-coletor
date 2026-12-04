@@ -50,6 +50,20 @@ pub struct Config {
     pub ca_file: Option<PathBuf>,
     /// Um arquivo para onde vai o que o coletor diz: um serviço não tem tela.
     pub log: Option<PathBuf>,
+    /// A gestão de longe: com ela, o coletor se apresenta ao vigia e recebe de lá as entradas.
+    pub remote: Option<Remote>,
+}
+
+/// Como o coletor é gerido de longe, dito no arquivo da própria máquina e só nele.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Remote {
+    /// A chave do coletor: com ela se apresenta, e envia os eventos das fontes dele.
+    pub key: String,
+    /// De quantos em quantos segundos se apresenta.
+    pub every: u64,
+    /// O que a máquina deixa ser decidido de longe: ler arquivos dela, e rodar comandos nela.
+    pub allow_file: bool,
+    pub allow_exec: bool,
 }
 
 impl Config {
@@ -79,6 +93,7 @@ impl Config {
             proxy: None,
             ca_file: None,
             log: None,
+            remote: None,
         }
     }
 }
@@ -175,10 +190,10 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
             return Err(Invalid(format!("line {}: expected `name = value`", n + 1)));
         };
         let (key, value) = (key.trim(), value.trim());
-        const KNOWN: [&str; 34] = [
+        const KNOWN: [&str; 38] = [
             "vigia", "name", "dir", "log", "queue.max_mb", "proxy", "ca_file", "syslog.udp", "syslog.tcp", "syslog.source", "syslog.key", "syslog.key_file", "syslog.min_severity", "snmp.udp", "snmp.source",
             "snmp.key", "snmp.key_file", "snmp.names_file", "snmp.mibs_dir", "email.smtp", "email.source", "email.key", "email.key_file", "email.max_kb", "email.recovered_words", "email.problem_words", "file.source",
-            "file.key", "file.key_file", "heartbeat.source", "heartbeat.key", "heartbeat.key_file", "heartbeat.every", "heartbeat.off",
+            "file.key", "file.key_file", "heartbeat.source", "heartbeat.key", "heartbeat.key_file", "heartbeat.every", "heartbeat.off", "collector.key", "collector.key_file", "collector.every", "collector.allow",
         ];
         // Os arquivos são numerados: file.1.path, file.1.match, file.1.severity.
         let numbered = key.strip_prefix("file.").and_then(|r| r.split_once('.')).is_some_and(|(n, f)| n.parse::<u32>().is_ok() && matches!(f, "path" | "match" | "severity"));
@@ -201,12 +216,22 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
     if !(vigia.starts_with("https://") || vigia.starts_with("http://")) {
         return Err(Invalid("`vigia` is an address starting with https://".into()));
     }
+    // A chave do próprio coletor, quando ele é gerido de longe: vale para toda entrada sem chave.
+    let own = match (get("collector.key"), get("collector.key_file")) {
+        (Some(_), Some(_)) => return Err(Invalid("`collector.key` and `collector.key_file`: give one of them".into())),
+        (Some(k), None) => Some(k),
+        (None, Some(path)) => Some(read(&path).map(|k| k.trim().to_string()).filter(|k| !k.is_empty()).ok_or_else(|| Invalid(format!("`collector.key_file`: {path} could not be read, or is empty")))?),
+        (None, None) => None,
+    };
+    if own.is_none() && (get("collector.every").is_some() || get("collector.allow").is_some()) {
+        return Err(Invalid("`collector.every` and `collector.allow` need `collector.key`: the key of this collector in vigia".into()));
+    }
     let key_of = |prefix: &str| -> Result<Option<String>, Invalid> {
         match (get(&format!("{prefix}.key")), get(&format!("{prefix}.key_file"))) {
             (Some(_), Some(_)) => Err(Invalid(format!("`{prefix}.key` and `{prefix}.key_file`: give one of them"))),
             (Some(k), None) => Ok(Some(k)),
             (None, Some(path)) => read(&path).map(|k| k.trim().to_string()).filter(|k| !k.is_empty()).map(Some).ok_or_else(|| Invalid(format!("`{prefix}.key_file`: {path} could not be read, or is empty"))),
-            (None, None) => Ok(None),
+            (None, None) => Ok(own.clone()),
         }
     };
     let source_of = |prefix: &str, default: &str| -> Result<String, Invalid> {
@@ -263,7 +288,8 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
         let key = key_of(&prefix)?.ok_or_else(|| Invalid(format!("`{prefix}.key` is required: the key of the source in vigia")))?;
         execs.push(ExecInput { name, command, matches: get(&format!("{prefix}.match")).map(|m| m.split(',').map(|w| w.trim().to_string()).filter(|w| !w.is_empty()).collect()).unwrap_or_default(), severity, source: source_of(&prefix, "comando")?, key });
     }
-    if syslog.is_none() && snmp.is_none() && email.is_none() && file.is_none() && execs.is_empty() {
+    // Gerido de longe, pode começar sem entrada nenhuma: elas vêm do vigia.
+    if syslog.is_none() && snmp.is_none() && email.is_none() && file.is_none() && execs.is_empty() && own.is_none() {
         return Err(Invalid("nothing to listen to: set `syslog.udp`, `syslog.tcp`, `snmp.udp`, `email.smtp` or `file.1.path`".into()));
     }
     let mut snmp_users = Vec::new();
@@ -313,8 +339,11 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
         None => Vec::new(),
     };
     // O sinal de vida só existe com uma chave: é uma fonte à parte, de fatos.
+    // Com a chave do coletor valendo para tudo, ele só existe se foi pedido: quem se apresenta
+    // ao vigia já dá sinal de vida por ali.
+    let asked = ["heartbeat.key", "heartbeat.key_file", "heartbeat.source", "heartbeat.every"].iter().any(|k| get(k).is_some());
     let heartbeat = match key_of("heartbeat")? {
-        Some(key) if get("heartbeat.off").is_none() => Some(Input { udp: None, tcp: None, source: source_of("heartbeat", "coletor")?, key }),
+        Some(key) if get("heartbeat.off").is_none() && asked => Some(Input { udp: None, tcp: None, source: source_of("heartbeat", "coletor")?, key }),
         _ => None,
     };
     let number = |key: &str, default: u64, min: u64, max: u64| -> Result<u64, Invalid> {
@@ -334,6 +363,20 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
     let queue_mb: u64 = match get("queue.max_mb") {
         Some(v) => v.parse().ok().filter(|n| (1..=65_536).contains(n)).ok_or_else(|| Invalid(format!("`queue.max_mb`: {v:?} is not a number of megabytes")))?,
         None => 256,
+    };
+    let remote = match own {
+        Some(key) => {
+            let (mut allow_file, mut allow_exec) = (false, false);
+            for what in get("collector.allow").unwrap_or_default().split(',').map(str::trim).filter(|w| !w.is_empty()) {
+                match what {
+                    "file" => allow_file = true,
+                    "exec" => allow_exec = true,
+                    _ => return Err(Invalid(format!("`collector.allow`: {what:?} is not `file` or `exec`"))),
+                }
+            }
+            Some(Remote { key, every: number("collector.every", 30, 5, 3600)?, allow_file, allow_exec })
+        }
+        None => None,
     };
     Ok(Config {
         vigia,
@@ -358,6 +401,7 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
         proxy,
         ca_file: get("ca_file").map(PathBuf::from),
         log: get("log").map(PathBuf::from),
+        remote,
     })
 }
 
@@ -403,6 +447,16 @@ mod tests {
         assert_eq!((c.file.unwrap().source.as_str(), c.files.len()), ("arquivo", 2));
         assert_eq!((c.files[0].path.to_str(), c.files[0].matches.clone(), c.files[0].severity.as_str()), (Some("/var/log/a.log"), vec!["ERROR".to_string(), "fatal".to_string()], "crit"));
         assert_eq!((c.files[1].matches.len(), c.files[1].severity.as_str()), (0, "err"));
+        // gerido de longe: sem entrada nenhuma, com a chave do coletor valendo para as que vierem
+        let m = parse("vigia = https://v\ndir = /q\ncollector.key = vgk_col", &no_files).unwrap();
+        assert_eq!(m.remote, Some(Remote { key: "vgk_col".into(), every: 30, allow_file: false, allow_exec: false }));
+        assert!(m.syslog.is_none() && m.heartbeat.is_none());
+        let m = parse("vigia = https://v\ndir = /q\ncollector.key = vgk_col\ncollector.every = 10\ncollector.allow = exec, file\nsyslog.udp = 0.0.0.0:514\nsnmp.udp = 0.0.0.0:162\nsnmp.key = other\nheartbeat.every = 30", &no_files).unwrap();
+        assert_eq!(m.remote, Some(Remote { key: "vgk_col".into(), every: 10, allow_file: true, allow_exec: true }));
+        assert_eq!((m.syslog.unwrap().key.as_str(), m.snmp.unwrap().key.as_str(), m.heartbeat.unwrap().key.as_str()), ("vgk_col", "other", "vgk_col"));
+        for (bad, want) in [("collector.every = 10", "need `collector.key`"), ("collector.key = k\ncollector.allow = shell", "is not `file` or `exec`"), ("collector.key = k\ncollector.every = 1", "between 5 and 3600"), ("collector.key = k\ncollector.key_file = /k", "give one of them"), ("collector.key_file = /k", "could not be read")] {
+            assert!(parse(&format!("vigia = https://v\ndir = /q\n{bad}"), &no_files).unwrap_err().0.contains(want), "{bad}");
+        }
         // um comando basta como entrada
         let e = parse("vigia = https://v\ndir = /q\nexec.2.command = journalctl -f -o json -p warning\nexec.2.name = journal\nexec.2.source = journald\nexec.2.key = kj\nexec.2.match = failed\nexec.2.severity = warning", &no_files).unwrap();
         assert_eq!(e.execs, vec![ExecInput { name: "journal".into(), command: "journalctl -f -o json -p warning".into(), matches: vec!["failed".into()], severity: "warning".into(), source: "journald".into(), key: "kj".into() }]);

@@ -5,7 +5,7 @@ use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
-use vigia_coletor::{config, event, run, sink};
+use vigia_coletor::{config, event, manage, sink};
 
 const USAGE: &str = "vigia-coletor: recebe syslog, traps SNMP, e-mail e linhas de log e os envia ao vigia
 
@@ -25,56 +25,81 @@ fn log(line: &str) {
     }
 }
 
-/// O que foi lido e preparado: a configuração, o cliente do vigia, e o que as MIBs deram.
+/// O que foi lido e preparado: o arquivo da máquina, a configuração que ele dá, o cliente do
+/// vigia, e o que as MIBs deram.
 struct Ready {
+    text: String,
     config: config::Config,
     http: sink::Http,
     from_mibs: Option<(usize, usize, usize)>,
 }
 
+fn read_file(file: &str) -> Option<String> {
+    std::fs::read_to_string(file).ok()
+}
+
 fn prepare(path: &str) -> Result<Ready, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
-    let mut config = config::parse(&text, &|file| std::fs::read_to_string(file).ok()).map_err(|e| format!("{path}: {e}"))?;
-    // Os nomes das traps, tirados das MIBs do diretório dado. Um arquivo que não se lê é pulado.
-    let mut from_mibs = None;
-    if let Some(dir) = config.mibs_dir.clone() {
-        let entries = std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        let texts: Vec<String> = entries.flatten().filter(|e| e.metadata().map(|m| m.is_file() && m.len() < 8 << 20).unwrap_or(false)).take(5000).filter_map(|e| std::fs::read(e.path()).ok()).map(|b| String::from_utf8_lossy(&b).into_owned()).collect();
-        let found = vigia_coletor::mib::notifications(&texts);
-        from_mibs = Some((texts.len(), found.len(), config.name_from_mibs(&found)));
-    }
+    let mut config = config::parse(&text, &read_file).map_err(|e| format!("{path}: {e}"))?;
+    let from_mibs = manage::finish(&mut config)?;
     let authorities = match &config.ca_file {
         Some(file) => Some(std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?),
         None => None,
     };
     let http = sink::Http::new(&config.vigia, config.proxy.as_deref(), authorities.as_deref()).map_err(|e| format!("{path}: {e}"))?;
-    Ok(Ready { config, http, from_mibs })
+    Ok(Ready { text, config, http, from_mibs })
 }
 
-/// Fica no ar até `stop` virar verdade. De minuto em minuto, uma linha com o que se passou.
-fn serve(ready: Ready, stop: &AtomicBool) -> Result<(), String> {
-    let Ready { config, http, .. } = ready;
-    if let Some(path) = &config.log {
-        let file = std::fs::OpenOptions::new().create(true).append(true).open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let _ = LOG_FILE.set(Mutex::new(file));
-    }
-    let running = run::start(&config, Arc::new(http), Arc::new(log)).map_err(|e| format!("could not start: {e}"))?;
+fn listening(manager: &manage::Manager) {
+    let Some(running) = manager.running() else { return };
     for (what, addr) in [("syslog udp", running.syslog_udp), ("syslog tcp", running.syslog_tcp), ("snmp udp", running.snmp_udp), ("email smtp", running.email_smtp)] {
         if let Some(addr) = addr {
             log(&format!("listening: {what} on {addr}"));
         }
     }
-    for f in &config.files {
+    for f in &manager.config().files {
         log(&format!("following: {}", f.path.display()));
     }
+    for e in &manager.config().execs {
+        log(&format!("running: {}", e.name));
+    }
+}
+
+/// Fica no ar até `stop` virar verdade. De minuto em minuto, uma linha com o que se passou;
+/// e, gerido de longe, apresenta-se ao vigia de tempos em tempos.
+fn serve(ready: Ready, stop: &AtomicBool) -> Result<(), String> {
+    let Ready { text, config, http, .. } = ready;
+    if let Some(path) = &config.log {
+        let file = std::fs::OpenOptions::new().create(true).append(true).open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let _ = LOG_FILE.set(Mutex::new(file));
+    }
+    let http = Arc::new(http);
+    let mut manager = manage::Manager::start(&text, Box::new(read_file), http.clone(), http, Arc::new(log))?;
+    listening(&manager);
     log(&format!("vigia-coletor {} sending to {} as \"{}\"", env!("CARGO_PKG_VERSION"), config.vigia, config.name));
+    let every = config.remote.as_ref().map(|r| Duration::from_secs(r.every));
+    if every.is_some() {
+        log(&format!("managed from vigia: running what was told in version {} (0 is this machine's file)", manager.applied()));
+    }
     let mut last = std::time::Instant::now();
+    let mut reported: Option<std::time::Instant> = None;
     while !stop.load(Ordering::SeqCst) {
+        if let Some(every) = every {
+            if reported.is_none_or(|at| at.elapsed() >= every) {
+                reported = Some(std::time::Instant::now());
+                let before = manager.applied();
+                manager.sync();
+                if manager.applied() != before {
+                    listening(&manager);
+                }
+            }
+        }
         std::thread::sleep(Duration::from_millis(250));
         if last.elapsed() < Duration::from_secs(60) {
             continue;
         }
         last = std::time::Instant::now();
+        let Some(running) = manager.running() else { continue };
         let s = &running.stats;
         let (dropped, pending) = running.queue();
         log(&format!(
@@ -90,7 +115,7 @@ fn serve(ready: Ready, stop: &AtomicBool) -> Result<(), String> {
         ));
     }
     log("stopping");
-    running.stop();
+    manager.stop();
     Ok(())
 }
 
@@ -192,6 +217,9 @@ fn main() {
     let ready = prepare(&path).unwrap_or_else(|e| fail(e));
     if check {
         println!("a configuração está certa: envia a {} como \"{}\"", ready.config.vigia, ready.config.name);
+        if let Some(remote) = &ready.config.remote {
+            println!("gerido pelo vigia: apresenta-se a cada {} s; de longe {} mandar ler arquivos e {} mandar rodar comandos", remote.every, if remote.allow_file { "pode" } else { "não pode" }, if remote.allow_exec { "pode" } else { "não pode" });
+        }
         if let Some((files, found, added)) = ready.from_mibs {
             println!("MIBs: {files} arquivos lidos, {found} notificações, {added} nomes acrescentados");
         }

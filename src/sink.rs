@@ -106,6 +106,26 @@ impl Sink for Http {
     }
 }
 
+impl crate::manage::Control for Http {
+    fn sync(&self, name: &str, key: &str, status: &str) -> Result<crate::manage::Told, String> {
+        let url = format!("{}/collectors/{}/sync", self.base, name);
+        // Mais curto que o envio de eventos: é quem segura a parada do coletor.
+        let request = self.agent.post(&url).timeout(Duration::from_secs(10)).set("Authorization", &format!("Bearer {key}")).set("Content-Type", "application/json");
+        match request.send_string(status) {
+            Ok(response) => {
+                let version = response.header("X-Vigia-Collector-Version").and_then(|v| v.trim().parse().ok()).ok_or("the answer has no version: is this address vigia's?")?;
+                let config = if response.status() == 204 { None } else { Some(response.into_string().map_err(|e| e.to_string())?) };
+                Ok(crate::manage::Told { version, config })
+            }
+            Err(ureq::Error::Status(code, response)) => {
+                let said = response.into_string().unwrap_or_default();
+                Err(format!("HTTP {code}: {}", said.trim().chars().take(200).collect::<String>()))
+            }
+            Err(other) => Err(other.to_string()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

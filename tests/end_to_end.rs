@@ -16,6 +16,10 @@ struct Vigia {
     got: Vec<(String, String, String)>,
     /// O que responder aos próximos pedidos; depois deles, 202.
     answers: Vec<u16>,
+    /// O que o coletor que se apresenta deve fazer: a versão e a configuração.
+    told: Option<(u64, String)>,
+    /// O que cada coletor que se apresentou disse de si.
+    reports: Vec<String>,
 }
 
 /// Um vigia de mentira: aceita pedidos, guarda-os e responde o que o teste mandou.
@@ -48,6 +52,19 @@ fn vigia() -> (String, Arc<Mutex<Vigia>>) {
             }
             let mut body = vec![0u8; length];
             reader.read_exact(&mut body).unwrap();
+            if path.starts_with("/collectors/") {
+                // Um coletor se apresentando: a configuração, se ele não roda a versão certa.
+                let said = String::from_utf8_lossy(&body).to_string();
+                let mut s = shared.lock().unwrap();
+                s.reports.push(format!("{path} {auth} {said}"));
+                let mut stream: TcpStream = reader.into_inner();
+                let _ = match &s.told {
+                    None => write!(stream, "HTTP/1.1 401 X\r\nContent-Length: 2\r\nConnection: close\r\n\r\nno"),
+                    Some((version, _)) if said.contains(&format!("\"applied\":{version},")) => write!(stream, "HTTP/1.1 204 X\r\nX-Vigia-Collector-Version: {version}\r\nConnection: close\r\n\r\n"),
+                    Some((version, config)) => write!(stream, "HTTP/1.1 200 X\r\nX-Vigia-Collector-Version: {version}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{config}", config.len()),
+                };
+                continue;
+            }
             let status = {
                 let mut s = shared.lock().unwrap();
                 let status = if s.answers.is_empty() { 202 } else { s.answers.remove(0) };
@@ -464,5 +481,87 @@ fn the_output_of_a_command_becomes_events() {
     // Parar o coletor mata o comando: não espera os dez minutos dele.
     running.stop();
     assert!(started.elapsed() < Duration::from_secs(60), "stopping waited for the command");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn the_collector_is_told_what_to_do_from_afar() {
+    use vigia_coletor::manage::Manager;
+    let (url, vigia) = vigia();
+    let dir = temp("managed");
+    let local = format!("vigia = {url}\nname = dc-sp\ndir = {}\ncollector.key = vgk_col\ncollector.every = 5\n", dir.display());
+    let said = Arc::new(Mutex::new(Vec::<String>::new()));
+    let start = |said: &Arc<Mutex<Vec<String>>>| {
+        let (said, client) = (said.clone(), http(&url));
+        Manager::start(&local, Box::new(|_| None), client.clone(), client, Arc::new(move |line: &str| said.lock().unwrap().push(line.to_string()))).unwrap()
+    };
+    let syslog = |manager: &Manager, text: &str| {
+        let to = manager.running().unwrap().syslog_udp.unwrap();
+        UdpSocket::bind("127.0.0.1:0").unwrap().send_to(format!("<27>Oct 11 22:14:15 host app: {text}").as_bytes(), to).unwrap();
+    };
+    let last = |v: &Arc<Mutex<Vigia>>| v.lock().unwrap().reports.last().cloned().unwrap_or_default();
+
+    // Sobe sem entrada nenhuma. O vigia ainda não o conhece: fica como está, e diz por quê uma vez.
+    let mut manager = start(&said);
+    assert!(manager.running().unwrap().syslog_udp.is_none() && manager.applied() == 0);
+    manager.sync();
+    manager.sync();
+    assert_eq!(said.lock().unwrap().iter().filter(|l| l.contains("could not report in") && l.contains("401")).count(), 1, "{:?}", said.lock().unwrap());
+
+    // Dito o que fazer, passa a fazer, com a chave dele valendo para a entrada.
+    vigia.lock().unwrap().told = Some((1, "# de longe\nsyslog.udp = 127.0.0.1:0\nsyslog.source = syslog\n".into()));
+    manager.sync();
+    assert_eq!((manager.applied(), manager.error()), (1, ""));
+    assert!(last(&vigia).starts_with("/collectors/dc-sp/sync Bearer vgk_col {\"app_version\":\"") && last(&vigia).contains("\"applied\":0,"), "{}", last(&vigia));
+    syslog(&manager, "first");
+    eventually("the first message", || lines(&vigia, "/in/syslog").len() == 1);
+    assert_eq!(vigia.lock().unwrap().got[0].1, "Bearer vgk_col");
+    eventually("the message counted as sent", || manager.status().contains("\"sent\":1,"));
+    manager.sync();
+    assert!(last(&vigia).contains("\"applied\":1,\"received\":1,\"sent\":1,\"dropped\":0,\"queued_bytes\":0"), "{}", last(&vigia));
+
+    // O que a máquina não deixa, o que não se lê e o que é dela são recusados: segue como estava.
+    for (version, config, why) in [
+        (2, "exec.1.command = id", "running commands is not allowed from afar"),
+        (3, "file.1.path = /etc/passwd", "reading files is not allowed from afar"),
+        (4, "syslog.udp = nowhere", "is not an address"),
+        (5, "syslog.udp = 127.0.0.1:0\nvigia = http://elsewhere", "this machine's own file"),
+        (6, "syslog.udp = 127.0.0.1:0\ncollector.allow = exec", "this machine's own file"),
+    ] {
+        vigia.lock().unwrap().told = Some((version, config.into()));
+        manager.sync();
+        assert!(manager.applied() == 1 && manager.error().starts_with(&format!("version {version}: ")) && manager.error().contains(why), "{}", manager.error());
+        // Dito ao vigia na vez seguinte, e a versão que falhou não é tentada de novo.
+        let logged = said.lock().unwrap().len();
+        manager.sync();
+        assert!(last(&vigia).contains("\"applied\":1,\"error\":\"version") && said.lock().unwrap().len() == logged, "{}", last(&vigia));
+    }
+    syslog(&manager, "second");
+    eventually("still listening as before", || lines(&vigia, "/in/syslog").len() == 2);
+
+    // Uma versão nova e boa troca o que roda, e a contagem não volta a zero.
+    vigia.lock().unwrap().told = Some((7, "syslog.udp = 127.0.0.1:0\nsyslog.source = rede\n".into()));
+    manager.sync();
+    assert_eq!((manager.applied(), manager.error()), (7, ""));
+    syslog(&manager, "third");
+    eventually("the message at the new source", || lines(&vigia, "/in/rede").len() == 1);
+    eventually("three counted", || manager.status().contains("\"received\":3,\"sent\":3,"));
+    manager.stop();
+
+    // Ao subir de novo, com o vigia fora, roda o que ouviu por último.
+    vigia.lock().unwrap().told = None;
+    let manager = start(&said);
+    assert_eq!(manager.applied(), 7);
+    assert_eq!(manager.config().syslog.as_ref().unwrap().source, "rede");
+    syslog(&manager, "fourth");
+    eventually("the message after the restart", || lines(&vigia, "/in/rede").len() == 2);
+    manager.stop();
+
+    // E um arquivo guardado que a máquina já não aceita é deixado de lado.
+    std::fs::write(dir.join("remote.conf"), "# version 9\nexec.1.command = id\n").unwrap();
+    let manager = start(&said);
+    assert!(manager.applied() == 0 && manager.running().unwrap().syslog_udp.is_none());
+    assert!(said.lock().unwrap().iter().any(|l| l.contains("version 9") && l.contains("is not used")));
+    manager.stop();
     std::fs::remove_dir_all(dir).unwrap();
 }

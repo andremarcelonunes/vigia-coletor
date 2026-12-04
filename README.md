@@ -59,7 +59,47 @@ autoridade da casa (`ca_file`), além das públicas.
   (`--service`), com reinício automático; a rotina de build o instala, roda e para num
   Windows de verdade a cada mudança.
 
+## Gerido pelo vigia
+
+Com `collector.key` no arquivo da máquina, o coletor passa a ser gerido de longe: de tempos
+em tempos (`collector.every`, 30 s) ele se apresenta ao vigia, diz como está, e recebe o que
+deve fazer. As entradas são então escritas na tela do vigia, em versões, e o arquivo da
+máquina fica com quatro linhas:
+
+```
+vigia = https://vigia.empresa.com/api
+name = dc-sp
+dir = /var/lib/vigia-coletor
+collector.key_file = /etc/vigia-coletor.key
+```
+
+- **O coletor só abre conexões de saída.** O vigia nunca o chama: a versão nova é aplicada na
+  apresentação seguinte.
+- **Uma chave só.** A chave do coletor serve para ele se apresentar e para enviar os eventos
+  das fontes que o vigia lhe deu; as entradas não precisam de chave própria.
+- **O que é da máquina não é aceito de longe**: `vigia`, `name`, `dir`, `log`, `proxy`,
+  `ca_file` e `collector.*`. O vigia recusa ao gravar, e o coletor recusa de novo ao receber.
+- **Ler arquivos e rodar comandos só onde a máquina deixou.** Por padrão, uma configuração
+  vinda de longe com `file.*`, `*_file`, `snmp.mibs_dir` ou `exec.*` é recusada. Quem
+  administra a máquina libera com `collector.allow = file`, `exec` ou os dois. Liberar `exec`
+  é dar a quem escreve no vigia o poder de rodar comandos nessa máquina.
+- **Uma versão que não serve não derruba o coletor.** Se não se lê, se a máquina não a
+  aceita ou se a porta está ocupada, ele continua com o que rodava, diz o motivo ao vigia
+  (aparece na tela) e não tenta de novo até vir outra versão.
+- **Sem o vigia, segue com o que ouviu por último**, guardado em `dir/remote.conf`, inclusive
+  depois de reiniciar.
+- As entradas do arquivo da máquina, se houver, valem só até a primeira versão chegar.
+  `snmp.names_file` e `snmp.mibs_dir` da máquina continuam valendo.
+
 ## Limites
+
+- **A troca de configuração para e sobe as entradas.** A fila em disco não se perde, mas o
+  que chegar por UDP durante a troca (uma fração de segundo) se perde.
+- **A configuração guardada no vigia e em `dir/remote.conf` fica em texto**, com as senhas
+  de SNMP que tiver. No vigia, só quem pode alterar a lê.
+- **A gestão de longe não atualiza o programa**, só a configuração. Foi testada com um
+  coletor e um vigia de verdade nesta máquina; não com muitos coletores, nem através de um
+  proxy.
 
 - **Os testes rodam em Linux, Windows e macOS** a cada mudança (`.github/workflows/ci.yml`), e
   uma etiqueta de versão publica os binários. Fora dos testes, o coletor só foi posto no ar

@@ -1,0 +1,289 @@
+//! A gestão de longe. O coletor só abre conexões de saída: de tempos em tempos ele se
+//! apresenta ao vigia, diz como está, e recebe de volta o que deve fazer. O que é da máquina
+//! (onde o vigia está, quem o coletor é, onde grava, e o que ela deixa ser decidido de
+//! longe) fica no arquivo dela e não é aceito de lá.
+
+use crate::config::{self, Config, Remote};
+use crate::json::Object;
+use crate::run::{self, Running};
+use crate::sink::Sink;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+
+/// O que o vigia respondeu a um coletor que se apresentou: a versão que ele deve rodar e,
+/// quando não é a que ele roda, a configuração.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Told {
+    pub version: u64,
+    pub config: Option<String>,
+}
+
+/// A porta por onde o coletor se apresenta.
+pub trait Control: Send + Sync {
+    fn sync(&self, name: &str, key: &str, status: &str) -> Result<Told, String>;
+}
+
+/// Onde fica guardado o que foi dito por último, para o coletor subir com isso mesmo sem o vigia.
+pub const STATE: &str = "remote.conf";
+
+fn setting(line: &str) -> Option<&str> {
+    let line = line.trim();
+    if line.is_empty() || line.starts_with('#') {
+        return None;
+    }
+    Some(line.split('=').next().unwrap_or("").trim())
+}
+
+fn of_the_machine(key: &str) -> bool {
+    matches!(key, "vigia" | "name" | "dir" | "log" | "proxy" | "ca_file") || key.starts_with("collector.")
+}
+
+/// Por que o que veio de longe não é aceito, se não é.
+pub fn refusal(told: &str, remote: &Remote) -> Option<String> {
+    for key in told.lines().filter_map(setting) {
+        if of_the_machine(key) {
+            return Some(format!("`{key}` is for this machine's own file to say, and was told from afar"));
+        }
+        if key.starts_with("exec.") && !remote.allow_exec {
+            return Some(format!("`{key}`: running commands is not allowed from afar on this machine (it takes `collector.allow = exec` in its own file)"));
+        }
+        if (key.starts_with("file.") || key.ends_with("_file") || key == "snmp.mibs_dir") && !remote.allow_file {
+            return Some(format!("`{key}`: reading files is not allowed from afar on this machine (it takes `collector.allow = file` in its own file)"));
+        }
+    }
+    None
+}
+
+/// A configuração que vale: o que é da máquina, do arquivo dela, e as entradas, de longe.
+/// As entradas do arquivo da máquina só valem enquanto nada foi dito de longe.
+pub fn effective(local: &str, told: &str) -> String {
+    let said: Vec<&str> = told.lines().filter_map(setting).collect();
+    let mut out = String::new();
+    for line in local.lines() {
+        if let Some(key) = setting(line) {
+            // Os nomes das traps são arquivos da máquina: ficam, se de longe não veio outro.
+            if of_the_machine(key) || (matches!(key, "snmp.names_file" | "snmp.mibs_dir") && !said.contains(&key)) {
+                out.push_str(line.trim());
+                out.push('\n');
+            }
+        }
+    }
+    out.push_str(told);
+    out
+}
+
+/// Acrescenta à configuração os nomes das traps tirados das MIBs do diretório dado: quantos
+/// arquivos foram lidos, quantas notificações achadas, quantos nomes acrescentados.
+pub fn finish(config: &mut Config) -> Result<Option<(usize, usize, usize)>, String> {
+    let Some(dir) = config.mibs_dir.clone() else { return Ok(None) };
+    let entries = std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    // Um arquivo que não se lê é pulado.
+    let texts: Vec<String> = entries.flatten().filter(|e| e.metadata().map(|m| m.is_file() && m.len() < 8 << 20).unwrap_or(false)).take(5000).filter_map(|e| std::fs::read(e.path()).ok()).map(|b| String::from_utf8_lossy(&b).into_owned()).collect();
+    let found = crate::mib::notifications(&texts);
+    Ok(Some((texts.len(), found.len(), config.name_from_mibs(&found))))
+}
+
+type Read = Box<dyn Fn(&str) -> Option<String> + Send>;
+type Log = Arc<dyn Fn(&str) + Send + Sync>;
+
+fn build(local: &str, told: &str, remote: &Remote, read: &Read) -> Result<Config, String> {
+    if let Some(why) = refusal(told, remote) {
+        return Err(why);
+    }
+    let mut config = config::parse(&effective(local, told), &**read).map_err(|e| e.to_string())?;
+    finish(&mut config)?;
+    Ok(config)
+}
+
+/// O coletor no ar, com o que ele roda agora e de onde isso veio.
+pub struct Manager {
+    local: String,
+    read: Read,
+    sink: Arc<dyn Sink>,
+    control: Arc<dyn Control>,
+    log: Log,
+    config: Config,
+    running: Option<Running>,
+    applied: u64,
+    /// A versão que não pôde ser aplicada: não é tentada de novo, só dita ao vigia.
+    failed: u64,
+    error: String,
+    said: String,
+    /// O que já tinha sido contado antes da última troca de configuração.
+    before: [u64; 3],
+}
+
+impl Manager {
+    /// Sobe o coletor com o arquivo da máquina e, se ele é gerido de longe e já ouviu algo,
+    /// com o que ouviu por último.
+    pub fn start(local: &str, read: Read, sink: Arc<dyn Sink>, control: Arc<dyn Control>, log: Log) -> Result<Manager, String> {
+        let mut config = config::parse(local, &*read).map_err(|e| e.to_string())?;
+        let mut applied = 0;
+        if let Some(remote) = config.remote.clone() {
+            if let Ok(saved) = std::fs::read_to_string(config.dir.join(STATE)) {
+                let (first, told) = saved.split_once('\n').unwrap_or((&saved, ""));
+                match first.strip_prefix("# version ").and_then(|v| v.trim().parse::<u64>().ok()) {
+                    Some(version) => match build(local, told, &remote, &read) {
+                        Ok(kept) => (config, applied) = (kept, version),
+                        Err(e) => log(&format!("what was last told from afar (version {version}) is not used: {e}")),
+                    },
+                    None => log("the file of what was last told from afar is not one the collector wrote; it is not used"),
+                }
+            }
+        }
+        if applied == 0 {
+            finish(&mut config)?;
+        }
+        let running = run::start(&config, sink.clone(), log.clone()).map_err(|e| format!("could not start: {e}"))?;
+        Ok(Manager { local: local.to_string(), read, sink, control, log, config, running: Some(running), applied, failed: 0, error: String::new(), said: String::new(), before: [0; 3] })
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    pub fn running(&self) -> Option<&Running> {
+        self.running.as_ref()
+    }
+
+    /// A versão do que foi dito de longe que o coletor roda; 0 é o arquivo da máquina.
+    pub fn applied(&self) -> u64 {
+        self.applied
+    }
+
+    /// Por que a versão mais nova não foi aplicada, se não foi.
+    pub fn error(&self) -> &str {
+        &self.error
+    }
+
+    fn counted(&self) -> [u64; 4] {
+        let mut now = [self.before[0], self.before[1], self.before[2], 0];
+        if let Some(r) = &self.running {
+            let (dropped, pending) = r.queue();
+            now[0] += r.stats.received.load(Ordering::Relaxed);
+            now[1] += r.stats.sent.load(Ordering::Relaxed);
+            now[2] += dropped;
+            now[3] = pending;
+        }
+        now
+    }
+
+    /// Como o coletor está, como o diz ao vigia.
+    pub fn status(&self) -> String {
+        let [received, sent, dropped, queued] = self.counted();
+        let mut o = Object::new();
+        o.str("app_version", env!("CARGO_PKG_VERSION")).uint("applied", self.applied);
+        if !self.error.is_empty() {
+            o.str("error", &self.error);
+        }
+        o.uint("received", received).uint("sent", sent).uint("dropped", dropped).uint("queued_bytes", queued);
+        o.finish()
+    }
+
+    /// Apresenta-se ao vigia uma vez e, se ele disser outra coisa a fazer, passa a fazê-la.
+    /// Quem não é gerido de longe não faz nada aqui.
+    pub fn sync(&mut self) {
+        let Some(remote) = self.config.remote.clone() else { return };
+        let told = match self.control.sync(&self.config.name, &remote.key, &self.status()) {
+            Ok(told) => told,
+            Err(e) => {
+                // Uma vez por motivo, e não a cada tentativa.
+                if self.said != e {
+                    (self.log)(&format!("could not report in to vigia: {e}"));
+                    self.said = e;
+                }
+                return;
+            }
+        };
+        if !self.said.is_empty() {
+            (self.log)("reporting in to vigia again");
+            self.said.clear();
+        }
+        let Some(text) = told.config else { return };
+        if told.version == self.applied || told.version == self.failed {
+            return;
+        }
+        match self.apply(told.version, &text, &remote) {
+            Ok(()) => {
+                self.error.clear();
+                (self.log)(&format!("now doing what was told from afar, version {}", told.version));
+            }
+            Err(e) => {
+                self.failed = told.version;
+                self.error = format!("version {}: {e}", told.version);
+                (self.log)(&format!("what was told from afar was not applied; going on as before. {}", self.error));
+            }
+        }
+    }
+
+    fn apply(&mut self, version: u64, told: &str, remote: &Remote) -> Result<(), String> {
+        let config = build(&self.local, told, remote, &self.read)?;
+        // Trocar é parar e subir de novo: o que está na fila fica no disco e segue depois.
+        let counted = self.counted();
+        self.before = [counted[0], counted[1], counted[2]];
+        if let Some(old) = self.running.take() {
+            old.stop();
+        }
+        match run::start(&config, self.sink.clone(), self.log.clone()) {
+            Ok(running) => {
+                self.running = Some(running);
+                self.config = config;
+                self.applied = version;
+                // Guardado para a próxima subida: escrito ao lado e posto no lugar de uma vez.
+                let (path, beside) = (self.config.dir.join(STATE), self.config.dir.join("remote.conf.new"));
+                if let Err(e) = std::fs::write(&beside, format!("# version {version}\n{told}")).and_then(|_| std::fs::rename(&beside, &path)) {
+                    (self.log)(&format!("what was told from afar could not be kept for the next start: {e}"));
+                }
+                Ok(())
+            }
+            Err(e) => {
+                // Não subiu (uma porta ocupada, por exemplo): volta ao que rodava.
+                match run::start(&self.config, self.sink.clone(), self.log.clone()) {
+                    Ok(running) => self.running = Some(running),
+                    Err(again) => (self.log)(&format!("and what ran before could not be started again: {again}")),
+                }
+                Err(format!("could not start: {e}"))
+            }
+        }
+    }
+
+    pub fn stop(mut self) {
+        if let Some(running) = self.running.take() {
+            running.stop();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn remote(allow_file: bool, allow_exec: bool) -> Remote {
+        Remote { key: "k".into(), every: 30, allow_file, allow_exec }
+    }
+
+    #[test]
+    fn keeps_to_the_machine_what_is_the_machines() {
+        for key in ["vigia", "name", "dir", "log", "proxy", "ca_file", "collector.key", "collector.key_file", "collector.allow", "collector.every"] {
+            let why = refusal(&format!("syslog.udp = 0.0.0.0:514\n  {key} = x"), &remote(true, true)).unwrap();
+            assert!(why.contains(key) && why.contains("this machine's own file"), "{why}");
+        }
+        // comandos e arquivos, só onde a máquina deixou
+        assert!(refusal("exec.1.command = id", &remote(true, false)).unwrap().contains("collector.allow = exec"));
+        assert_eq!(refusal("exec.1.command = id", &remote(false, true)), None);
+        for key in ["file.1.path", "file.key", "snmp.names_file", "snmp.mibs_dir", "syslog.key_file", "snmp.v3.1.auth_password_file"] {
+            assert!(refusal(&format!("{key} = /etc/x"), &remote(false, true)).unwrap().contains("collector.allow = file"), "{key}");
+            assert_eq!(refusal(&format!("{key} = /etc/x"), &remote(true, false)), None, "{key}");
+        }
+        assert_eq!(refusal("# vigia = x\n\nsyslog.udp = 0.0.0.0:514\nsnmp.v3.1.auth_password = s\nnamed = x", &remote(false, false)), None);
+    }
+
+    #[test]
+    fn the_inputs_come_from_afar_and_the_rest_from_the_machine() {
+        let local = "# o arquivo da máquina\nvigia = https://v\n name = dc-sp \ndir = /q\ncollector.key = k\nsyslog.udp = 0.0.0.0:514\nsnmp.udp = 0.0.0.0:162\nsnmp.names_file = /etc/names\nqueue.max_mb = 10\n";
+        assert_eq!(effective(local, "syslog.tcp = 0.0.0.0:601\n"), "vigia = https://v\nname = dc-sp\ndir = /q\ncollector.key = k\nsnmp.names_file = /etc/names\nsyslog.tcp = 0.0.0.0:601\n");
+        // o arquivo de nomes dito de longe vale no lugar do da máquina
+        assert_eq!(effective(local, "snmp.names_file = /other"), "vigia = https://v\nname = dc-sp\ndir = /q\ncollector.key = k\nsnmp.names_file = /other");
+        assert_eq!(effective(local, ""), "vigia = https://v\nname = dc-sp\ndir = /q\ncollector.key = k\nsnmp.names_file = /etc/names\n");
+    }
+}
