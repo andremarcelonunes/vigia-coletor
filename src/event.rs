@@ -110,6 +110,32 @@ pub fn heartbeat(collector: &str, version: &str, received: u64, sent: u64, refus
 /// Uma trap, como vai para o vigia. A comunidade não vai: é uma senha. `names` dá nome às
 /// traps de fabricante, que de outro modo seguem só pelo OID.
 pub fn snmp(collector: &str, peer: &str, received: SystemTime, t: &Trap, names: &[(String, crate::config::TrapName)]) -> String {
+    snmp_named(collector, peer, received, t, names, &crate::mib::Objects::default())
+}
+
+/// Acrescenta um campo de texto a um evento já escrito.
+pub fn with(event: &str, name: &str, value: &str) -> String {
+    let mut out = String::with_capacity(event.len() + name.len() + value.len() + 8);
+    out.push_str(event.strip_suffix('}').unwrap_or(event));
+    out.push(',');
+    crate::json::text(&mut out, name);
+    out.push(':');
+    crate::json::text(&mut out, value);
+    out.push('}');
+    out
+}
+
+/// O que identifica uma mensagem recebida da rede: quem mandou e os bytes que mandou. Dois
+/// coletores que recebem a mesma mensagem dão a ela o mesmo identificador, e o vigia fica
+/// com uma só (`-ingest-dedup-field dup`).
+pub fn dup(kind: &str, peer: &str, raw: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let hash = Sha256::new().chain_update(kind).chain_update([0]).chain_update(peer).chain_update([0]).chain_update(raw).finalize();
+    hash[..12].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Uma trap como evento, com as variáveis também pelo nome que as MIBs dão a elas.
+pub fn snmp_named(collector: &str, peer: &str, received: SystemTime, t: &Trap, names: &[(String, crate::config::TrapName)], objects: &crate::mib::Objects) -> String {
     let mut o = Object::new();
     o.str("kind", "snmp").str("collector", collector).str("peer", peer).str("version", t.version).str("trap_oid", &t.trap_oid);
     // As notificações que todo equipamento manda têm nome, e dizem se é a ida ou a volta; as
@@ -142,7 +168,29 @@ pub fn snmp(collector: &str, peer: &str, received: SystemTime, t: &Trap, names: 
         vars.push_str(&value_json(v));
     }
     vars.push('}');
-    o.raw("vars", &vars).str("ts", &rfc3339(received));
+    o.raw("vars", &vars);
+    // As mesmas variáveis pelo nome, e com o número trocado pelo que ele quer dizer, onde a MIB diz.
+    let mut named = String::from("{");
+    for (oid, v) in &t.vars {
+        let Some((name, values)) = objects.name(oid) else { continue };
+        if named.len() > 1 {
+            named.push(',');
+        }
+        crate::json::text(&mut named, &name);
+        named.push(':');
+        match v {
+            Value::Int(n) => match values.iter().find(|(k, _)| k == n) {
+                Some((_, meaning)) => crate::json::text(&mut named, meaning),
+                None => named.push_str(&n.to_string()),
+            },
+            other => named.push_str(&value_json(other)),
+        }
+    }
+    if named.len() > 1 {
+        named.push('}');
+        o.raw("named", &named);
+    }
+    o.str("ts", &rfc3339(received));
     o.finish()
 }
 
@@ -153,6 +201,25 @@ mod tests {
 
     fn at(secs: u64, millis: u32) -> SystemTime {
         UNIX_EPOCH + Duration::new(secs, millis * 1_000_000)
+    }
+
+    #[test]
+    fn names_the_variables_the_mibs_know() {
+        use crate::snmp::Trap;
+        let mut objects = crate::mib::Objects::default();
+        objects.insert("1.3.6.1.2.1.2.2.1.8", "ifOperStatus", &[(1, "up"), (2, "down")]);
+        objects.insert("1.3.6.1.2.1.2.2.1.2", "ifDescr", &[]);
+        let t = Trap { version: "2c", trap_oid: "1.3.6.1.6.3.1.1.5.3".into(), enterprise: None, agent: None, uptime: None, vars: vec![("1.3.6.1.2.1.2.2.1.8.7".into(), Value::Int(2)), ("1.3.6.1.2.1.2.2.1.2.7".into(), Value::Text("Gi0/7".into())), ("1.3.6.1.4.1.9.1".into(), Value::Int(5)), ("1.3.6.1.2.1.2.2.1.8.9".into(), Value::Int(6))], reply: None };
+        let got = snmp_named("c", "10.0.0.1", at(0, 0), &t, &[], &objects);
+        assert!(got.contains(r#""named":{"ifOperStatus.7":"down","ifDescr.7":"Gi0/7","ifOperStatus.9":6},"ts""#), "{got}");
+        assert!(got.contains(r#""vars":{"1.3.6.1.2.1.2.2.1.8.7":2,"#), "{got}");
+        // sem MIB nenhuma, nada a mais
+        assert!(!snmp("c", "10.0.0.1", at(0, 0), &t, &[]).contains("named"));
+        // o identificador é de quem mandou e do que mandou, e não de quem recebeu
+        assert_eq!(dup("syslog", "10.0.0.1", b"<27>x"), dup("syslog", "10.0.0.1", b"<27>x"));
+        assert_eq!(dup("syslog", "10.0.0.1", b"<27>x").len(), 24);
+        assert!(dup("syslog", "10.0.0.1", b"<27>x") != dup("syslog", "10.0.0.2", b"<27>x") && dup("syslog", "10.0.0.1", b"<27>x") != dup("snmp", "10.0.0.1", b"<27>x") && dup("a", "bc", b"") != dup("ab", "c", b""));
+        assert_eq!(with(r#"{"a":1}"#, "dup", "x\"y"), r#"{"a":1,"dup":"x\"y"}"#);
     }
 
     #[test]

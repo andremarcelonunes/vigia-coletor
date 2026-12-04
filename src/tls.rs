@@ -69,7 +69,7 @@ pub struct Acceptor {
 
 impl Acceptor {
     #[cfg(feature = "tls")]
-    pub fn new(cert_pem: &str, key_pem: &str) -> Result<Acceptor, String> {
+    pub fn new(cert_pem: &str, key_pem: &str, client_ca_pem: Option<&str>) -> Result<Acceptor, String> {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer};
         let certs: Vec<CertificateDer<'static>> = crate::sink::certificates(cert_pem)?.into_iter().map(CertificateDer::from).collect();
         let key = match private_key(key_pem)? {
@@ -80,18 +80,32 @@ impl Acceptor {
         // O mesmo provedor de criptografia do cliente HTTP (ver `sink`).
         #[allow(deprecated)]
         let provider = rustls::crypto::ring::default_provider();
-        let config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(provider))
-            .with_safe_default_protocol_versions()
-            .map_err(|e| e.to_string())?
-            .with_no_client_auth()
+        let provider = std::sync::Arc::new(provider);
+        let builder = rustls::ServerConfig::builder_with_provider(provider.clone()).with_safe_default_protocol_versions().map_err(|e| e.to_string())?;
+        let builder = match client_ca_pem {
+            // Com as autoridades dadas, só entra quem mostra um certificado que elas assinaram.
+            Some(pem) => {
+                let mut roots = rustls::RootCertStore::empty();
+                for der in crate::sink::certificates(pem)? {
+                    roots.add(CertificateDer::from(der)).map_err(|e| format!("a certificate of the client authorities is not accepted: {e}"))?;
+                }
+                let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(std::sync::Arc::new(roots), provider).build().map_err(|e| format!("the client authorities cannot be used: {e}"))?;
+                builder.with_client_cert_verifier(verifier)
+            }
+            None => builder.with_no_client_auth(),
+        };
+        let config = builder
             .with_single_cert(certs, key)
             .map_err(|e| format!("the certificate and the key cannot be used together: {e} (the key is RSA, ECDSA or Ed25519, with no password; an EC key names its curve)"))?;
         Ok(Acceptor { config: std::sync::Arc::new(config) })
     }
 
     #[cfg(not(feature = "tls"))]
-    pub fn new(cert_pem: &str, key_pem: &str) -> Result<Acceptor, String> {
+    pub fn new(cert_pem: &str, key_pem: &str, client_ca_pem: Option<&str>) -> Result<Acceptor, String> {
         crate::sink::certificates(cert_pem)?;
+        if let Some(pem) = client_ca_pem {
+            crate::sink::certificates(pem)?;
+        }
         private_key(key_pem)?;
         Err("this build has no TLS, so it cannot take connections under it".into())
     }
@@ -138,10 +152,11 @@ mod tests {
     #[cfg(feature = "tls")]
     #[test]
     fn takes_a_certificate_with_its_key_and_refuses_a_mismatch() {
-        assert!(Acceptor::new(CERT, KEY).is_ok());
-        assert!(Acceptor::new("not pem", KEY).err().unwrap().contains("no certificate"));
-        assert!(Acceptor::new(CERT, CERT).err().unwrap().contains("no private key"));
+        assert!(Acceptor::new(CERT, KEY, None).is_ok());
+        assert!(Acceptor::new(CERT, KEY, Some("not pem")).err().unwrap().contains("no certificate"));
+        assert!(Acceptor::new("not pem", KEY, None).err().unwrap().contains("no certificate"));
+        assert!(Acceptor::new(CERT, CERT, None).err().unwrap().contains("no private key"));
         // uma chave que não é a do certificado, ou que não é chave
-        assert!(Acceptor::new(CERT, "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----").err().unwrap().contains("cannot be used together"));
+        assert!(Acceptor::new(CERT, "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----", None).err().unwrap().contains("cannot be used together"));
     }
 }

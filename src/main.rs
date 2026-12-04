@@ -103,10 +103,12 @@ fn serve(ready: Ready, stop: &AtomicBool) -> Result<(), String> {
         let s = &running.stats;
         let (dropped, pending) = running.queue();
         log(&format!(
-            "received={} filtered={} malformed={} sent={} refused={} lost={} dropped={} queued_bytes={}",
+            "received={} filtered={} malformed={} denied={} limited={} sent={} refused={} lost={} dropped={} queued_bytes={}",
             s.received.load(Ordering::Relaxed),
             s.filtered.load(Ordering::Relaxed),
             s.malformed.load(Ordering::Relaxed),
+            s.denied.load(Ordering::Relaxed),
+            s.limited.load(Ordering::Relaxed),
             s.sent.load(Ordering::Relaxed),
             s.refused.load(Ordering::Relaxed),
             s.lost.load(Ordering::Relaxed),
@@ -221,7 +223,7 @@ fn main() {
             println!("gerido pelo vigia: apresenta-se a cada {} s; de longe {} mandar ler arquivos e {} mandar rodar comandos", remote.every, if remote.allow_file { "pode" } else { "não pode" }, if remote.allow_exec { "pode" } else { "não pode" });
         }
         if let Some((files, found, added)) = ready.from_mibs {
-            println!("MIBs: {files} arquivos lidos, {found} notificações, {added} nomes acrescentados");
+            println!("MIBs: {files} arquivos lidos, {found} notificações, {added} nomes acrescentados, {} variáveis com nome", ready.config.objects.len());
         }
         return;
     }

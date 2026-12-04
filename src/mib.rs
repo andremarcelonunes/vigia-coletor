@@ -117,18 +117,121 @@ fn braces(toks: &[Token], mut i: usize) -> Option<(String, Vec<u64>, usize)> {
     Some((parent.unwrap_or_default(), path, i))
 }
 
-/// As notificações definidas nos textos de MIB dados, com o OID de cada uma. A ordem dos
-/// arquivos não importa: os nomes são resolvidos depois de todos lidos.
+/// Os objetos das MIBs: o nome de cada variável que uma trap carrega e, onde o valor é um
+/// número com significado (`ifOperStatus`: 1 é `up`, 2 é `down`), o que cada número quer dizer.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Objects(HashMap<String, (String, Vec<(i64, String)>)>);
+
+impl Objects {
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn insert(&mut self, oid: &str, name: &str, values: &[(i64, &str)]) {
+        self.0.insert(oid.to_string(), (name.to_string(), values.iter().map(|(n, v)| (*n, v.to_string())).collect()));
+    }
+
+    /// O nome de uma variável, com a instância que a trap deu (`ifOperStatus.7`), e o que os
+    /// números dela querem dizer. A variável vem com a instância no fim do OID: procura-se
+    /// tirando números do fim, até achar o objeto.
+    pub fn name(&self, oid: &str) -> Option<(String, &[(i64, String)])> {
+        let mut end = oid.len();
+        for _ in 0..24 {
+            if let Some((name, values)) = self.0.get(&oid[..end]) {
+                return Some((format!("{name}{}", &oid[end..]), values));
+            }
+            end = oid[..end].rfind('.')?;
+        }
+        None
+    }
+}
+
+/// O que se tira das MIBs: as notificações e os objetos.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Catalog {
+    pub notifications: Vec<Notification>,
+    pub objects: Objects,
+}
+
+/// Lê `{ up(1), down(2) }` a partir da chave de abertura: os números e o que querem dizer.
+fn enumeration(toks: &[Token], mut i: usize) -> (Vec<(i64, String)>, usize) {
+    let mut out = Vec::new();
+    i += 1;
+    while i < toks.len() && toks[i] != Token::Close {
+        if let (Token::Word(w), Some(Token::Other), Some(Token::Number(n))) = (&toks[i], toks.get(i + 1), toks.get(i + 2)) {
+            if out.len() < 512 {
+                out.push((*n as i64, w.clone()));
+            }
+            i += 2;
+        }
+        i += 1;
+    }
+    (out, i)
+}
+
+/// As notificações definidas nos textos de MIB dados, com o OID de cada uma.
 pub fn notifications(texts: &[String]) -> Vec<Notification> {
+    read(texts).notifications
+}
+
+/// As notificações e os objetos definidos nos textos de MIB dados. A ordem dos arquivos não
+/// importa: os nomes são resolvidos depois de todos lidos.
+pub fn read(texts: &[String]) -> Catalog {
+    // O tipo de um objeto: os números ditos ali mesmo, ou o nome de um tipo definido à parte.
+    enum Syntax {
+        Values(Vec<(i64, String)>),
+        Named(String),
+    }
+    let mut objects: Vec<(String, Option<Syntax>)> = Vec::new();
+    let mut types: HashMap<String, Vec<(i64, String)>> = HashMap::new();
     let mut nodes: HashMap<String, Node> = HashMap::new();
     let mut found: Vec<(String, Option<(String, u64)>)> = Vec::new(); // nome, e para TRAP-TYPE: (enterprise, número)
     for text in texts {
         let toks = tokens(text);
         let mut current: Option<(String, &str)> = None;
         let mut enterprise: Option<String> = None;
+        let mut syntax: Option<Syntax> = None;
+        // Um tipo sendo definido (`IfOperStatus ::= TEXTUAL-CONVENTION ... SYNTAX INTEGER { ... }`).
+        let mut defining: Option<String> = None;
         let mut i = 0;
         while i < toks.len() {
             match &toks[i] {
+                Token::Word(w) if w == "SYNTAX" => {
+                    let values = match (toks.get(i + 1), toks.get(i + 2)) {
+                        (Some(Token::Word(_)), Some(Token::Open)) => {
+                            let (values, end) = enumeration(&toks, i + 2);
+                            i = end;
+                            Some(Syntax::Values(values))
+                        }
+                        (Some(Token::Word(t)), _) => Some(Syntax::Named(t.clone())),
+                        _ => None,
+                    };
+                    match (&current, defining.take(), values) {
+                        (Some((_, "OBJECT-TYPE")), _, v) => syntax = v,
+                        (None, Some(name), Some(Syntax::Values(v))) if !v.is_empty() => {
+                            types.insert(name, v);
+                        }
+                        _ => {}
+                    }
+                }
+                // Um tipo: `Nome ::= TEXTUAL-CONVENTION`, ou `Nome ::= INTEGER { ... }` direto.
+                Token::Word(w) if current.is_none() && w.starts_with(|c: char| c.is_ascii_uppercase()) && toks.get(i + 1) == Some(&Token::Assign) => {
+                    match (toks.get(i + 2), toks.get(i + 3)) {
+                        (Some(Token::Word(t)), _) if t == "TEXTUAL-CONVENTION" => defining = Some(w.clone()),
+                        (Some(Token::Word(_)), Some(Token::Open)) => {
+                            let (values, end) = enumeration(&toks, i + 3);
+                            if !values.is_empty() {
+                                types.insert(w.clone(), values);
+                            }
+                            i = end;
+                        }
+                        _ => {}
+                    }
+                }
                 Token::Word(w) if w.starts_with(|c: char| c.is_ascii_lowercase()) => {
                     if let Some(Token::Word(next)) = toks.get(i + 1) {
                         if let Some(kind) = KINDS.iter().find(|k| *k == next) {
@@ -136,6 +239,7 @@ pub fn notifications(texts: &[String]) -> Vec<Notification> {
                             if *kind != "OBJECT" || matches!(toks.get(i + 2), Some(Token::Word(t)) if t == "IDENTIFIER") {
                                 current = Some((w.clone(), kind));
                                 enterprise = None;
+                                syntax = None;
                             }
                         }
                     }
@@ -152,6 +256,9 @@ pub fn notifications(texts: &[String]) -> Vec<Notification> {
                                 if let Some((parent, path, end)) = braces(&toks, i + 1) {
                                     if kind == "NOTIFICATION-TYPE" {
                                         found.push((name.clone(), None));
+                                    }
+                                    if kind == "OBJECT-TYPE" {
+                                        objects.push((name.clone(), syntax.take()));
                                     }
                                     nodes.insert(name, Node { parent, path });
                                     i = end;
@@ -200,7 +307,17 @@ pub fn notifications(texts: &[String]) -> Vec<Notification> {
         .collect();
     out.sort_by(|a, b| a.oid.cmp(&b.oid).then(a.name.cmp(&b.name)));
     out.dedup();
-    out
+    let mut named = Objects::default();
+    for (name, syntax) in objects {
+        let Some(oid) = resolve(&name, &nodes, &roots, 0) else { continue };
+        let values = match syntax {
+            Some(Syntax::Values(v)) => v,
+            Some(Syntax::Named(t)) => types.get(&t).cloned().unwrap_or_default(),
+            None => Vec::new(),
+        };
+        named.0.insert(oid, (name, values));
+    }
+    Catalog { notifications: out, objects: named }
 }
 
 /// As terminações que dizem que uma notificação é a volta de outra, e as que só dizem a ida.
@@ -228,6 +345,39 @@ pub fn reading(name: &str) -> (String, &'static str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_the_objects_and_what_their_numbers_mean() {
+        let text = r#"
+            ACME-MIB DEFINITIONS ::= BEGIN
+            acme OBJECT IDENTIFIER ::= { enterprises 99999 }
+            AcmeState ::= TEXTUAL-CONVENTION
+                STATUS current
+                DESCRIPTION "the state { of(9) } a thing"
+                SYNTAX INTEGER { ok(1), failed(2) }
+            AcmeLevel ::= INTEGER { low(1), high(2) }
+            acmeFanTable OBJECT-TYPE SYNTAX SEQUENCE OF AcmeFanEntry MAX-ACCESS not-accessible STATUS current DESCRIPTION "fans" ::= { acme 1 }
+            acmeFanStatus OBJECT-TYPE
+                SYNTAX INTEGER { up(1), down(2), -- commented(3)
+                                 testing(3) }
+                MAX-ACCESS read-only STATUS current DESCRIPTION "x" ::= { acmeFanTable 1 4 }
+            acmeFanState OBJECT-TYPE SYNTAX AcmeState MAX-ACCESS read-only STATUS current DESCRIPTION "x" ::= { acmeFanTable 1 5 }
+            acmeFanLevel OBJECT-TYPE SYNTAX AcmeLevel MAX-ACCESS read-only STATUS current DESCRIPTION "x" ::= { acmeFanTable 1 6 }
+            acmeFanName OBJECT-TYPE SYNTAX DisplayString (SIZE (0..255)) MAX-ACCESS read-only STATUS current DESCRIPTION "x" ::= { acmeFanTable 1 2 }
+            acmeFanDown NOTIFICATION-TYPE OBJECTS { acmeFanStatus } STATUS current DESCRIPTION "x" ::= { acme 0 1 }
+            END"#;
+        let catalog = read(&[text.to_string()]);
+        assert_eq!(catalog.notifications, vec![Notification { oid: "1.3.6.1.4.1.99999.0.1".into(), name: "acmeFanDown".into() }]);
+        let o = &catalog.objects;
+        assert_eq!(o.len(), 5);
+        let (name, values) = o.name("1.3.6.1.4.1.99999.1.1.4.7").unwrap();
+        assert_eq!((name.as_str(), values), ("acmeFanStatus.7", &[(1, "up".to_string()), (2, "down".to_string()), (3, "testing".to_string())][..]));
+        assert_eq!(o.name("1.3.6.1.4.1.99999.1.1.5.7.2").unwrap(), ("acmeFanState.7.2".to_string(), &[(1, "ok".to_string()), (2, "failed".to_string())][..]));
+        assert_eq!(o.name("1.3.6.1.4.1.99999.1.1.6").unwrap().1.len(), 2);
+        assert_eq!(o.name("1.3.6.1.4.1.99999.1.1.2.1").unwrap(), ("acmeFanName.1".to_string(), &[][..]));
+        assert_eq!(o.name("1.3.6.1.4.1.99998.1"), None);
+        assert_eq!(o.name("nothing"), None);
+    }
 
     const ACME: &str = r#"
 ACME-MIB DEFINITIONS ::= BEGIN

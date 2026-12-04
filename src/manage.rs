@@ -62,7 +62,7 @@ pub fn effective(local: &str, told: &str) -> String {
     for line in local.lines() {
         if let Some(key) = setting(line) {
             // Os nomes das traps e o certificado são arquivos da máquina: ficam, se de longe não veio outro.
-            if of_the_machine(key) || (matches!(key, "snmp.names_file" | "snmp.mibs_dir" | "tls.cert_file" | "tls.key_file") && !said.contains(&key)) {
+            if of_the_machine(key) || (matches!(key, "snmp.names_file" | "snmp.mibs_dir" | "tls.cert_file" | "tls.key_file" | "tls.client_ca_file") && !said.contains(&key)) {
                 out.push_str(line.trim());
                 out.push('\n');
             }
@@ -79,8 +79,23 @@ pub fn finish(config: &mut Config) -> Result<Option<(usize, usize, usize)>, Stri
     let entries = std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     // Um arquivo que não se lê é pulado.
     let texts: Vec<String> = entries.flatten().filter(|e| e.metadata().map(|m| m.is_file() && m.len() < 8 << 20).unwrap_or(false)).take(5000).filter_map(|e| std::fs::read(e.path()).ok()).map(|b| String::from_utf8_lossy(&b).into_owned()).collect();
-    let found = crate::mib::notifications(&texts);
-    Ok(Some((texts.len(), found.len(), config.name_from_mibs(&found))))
+    let catalog = crate::mib::read(&texts);
+    let added = config.name_from_mibs(&catalog.notifications);
+    config.objects = catalog.objects;
+    Ok(Some((texts.len(), catalog.notifications.len(), added)))
+}
+
+/// Escreve um arquivo que só o dono lê: o que vem de longe pode ter senhas da rede.
+fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)?.write_all(text.as_bytes())
 }
 
 type Read = Box<dyn Fn(&str) -> Option<String> + Send>;
@@ -231,7 +246,7 @@ impl Manager {
                 self.applied = version;
                 // Guardado para a próxima subida: escrito ao lado e posto no lugar de uma vez.
                 let (path, beside) = (self.config.dir.join(STATE), self.config.dir.join("remote.conf.new"));
-                if let Err(e) = std::fs::write(&beside, format!("# version {version}\n{told}")).and_then(|_| std::fs::rename(&beside, &path)) {
+                if let Err(e) = write_private(&beside, &format!("# version {version}\n{told}")).and_then(|_| std::fs::rename(&beside, &path)) {
                     (self.log)(&format!("what was told from afar could not be kept for the next start: {e}"));
                 }
                 Ok(())

@@ -8,6 +8,7 @@ use crate::sink::{Outcome, Sink};
 use crate::spool::Spool;
 use crate::email::{Reply, Session};
 use crate::tail::{self, Tail};
+use crate::guard::{Allow, Limiter};
 use crate::tls::{Acceptor, Conn};
 use crate::{event, snmp, syslog};
 use std::io::{self, Read, Write};
@@ -33,6 +34,10 @@ pub struct Stats {
     /// Eventos que não puderam ser gravados na fila.
     pub lost: AtomicU64,
     pub connections: AtomicU64,
+    /// Recusados por virem de uma rede que não está na lista.
+    pub denied: AtomicU64,
+    /// Largados por quem os mandou ter passado do teto por segundo.
+    pub limited: AtomicU64,
 }
 
 pub struct Running {
@@ -80,17 +85,34 @@ fn keep(spool: &Mutex<Spool>, shared: &Shared, line: &str) {
     }
 }
 
-fn on_syslog(raw: &[u8], peer: &str, min: u8, spool: &Mutex<Spool>, shared: &Shared) {
+/// O que o syslog deixa passar: a severidade mínima, as palavras que fazem largar, e o teto
+/// de cada um que manda.
+struct SyslogIn {
+    min: u8,
+    drop: Vec<String>,
+    rate: u32,
+    limiter: Mutex<Limiter>,
+}
+
+fn on_syslog(raw: &[u8], peer: &str, how: &SyslogIn, spool: &Mutex<Spool>, shared: &Shared) {
     shared.stats.received.fetch_add(1, Ordering::Relaxed);
+    if how.rate > 0 && !how.limiter.lock().unwrap_or_else(|e| e.into_inner()).allows(peer, how.rate, std::time::Instant::now()) {
+        shared.stats.limited.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
     let message = syslog::parse(raw);
-    if message.severity > min {
+    let unwanted = !how.drop.is_empty() && {
+        let text = message.text.to_lowercase();
+        how.drop.iter().any(|w| text.contains(w.as_str()))
+    };
+    if message.severity > how.min || unwanted {
         shared.stats.filtered.fetch_add(1, Ordering::Relaxed);
         return;
     }
-    keep(spool, shared, &event::syslog(&shared.name, peer, SystemTime::now(), &message));
+    keep(spool, shared, &event::with(&event::syslog(&shared.name, peer, SystemTime::now(), &message), "dup", &event::dup("syslog", peer, raw)));
 }
 
-fn connection(mut stream: Conn, peer: String, min: u8, spool: Arc<Mutex<Spool>>, shared: Arc<Shared>) {
+fn connection(mut stream: Conn, peer: String, min: Arc<SyslogIn>, spool: Arc<Mutex<Spool>>, shared: Arc<Shared>) {
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 8192];
     while !shared.stop.load(Ordering::Relaxed) {
@@ -99,7 +121,7 @@ fn connection(mut stream: Conn, peer: String, min: u8, spool: Arc<Mutex<Spool>>,
             Ok(n) => {
                 buffer.extend_from_slice(&chunk[..n]);
                 for frame in syslog::frames(&mut buffer, MAX_MESSAGE) {
-                    on_syslog(&frame, &peer, min, &spool, &shared);
+                    on_syslog(&frame, &peer, &min, &spool, &shared);
                 }
             }
             Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted) => {}
@@ -108,7 +130,7 @@ fn connection(mut stream: Conn, peer: String, min: u8, spool: Arc<Mutex<Spool>>,
     }
     // O que ficou sem quebra de linha no fim da conexão ainda é uma mensagem.
     if !buffer.is_empty() && buffer.len() <= MAX_MESSAGE {
-        on_syslog(&buffer, &peer, min, &spool, &shared);
+        on_syslog(&buffer, &peer, &min, &spool, &shared);
     }
     shared.stats.connections.fetch_sub(1, Ordering::Relaxed);
 }
@@ -182,11 +204,14 @@ fn smtp(stream: TcpStream, peer: String, config: Arc<Config>, tls: Option<Arc<Ac
 }
 
 /// Aceita conexões e entrega cada uma a `serve`, com um teto de conexões ao mesmo tempo.
-fn accept(listener: TcpListener, shared: Arc<Shared>, serve: impl Fn(TcpStream, String) + Send + Sync + 'static) {
+fn accept(listener: TcpListener, allow: Allow, shared: Arc<Shared>, serve: impl Fn(TcpStream, String) + Send + Sync + 'static) {
     let serve = Arc::new(serve);
     let mut workers: Vec<JoinHandle<()>> = Vec::new();
     while !shared.stop.load(Ordering::Relaxed) {
         match listener.accept() {
+            Ok((_, peer)) if !allow.allows(peer.ip()) => {
+                shared.stats.denied.fetch_add(1, Ordering::Relaxed);
+            }
             Ok((stream, peer)) => {
                 // Um teto de conexões: quem escuta numa rede não escolhe quem liga.
                 if shared.stats.connections.load(Ordering::Relaxed) >= MAX_CONNECTIONS {
@@ -303,7 +328,7 @@ pub fn start(config: &Config, sink: Arc<dyn Sink>, log: Arc<dyn Fn(&str) + Send 
     let whole = Arc::new(config.clone());
     // O certificado do coletor, para o syslog sob TLS e o STARTTLS do e-mail.
     let acceptor = match &config.tls {
-        Some(tls) => Some(Arc::new(Acceptor::new(&tls.cert_pem, &tls.key_pem).map_err(io::Error::other)?)),
+        Some(tls) => Some(Arc::new(Acceptor::new(&tls.cert_pem, &tls.key_pem, tls.client_ca_pem.as_deref()).map_err(io::Error::other)?)),
         None => None,
     };
     let named = |what: &str| thread::Builder::new().name(what.to_string());
@@ -311,17 +336,21 @@ pub fn start(config: &Config, sink: Arc<dyn Sink>, log: Arc<dyn Fn(&str) + Send 
     if let Some(input) = &config.syslog {
         let spool = Arc::new(Mutex::new(Spool::open(&config.dir.join("syslog"), config.queue_bytes)?));
         running.spools.push(spool.clone());
-        let min = config.syslog_min;
+        let min = Arc::new(SyslogIn { min: config.syslog_min, drop: config.syslog_drop.clone(), rate: config.syslog_rate, limiter: Mutex::new(Limiter::default()) });
         if let Some(addr) = input.udp {
             let socket = UdpSocket::bind(addr)?;
             socket.set_read_timeout(Some(TICK))?;
             running.syslog_udp = Some(socket.local_addr()?);
-            let (spool, shared) = (spool.clone(), shared.clone());
+            let (spool, shared, min, allow) = (spool.clone(), shared.clone(), min.clone(), config.syslog_allow.clone());
             running.threads.push(named("syslog-udp").spawn(move || {
                 let mut buffer = vec![0u8; MAX_MESSAGE];
                 while !shared.stop.load(Ordering::Relaxed) {
                     if let Ok((n, peer)) = socket.recv_from(&mut buffer) {
-                        on_syslog(&buffer[..n], &peer.ip().to_string(), min, &spool, &shared);
+                        if !allow.allows(peer.ip()) {
+                            shared.stats.denied.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        on_syslog(&buffer[..n], &peer.ip().to_string(), &min, &spool, &shared);
                     }
                 }
             })?);
@@ -330,12 +359,12 @@ pub fn start(config: &Config, sink: Arc<dyn Sink>, log: Arc<dyn Fn(&str) + Send 
             let listener = TcpListener::bind(addr)?;
             listener.set_nonblocking(true)?;
             running.syslog_tcp = Some(listener.local_addr()?);
-            let (spool, shared) = (spool.clone(), shared.clone());
+            let (spool, shared, min, allow) = (spool.clone(), shared.clone(), min.clone(), config.syslog_allow.clone());
             running.threads.push(named("syslog-tcp").spawn(move || {
                 let each = shared.clone();
-                accept(listener, shared, move |stream, peer| {
+                accept(listener, allow, shared, move |stream, peer| {
                     let _ = stream.set_read_timeout(Some(TICK));
-                    connection(Conn::Plain(stream), peer, min, spool.clone(), each.clone())
+                    connection(Conn::Plain(stream), peer, min.clone(), spool.clone(), each.clone())
                 })
             })?);
         }
@@ -343,14 +372,14 @@ pub fn start(config: &Config, sink: Arc<dyn Sink>, log: Arc<dyn Fn(&str) + Send 
             let listener = TcpListener::bind(addr)?;
             listener.set_nonblocking(true)?;
             running.syslog_tls = Some(listener.local_addr()?);
-            let (spool, shared, acceptor) = (spool.clone(), shared.clone(), acceptor.clone());
+            let (spool, shared, acceptor, min, allow) = (spool.clone(), shared.clone(), acceptor.clone(), min.clone(), config.syslog_allow.clone());
             running.threads.push(named("syslog-tls").spawn(move || {
                 let each = shared.clone();
-                accept(listener, shared, move |stream, peer| {
+                accept(listener, allow, shared, move |stream, peer| {
                     let _ = stream.set_read_timeout(Some(TICK));
                     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
                     match acceptor.accept(stream) {
-                        Ok(secure) => connection(secure, peer, min, spool.clone(), each.clone()),
+                        Ok(secure) => connection(secure, peer, min.clone(), spool.clone(), each.clone()),
                         Err(_) => {
                             each.stats.connections.fetch_sub(1, Ordering::Relaxed);
                         }
@@ -370,6 +399,8 @@ pub fn start(config: &Config, sink: Arc<dyn Sink>, log: Arc<dyn Fn(&str) + Send 
             socket.set_read_timeout(Some(TICK))?;
             running.snmp_udp = Some(socket.local_addr()?);
             let (spool, shared, names, users) = (spool.clone(), shared.clone(), config.trap_names.clone(), config.snmp_users.clone());
+            let (allow, rate, objects) = (config.snmp_allow.clone(), config.snmp_rate, config.objects.clone());
+            let mut limiter = Limiter::default();
             // Com usuários de v3, o coletor é autoridade: tem identificador próprio, que não
             // muda, e conta as vezes em que subiu. É o que deixa responder a INFORMs v3.
             let engine = if users.is_empty() { None } else { Some(engine(&config.dir)?) };
@@ -380,12 +411,22 @@ pub fn start(config: &Config, sink: Arc<dyn Sink>, log: Arc<dyn Fn(&str) + Send 
                 let mut unique = random();
                 while !shared.stop.load(Ordering::Relaxed) {
                     let Ok((n, peer)) = socket.recv_from(&mut buffer) else { continue };
+                    if !allow.allows(peer.ip()) {
+                        shared.stats.denied.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                    let from = peer.ip().to_string();
+                    if rate > 0 && !limiter.allows(&from, rate, std::time::Instant::now()) {
+                        shared.stats.received.fetch_add(1, Ordering::Relaxed);
+                        shared.stats.limited.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
                     unique = unique.wrapping_add(1);
                     let authority = engine.as_ref().map(|(id, boots)| snmp::Authority { id, boots: *boots, time: started.elapsed().as_secs() as u32, unique });
                     match snmp::receive(&buffer[..n], &users, authority.as_ref()) {
                         Ok(snmp::Got::Trap(trap)) => {
                             shared.stats.received.fetch_add(1, Ordering::Relaxed);
-                            keep(&spool, &shared, &event::snmp(&shared.name, &peer.ip().to_string(), SystemTime::now(), &trap, &names));
+                            keep(&spool, &shared, &event::with(&event::snmp_named(&shared.name, &from, SystemTime::now(), &trap, &names, &objects), "dup", &event::dup("snmp", &from, &buffer[..n])));
                             // Quem mandou um INFORM espera a resposta, e repete se não a recebe.
                             if let Some(reply) = &trap.reply {
                                 let _ = socket.send_to(reply, peer);
@@ -419,10 +460,10 @@ pub fn start(config: &Config, sink: Arc<dyn Sink>, log: Arc<dyn Fn(&str) + Send 
             let listener = TcpListener::bind(addr)?;
             listener.set_nonblocking(true)?;
             running.email_smtp = Some(listener.local_addr()?);
-            let (spool, shared, whole, acceptor) = (spool.clone(), shared.clone(), whole.clone(), acceptor.clone());
+            let (spool, shared, whole, acceptor, allow) = (spool.clone(), shared.clone(), whole.clone(), acceptor.clone(), config.email_allow.clone());
             running.threads.push(named("email-smtp").spawn(move || {
                 let each = shared.clone();
-                accept(listener, shared, move |stream, peer| smtp(stream, peer, whole.clone(), acceptor.clone(), spool.clone(), each.clone()))
+                accept(listener, allow, shared, move |stream, peer| smtp(stream, peer, whole.clone(), acceptor.clone(), spool.clone(), each.clone()))
             })?);
         }
         let (input, sink, shared) = (input.clone(), sink.clone(), shared.clone());

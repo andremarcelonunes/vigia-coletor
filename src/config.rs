@@ -50,6 +50,17 @@ pub struct Config {
     pub ca_file: Option<PathBuf>,
     /// Um arquivo para onde vai o que o coletor diz: um serviço não tem tela.
     pub log: Option<PathBuf>,
+    /// O que as MIBs dizem das variáveis das traps: o nome, e o que os números querem dizer.
+    pub objects: crate::mib::Objects,
+    /// De que redes cada entrada aceita; vazia, de qualquer uma.
+    pub syslog_allow: crate::guard::Allow,
+    pub snmp_allow: crate::guard::Allow,
+    pub email_allow: crate::guard::Allow,
+    /// O teto de mensagens por segundo de cada um que manda; 0 é sem teto.
+    pub syslog_rate: u32,
+    pub snmp_rate: u32,
+    /// Palavras que, numa mensagem de syslog, fazem o coletor não a enviar.
+    pub syslog_drop: Vec<String>,
     /// Onde o syslog escuta sob TLS (RFC 5425), e o certificado que o coletor mostra ali e no
     /// STARTTLS do e-mail.
     pub syslog_tls: Option<SocketAddr>,
@@ -63,6 +74,8 @@ pub struct Config {
 pub struct Tls {
     pub cert_pem: String,
     pub key_pem: String,
+    /// Quando dada, só entra quem mostra um certificado assinado por estas autoridades.
+    pub client_ca_pem: Option<String>,
 }
 
 impl std::fmt::Debug for Tls {
@@ -111,6 +124,13 @@ impl Config {
             proxy: None,
             ca_file: None,
             log: None,
+            objects: crate::mib::Objects::default(),
+            syslog_allow: Default::default(),
+            snmp_allow: Default::default(),
+            email_allow: Default::default(),
+            syslog_rate: 0,
+            snmp_rate: 0,
+            syslog_drop: Vec::new(),
             syslog_tls: None,
             tls: None,
             remote: None,
@@ -210,10 +230,10 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
             return Err(Invalid(format!("line {}: expected `name = value`", n + 1)));
         };
         let (key, value) = (key.trim(), value.trim());
-        const KNOWN: [&str; 41] = [
+        const KNOWN: [&str; 49] = [
             "vigia", "name", "dir", "log", "queue.max_mb", "proxy", "ca_file", "syslog.udp", "syslog.tcp", "syslog.source", "syslog.key", "syslog.key_file", "syslog.min_severity", "snmp.udp", "snmp.source",
             "snmp.key", "snmp.key_file", "snmp.names_file", "snmp.mibs_dir", "email.smtp", "email.source", "email.key", "email.key_file", "email.max_kb", "email.recovered_words", "email.problem_words", "file.source",
-            "file.key", "file.key_file", "heartbeat.source", "heartbeat.key", "heartbeat.key_file", "heartbeat.every", "heartbeat.off", "collector.key", "collector.key_file", "collector.every", "collector.allow", "tls.cert_file", "tls.key_file", "syslog.tls",
+            "file.key", "file.key_file", "heartbeat.source", "heartbeat.key", "heartbeat.key_file", "heartbeat.every", "heartbeat.off", "collector.key", "collector.key_file", "collector.every", "collector.allow", "tls.cert_file", "tls.key_file", "syslog.tls", "tls.client_ca_file", "allow", "syslog.allow", "snmp.allow", "email.allow", "syslog.max_per_second", "snmp.max_per_second", "syslog.drop",
         ];
         // Os arquivos são numerados: file.1.path, file.1.match, file.1.severity.
         let numbered = key.strip_prefix("file.").and_then(|r| r.split_once('.')).is_some_and(|(n, f)| n.parse::<u32>().is_ok() && matches!(f, "path" | "match" | "severity"));
@@ -267,12 +287,32 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
             let cert_pem = read(&cert).ok_or_else(|| Invalid(format!("`tls.cert_file`: {cert} could not be read")))?;
             let key_pem = read(&key).ok_or_else(|| Invalid(format!("`tls.key_file`: {key} could not be read")))?;
             // Conferido já: um certificado que não serve é dito ao ler a configuração, e não à primeira conexão.
-            crate::tls::Acceptor::new(&cert_pem, &key_pem).map_err(|e| Invalid(format!("`tls.cert_file` and `tls.key_file`: {e}")))?;
-            Some(Tls { cert_pem, key_pem })
+            let client_ca_pem = match get("tls.client_ca_file") {
+                Some(file) => Some(read(&file).ok_or_else(|| Invalid(format!("`tls.client_ca_file`: {file} could not be read")))?),
+                None => None,
+            };
+            crate::tls::Acceptor::new(&cert_pem, &key_pem, client_ca_pem.as_deref()).map_err(|e| Invalid(format!("`tls.cert_file`, `tls.key_file` and `tls.client_ca_file`: {e}")))?;
+            Some(Tls { cert_pem, key_pem, client_ca_pem })
         }
         (None, None) => None,
         _ => return Err(Invalid("`tls.cert_file` and `tls.key_file` go together: the certificate the collector shows, and its key".into())),
     };
+    if tls.is_none() && get("tls.client_ca_file").is_some() {
+        return Err(Invalid("`tls.client_ca_file` needs `tls.cert_file` and `tls.key_file`".into()));
+    }
+    // De onde se aceita: a lista de cada entrada, ou a de todas.
+    let allow = |key: &str| -> Result<crate::guard::Allow, Invalid> {
+        let list = get(key).or_else(|| get("allow")).unwrap_or_default();
+        crate::guard::Allow::parse(&list).map_err(|e| Invalid(format!("`{}`: {e}", if get(key).is_some() { key } else { "allow" })))
+    };
+    let (syslog_allow, snmp_allow, email_allow) = (allow("syslog.allow")?, allow("snmp.allow")?, allow("email.allow")?);
+    let rate = |key: &str| -> Result<u32, Invalid> {
+        match get(key) {
+            Some(v) => v.parse().ok().filter(|n| (1..=1_000_000).contains(n)).ok_or_else(|| Invalid(format!("`{key}`: {v:?} is not a number of messages a second, from 1 to 1000000"))),
+            None => Ok(0),
+        }
+    };
+    let (syslog_rate, snmp_rate) = (rate("syslog.max_per_second")?, rate("snmp.max_per_second")?);
     let syslog_tls = addr("syslog.tls")?;
     if syslog_tls.is_some() && tls.is_none() {
         return Err(Invalid("`syslog.tls` needs `tls.cert_file` and `tls.key_file`: the certificate the collector shows".into()));
@@ -436,6 +476,13 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
         proxy,
         ca_file: get("ca_file").map(PathBuf::from),
         log: get("log").map(PathBuf::from),
+        objects: crate::mib::Objects::default(),
+        syslog_allow,
+        snmp_allow,
+        email_allow,
+        syslog_rate,
+        snmp_rate,
+        syslog_drop: get("syslog.drop").map(|d| d.split(',').map(|w| w.trim().to_lowercase()).filter(|w| !w.is_empty()).collect()).unwrap_or_default(),
         syslog_tls,
         tls,
         remote,
@@ -493,6 +540,13 @@ mod tests {
         assert_eq!((m.syslog.unwrap().key.as_str(), m.snmp.unwrap().key.as_str(), m.heartbeat.unwrap().key.as_str()), ("vgk_col", "other", "vgk_col"));
         for (bad, want) in [("collector.every = 10", "need `collector.key`"), ("collector.key = k\ncollector.allow = shell", "is not `file` or `exec`"), ("collector.key = k\ncollector.every = 1", "between 5 and 3600"), ("collector.key = k\ncollector.key_file = /k", "give one of them"), ("collector.key_file = /k", "could not be read")] {
             assert!(parse(&format!("vigia = https://v\ndir = /q\n{bad}"), &no_files).unwrap_err().0.contains(want), "{bad}");
+        }
+        // quem pode mandar, quanto, e o que não se envia
+        let g = parse("vigia = https://v\ndir = /q\nallow = 10.0.0.0/8\nsnmp.allow = 192.168.0.0/16\nsyslog.udp = 0.0.0.0:514\nsyslog.key = k\nsyslog.max_per_second = 50\nsyslog.drop = Debug , heartbeat\nsnmp.udp = 0.0.0.0:162\nsnmp.key = k", &no_files).unwrap();
+        assert!(g.syslog_allow.allows("10.1.1.1".parse().unwrap()) && !g.syslog_allow.allows("192.168.1.1".parse().unwrap()) && g.snmp_allow.allows("192.168.1.1".parse().unwrap()) && !g.snmp_allow.allows("10.1.1.1".parse().unwrap()));
+        assert_eq!((g.syslog_rate, g.snmp_rate, g.syslog_drop), (50, 0, vec!["debug".to_string(), "heartbeat".to_string()]));
+        for (bad, want) in [("allow = everyone", "`allow`:"), ("syslog.allow = 10.0.0.0/40", "`syslog.allow`:"), ("syslog.max_per_second = 0", "messages a second"), ("tls.client_ca_file = /ca", "needs `tls.cert_file`")] {
+            assert!(parse(&format!("vigia = https://v\ndir = /q\nsyslog.udp = 0.0.0.0:514\nsyslog.key = k\n{bad}"), &no_files).unwrap_err().0.contains(want), "{bad}");
         }
         // TLS na entrada: o certificado e a chave vão juntos, e o syslog sob TLS precisa deles
         let pems = |file: &str| match file {

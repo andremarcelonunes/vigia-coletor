@@ -656,7 +656,7 @@ mod under_tls {
         let any = "127.0.0.1:0".parse().ok();
         let mut c = Config::bare(url, dir);
         c.name = "teste".into();
-        c.tls = Some(vigia_coletor::config::Tls { cert_pem: CERT.into(), key_pem: KEY.into() });
+        c.tls = Some(vigia_coletor::config::Tls { cert_pem: CERT.into(), key_pem: KEY.into(), client_ca_pem: None });
         c.syslog = Some(Input { udp: None, tcp: None, source: "syslog".into(), key: "vgk_sys".into() });
         c.syslog_tls = any;
         c.email = Some(Input { udp: None, tcp: any, source: "email".into(), key: "vgk_mail".into() });
@@ -690,6 +690,41 @@ mod under_tls {
         assert!(!lines(&vigia, "/in/syslog").iter().any(|l| l.contains("in the clear")));
         drop(tls);
         eventually("the connections closed", || running.stats.connections.load(Ordering::Relaxed) == 0);
+        running.stop();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn with_client_authorities_only_who_shows_a_certificate_gets_in() {
+        let (url, vigia) = vigia();
+        let dir = temp("syslog-mtls");
+        let mut cfg = secured(&url, &dir);
+        // A autoridade dos clientes é o próprio certificado de teste: só ele mesmo entra.
+        cfg.tls.as_mut().unwrap().client_ca_pem = Some(CERT.into());
+        let running = run::start(&cfg, http(&url), Arc::new(|_: &str| {})).unwrap();
+        let to = running.syslog_tls.unwrap();
+        // Sem certificado, o aperto de mãos é recusado.
+        let mut anonymous = client(TcpStream::connect(to).unwrap());
+        let _ = anonymous.write_all(b"<27>Oct 11 22:14:15 host app: with no certificate\n").and_then(|_| anonymous.flush());
+        let mut answer = [0u8; 16];
+        let _ = anonymous.get_ref().set_read_timeout(Some(Duration::from_secs(5)));
+        assert!(anonymous.read(&mut answer).is_err(), "a client with no certificate was let in");
+        // Com o certificado que a autoridade conhece, a mensagem entra.
+        let mut roots = rustls::RootCertStore::empty();
+        for der in sink::certificates(CERT).unwrap() {
+            roots.add(CertificateDer::from(der)).unwrap();
+        }
+        let certs: Vec<CertificateDer<'static>> = sink::certificates(CERT).unwrap().into_iter().map(CertificateDer::from).collect();
+        let key = rustls::pki_types::PrivateKeyDer::Pkcs8(vigia_coletor::tls::private_key(KEY).unwrap().1.into());
+        #[allow(deprecated)]
+        let provider = rustls::crypto::ring::default_provider();
+        let config = rustls::ClientConfig::builder_with_provider(Arc::new(provider)).with_safe_default_protocol_versions().unwrap().with_root_certificates(roots).with_client_auth_cert(certs, key).unwrap();
+        let mut known = rustls::StreamOwned::new(rustls::ClientConnection::new(Arc::new(config), ServerName::try_from("localhost").unwrap()).unwrap(), TcpStream::connect(to).unwrap());
+        known.write_all(b"<27>Oct 11 22:14:15 host app: with a certificate\n").unwrap();
+        known.flush().unwrap();
+        eventually("the message of who showed a certificate", || lines(&vigia, "/in/syslog").len() == 1);
+        assert!(lines(&vigia, "/in/syslog")[0].contains("with a certificate"));
+        drop(known);
         running.stop();
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -731,4 +766,50 @@ mod under_tls {
         running.stop();
         std::fs::remove_dir_all(dir).unwrap();
     }
+}
+
+#[test]
+fn only_who_may_send_is_heard_and_not_more_than_allowed() {
+    use vigia_coletor::guard::Allow;
+    let (url, vigia) = vigia();
+    let dir = temp("guard");
+    let mut cfg = config(&url, &dir);
+    cfg.syslog_rate = 5;
+    cfg.syslog_drop = vec!["keepalive".into()];
+    // A porta de traps só aceita de outra rede: daqui, nada entra.
+    cfg.snmp_allow = Allow::parse("10.99.0.0/16").unwrap();
+    let running = run::start(&cfg, http(&url), Arc::new(|_: &str| {})).unwrap();
+    let from = UdpSocket::bind("127.0.0.1:0").unwrap();
+    from.send_to(&link_down(), running.snmp_udp.unwrap()).unwrap();
+    eventually("the trap refused at the door", || running.stats.denied.load(Ordering::Relaxed) == 1);
+    // Uma rajada de quarenta: passam as cinco do teto, e a que tem a palavra a largar não segue.
+    from.send_to(b"<27>Oct 11 22:14:15 fw-01 app: KeepAlive from the peer", running.syslog_udp.unwrap()).unwrap();
+    for i in 0..40 {
+        from.send_to(format!("<27>Oct 11 22:14:15 fw-01 app: burst {i}").as_bytes(), running.syslog_udp.unwrap()).unwrap();
+    }
+    eventually("the burst counted", || running.stats.received.load(Ordering::Relaxed) == 41);
+    eventually("what passed, sent", || running.stats.sent.load(Ordering::Relaxed) == 4);
+    assert_eq!((running.stats.limited.load(Ordering::Relaxed), running.stats.filtered.load(Ordering::Relaxed)), (36, 1));
+    let got = lines(&vigia, "/in/syslog");
+    assert!(got.iter().all(|l| l.contains("burst") && l.contains(r#","dup":""#)), "{got:?}");
+    assert!(lines(&vigia, "/in/rede").is_empty());
+    running.stop();
+
+    // Dois coletores que recebem a mesma mensagem dão a ela o mesmo identificador.
+    let other = temp("guard-2");
+    let mut second = config(&url, &other);
+    second.name = "outro".into();
+    let (a, b) = (run::start(&config(&url, &dir), http(&url), Arc::new(|_: &str| {})).unwrap(), run::start(&second, http(&url), Arc::new(|_: &str| {})).unwrap());
+    for to in [a.syslog_udp.unwrap(), b.syslog_udp.unwrap()] {
+        from.send_to(b"<27>Oct 11 22:14:15 fw-01 app: to both", to).unwrap();
+    }
+    eventually("both copies", || lines(&vigia, "/in/syslog").iter().filter(|l| l.contains("to both")).count() == 2);
+    let copies: Vec<String> = lines(&vigia, "/in/syslog").into_iter().filter(|l| l.contains("to both")).collect();
+    let id = |l: &str| l.split(r#""dup":""#).nth(1).unwrap()[..24].to_string();
+    assert_eq!(id(&copies[0]), id(&copies[1]));
+    assert!(copies.iter().any(|l| l.contains(r#""collector":"outro""#)) && copies.iter().any(|l| l.contains(r#""collector":"teste""#)));
+    a.stop();
+    b.stop();
+    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(other).unwrap();
 }
