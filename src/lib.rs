@@ -19,3 +19,4 @@ pub mod mib;
 pub mod manage;
 pub mod tls;
 pub mod guard;
+pub mod winlog;

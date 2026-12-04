@@ -60,6 +60,9 @@ fn listening(manager: &manage::Manager) {
     for f in &manager.config().files {
         log(&format!("following: {}", f.path.display()));
     }
+    for channel in &manager.config().winlog_channels {
+        log(&format!("following the event log: {channel}"));
+    }
     for e in &manager.config().execs {
         log(&format!("running: {}", e.name));
     }

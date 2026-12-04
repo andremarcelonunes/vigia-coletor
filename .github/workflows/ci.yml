@@ -78,6 +78,37 @@ jobs:
           if (-not $achou) { Write-Output $fila; throw "o evento do Windows não chegou à fila" }
           ($fila -split "`n" | Select-String "from the event log test" | Select-Object -First 1).Line
 
+      # O log de eventos pela API do sistema: o evento criado agora chega; e, depois de o coletor
+      # parar e subir de novo, o que foi criado com ele parado chega também, uma vez só.
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $dir = "$env:RUNNER_TEMP\winlog"
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $linhas = "vigia = http://127.0.0.1:9", "name = ci", "dir = $dir\fila", "winlog.channels = Application, System", "winlog.key = k"
+          [IO.File]::WriteAllLines("$dir\coletor.conf", $linhas)
+          $fila = { Get-ChildItem "$dir\fila\winlog\*.q" -ErrorAction SilentlyContinue | Get-Content -Raw }
+          $esperar = { param($texto) foreach ($i in 1..20) { Start-Sleep -Seconds 1; if ((& $fila) -match $texto) { return $true } }; return $false }
+          $p = Start-Process -FilePath .\target\release\vigia-coletor.exe -ArgumentList "--config", "$dir\coletor.conf" -PassThru -WindowStyle Hidden -RedirectStandardError "$dir\log.txt"
+          Start-Sleep -Seconds 4
+          eventcreate /T ERROR /ID 998 /L APPLICATION /SO vigia-nativo /D "native first" | Out-Null
+          if (-not (& $esperar "native first")) { Get-Content "$dir\log.txt"; throw "o evento nao chegou pela API do sistema" }
+          eventcreate /T INFORMATION /ID 997 /L APPLICATION /SO vigia-nativo /D "native only information" | Out-Null
+          Stop-Process -Id $p.Id -Force
+          Start-Sleep -Seconds 1
+          eventcreate /T WARNING /ID 996 /L APPLICATION /SO vigia-nativo /D "native while stopped" | Out-Null
+          Start-Sleep -Seconds 2
+          $p = Start-Process -FilePath .\target\release\vigia-coletor.exe -ArgumentList "--config", "$dir\coletor.conf" -PassThru -WindowStyle Hidden -RedirectStandardError "$dir\log2.txt"
+          $chegou = & $esperar "native while stopped"
+          Start-Sleep -Seconds 3
+          Stop-Process -Id $p.Id -Force
+          $tudo = & $fila
+          ($tudo -split "`n" | Select-String "vigia-nativo").Line
+          if (-not $chegou) { Get-Content "$dir\log2.txt"; throw "o evento criado com o coletor parado nao chegou" }
+          if (([regex]::Matches($tudo, "native first")).Count -ne 1) { throw "o primeiro evento foi repetido depois de subir de novo" }
+          if ($tudo -match "native only information") { throw "um evento de informacao passou pelo nivel de aviso" }
+          if ($tudo -notmatch '"kind":"winlog"' -or $tudo -notmatch '"provider":"vigia-nativo"' -or $tudo -notmatch '"id":998' -or $tudo -notmatch '"level":2') { throw "o evento nao tem a forma esperada" }
+
   binaries:
     # Numa etiqueta de versão, publica; chamado à mão, só constrói e guarda, para conferir.
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'

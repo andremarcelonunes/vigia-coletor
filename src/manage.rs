@@ -110,7 +110,8 @@ pub fn refusal(told: &str, remote: &Remote) -> Option<String> {
         if key.starts_with("exec.") && !remote.allow_exec {
             return Some(format!("`{key}`: running commands is not allowed from afar on this machine (it takes `collector.allow = exec` in its own file)"));
         }
-        if (key.starts_with("file.") || key.ends_with("_file") || key == "snmp.mibs_dir") && !remote.allow_file {
+        // O log de eventos do Windows é da máquina, como os arquivos dela.
+        if (key.starts_with("file.") || key.starts_with("winlog.") || key.ends_with("_file") || key == "snmp.mibs_dir") && !remote.allow_file {
             return Some(format!("`{key}`: reading files is not allowed from afar on this machine (it takes `collector.allow = file` in its own file)"));
         }
     }
@@ -393,7 +394,7 @@ mod tests {
         // comandos e arquivos, só onde a máquina deixou
         assert!(refusal("exec.1.command = id", &remote(true, false)).unwrap().contains("collector.allow = exec"));
         assert_eq!(refusal("exec.1.command = id", &remote(false, true)), None);
-        for key in ["file.1.path", "file.key", "snmp.names_file", "snmp.mibs_dir", "syslog.key_file", "snmp.v3.1.auth_password_file"] {
+        for key in ["file.1.path", "file.key", "snmp.names_file", "snmp.mibs_dir", "syslog.key_file", "snmp.v3.1.auth_password_file", "winlog.channels"] {
             assert!(refusal(&format!("{key} = /etc/x"), &remote(false, true)).unwrap().contains("collector.allow = file"), "{key}");
             assert_eq!(refusal(&format!("{key} = /etc/x"), &remote(true, false)), None, "{key}");
         }

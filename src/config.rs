@@ -42,6 +42,11 @@ pub struct Config {
     pub files: Vec<FileInput>,
     /// Comandos cuja saída vira evento, linha a linha.
     pub execs: Vec<ExecInput>,
+    /// O log de eventos do Windows: os canais a acompanhar, e até que nível (1 crítico, 2
+    /// erro, 3 aviso, 4 informação).
+    pub winlog: Option<Input>,
+    pub winlog_channels: Vec<String>,
+    pub winlog_level: u8,
     /// Sinal de vida: a fonte de fatos que o recebe, e de quanto em quanto tempo.
     pub heartbeat: Option<Input>,
     pub heartbeat_secs: u64,
@@ -121,6 +126,9 @@ impl Config {
             file: None,
             files: Vec::new(),
             execs: Vec::new(),
+            winlog: None,
+            winlog_channels: Vec::new(),
+            winlog_level: 3,
             heartbeat: None,
             heartbeat_secs: 60,
             proxy: None,
@@ -232,10 +240,10 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
             return Err(Invalid(format!("line {}: expected `name = value`", n + 1)));
         };
         let (key, value) = (key.trim(), value.trim());
-        const KNOWN: [&str; 49] = [
+        const KNOWN: [&str; 54] = [
             "vigia", "name", "dir", "log", "queue.max_mb", "proxy", "ca_file", "syslog.udp", "syslog.tcp", "syslog.source", "syslog.key", "syslog.key_file", "syslog.min_severity", "snmp.udp", "snmp.source",
             "snmp.key", "snmp.key_file", "snmp.names_file", "snmp.mibs_dir", "email.smtp", "email.source", "email.key", "email.key_file", "email.max_kb", "email.recovered_words", "email.problem_words", "file.source",
-            "file.key", "file.key_file", "heartbeat.source", "heartbeat.key", "heartbeat.key_file", "heartbeat.every", "heartbeat.off", "collector.key", "collector.key_file", "collector.every", "collector.allow", "tls.cert_file", "tls.key_file", "syslog.tls", "tls.client_ca_file", "allow", "syslog.allow", "snmp.allow", "email.allow", "syslog.max_per_second", "snmp.max_per_second", "syslog.drop",
+            "file.key", "file.key_file", "heartbeat.source", "heartbeat.key", "heartbeat.key_file", "heartbeat.every", "heartbeat.off", "collector.key", "collector.key_file", "collector.every", "collector.allow", "tls.cert_file", "tls.key_file", "syslog.tls", "tls.client_ca_file", "allow", "syslog.allow", "snmp.allow", "email.allow", "syslog.max_per_second", "snmp.max_per_second", "syslog.drop", "winlog.channels", "winlog.max_level", "winlog.source", "winlog.key", "winlog.key_file",
         ];
         // Os arquivos são numerados: file.1.path, file.1.match, file.1.severity.
         let numbered = key.strip_prefix("file.").and_then(|r| r.split_once('.')).is_some_and(|(n, f)| n.parse::<u32>().is_ok() && matches!(f, "path" | "match" | "severity"));
@@ -365,8 +373,22 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
         let key = key_of(&prefix)?.ok_or_else(|| Invalid(format!("`{prefix}.key` is required: the key of the source in vigia")))?;
         execs.push(ExecInput { name, command, matches: get(&format!("{prefix}.match")).map(|m| m.split(',').map(|w| w.trim().to_string()).filter(|w| !w.is_empty()).collect()).unwrap_or_default(), severity, source: source_of(&prefix, "comando")?, key });
     }
+    let winlog_channels: Vec<String> = get("winlog.channels").map(|c| c.split(',').map(|w| w.trim().to_string()).filter(|w| !w.is_empty()).collect()).unwrap_or_default();
+    if let Some(bad) = winlog_channels.iter().find(|c| c.len() > 200 || c.contains(['"', '\\', '*', '?'])) {
+        return Err(Invalid(format!("`winlog.channels`: {bad:?} is not the name of an event log")));
+    }
+    let winlog = if winlog_channels.is_empty() {
+        None
+    } else {
+        let key = key_of("winlog")?.ok_or_else(|| Invalid("`winlog.key` is required: the key of the source in vigia".into()))?;
+        Some(Input { udp: None, tcp: None, source: source_of("winlog", "windows")?, key })
+    };
+    let winlog_level = match get("winlog.max_level") {
+        Some(v) => v.parse().ok().filter(|n| (1..=5).contains(n)).ok_or_else(|| Invalid(format!("`winlog.max_level`: {v:?} is not a level from 1 (critical) to 5 (verbose)")))?,
+        None => 3,
+    };
     // Gerido de longe, pode começar sem entrada nenhuma: elas vêm do vigia.
-    if syslog.is_none() && snmp.is_none() && email.is_none() && file.is_none() && execs.is_empty() && own.is_none() {
+    if syslog.is_none() && snmp.is_none() && email.is_none() && file.is_none() && execs.is_empty() && winlog.is_none() && own.is_none() {
         return Err(Invalid("nothing to listen to: set `syslog.udp`, `syslog.tcp`, `snmp.udp`, `email.smtp` or `file.1.path`".into()));
     }
     let mut snmp_users = Vec::new();
@@ -474,6 +496,9 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
         file,
         files,
         execs,
+        winlog,
+        winlog_channels,
+        winlog_level,
         heartbeat,
         heartbeat_secs: number("heartbeat.every", 60, 5, 3600)?,
         proxy,
@@ -542,6 +567,12 @@ mod tests {
         assert_eq!(m.remote, Some(Remote { key: "vgk_col".into(), every: 10, allow_file: true, allow_exec: true, allow_update: true }));
         assert_eq!((m.syslog.unwrap().key.as_str(), m.snmp.unwrap().key.as_str(), m.heartbeat.unwrap().key.as_str()), ("vgk_col", "other", "vgk_col"));
         for (bad, want) in [("collector.every = 10", "need `collector.key`"), ("collector.key = k\ncollector.allow = shell", "is not `file`, `exec` or `update`"), ("collector.key = k\ncollector.every = 1", "between 5 and 3600"), ("collector.key = k\ncollector.key_file = /k", "give one of them"), ("collector.key_file = /k", "could not be read")] {
+            assert!(parse(&format!("vigia = https://v\ndir = /q\n{bad}"), &no_files).unwrap_err().0.contains(want), "{bad}");
+        }
+        // o log de eventos do Windows basta como entrada
+        let w = parse("vigia = https://v\ndir = /q\nwinlog.channels = System, Application ,Microsoft-Windows-Sysmon/Operational\nwinlog.key = k\nwinlog.max_level = 2", &no_files).unwrap();
+        assert_eq!((w.winlog_channels.len(), w.winlog_level, w.winlog.as_ref().map(|i| i.source.as_str())), (3, 2, Some("windows")));
+        for (bad, want) in [("winlog.channels = System", "`winlog.key` is required"), ("winlog.channels = Sys*\nwinlog.key = k", "not the name of an event log"), ("winlog.channels = System\nwinlog.key = k\nwinlog.max_level = 0", "from 1 (critical)")] {
             assert!(parse(&format!("vigia = https://v\ndir = /q\n{bad}"), &no_files).unwrap_err().0.contains(want), "{bad}");
         }
         // quem pode mandar, quanto, e o que não se envia

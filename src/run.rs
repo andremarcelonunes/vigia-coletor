@@ -602,6 +602,48 @@ pub fn start(config: &Config, sink: Arc<dyn Sink>, log: Arc<dyn Fn(&str) + Send 
         running.threads.push(named("exec-out").spawn(move || deliver(lane, spool, sink, shared))?);
     }
 
+    // O log de eventos do Windows: um fio por canal, cada um com o marcador de até onde leu.
+    if let Some(input) = &config.winlog {
+        #[cfg(not(windows))]
+        {
+            let _ = input;
+            return Err(io::Error::other("the Windows event log (`winlog.channels`) is read only on Windows"));
+        }
+        #[cfg(windows)]
+        {
+            let spool = Arc::new(Mutex::new(Spool::open(&config.dir.join("winlog"), config.queue_bytes)?));
+            running.spools.push(spool.clone());
+            let marks = config.dir.join("winlog-marks");
+            std::fs::create_dir_all(&marks)?;
+            for channel in &config.winlog_channels {
+                let (channel, level, spool, shared) = (channel.clone(), config.winlog_level, spool.clone(), shared.clone());
+                let mark = marks.join(format!("{}.xml", channel.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect::<String>()));
+                running.threads.push(named("winlog").spawn(move || {
+                    let mut said = false;
+                    while !shared.stop.load(Ordering::Relaxed) {
+                        let followed = crate::winlog::follow(&channel, level, &mark, &shared.stop, |record, message| {
+                            shared.stats.received.fetch_add(1, Ordering::Relaxed);
+                            keep(&spool, &shared, &crate::winlog::event(&shared.name, record, message, SystemTime::now()));
+                        });
+                        if let Err(e) = followed {
+                            if !said {
+                                said = true;
+                                (shared.log)(&e.to_string());
+                            }
+                            // Um canal que não existe hoje pode existir amanhã: tenta de novo, sem girar.
+                            let until = std::time::Instant::now() + Duration::from_secs(30);
+                            while std::time::Instant::now() < until && !shared.stop.load(Ordering::Relaxed) {
+                                thread::sleep(TICK);
+                            }
+                        }
+                    }
+                })?);
+            }
+            let (input, sink, shared) = (input.clone(), sink.clone(), shared.clone());
+            running.threads.push(named("winlog-out").spawn(move || deliver(input, spool, sink, shared))?);
+        }
+    }
+
     // O sinal de vida não passa pela fila: um sinal de vida de ontem não diz nada de hoje.
     if let Some(input) = &config.heartbeat {
         let (input, sink, shared, every, spools) = (input.clone(), sink.clone(), shared.clone(), Duration::from_secs(config.heartbeat_secs), running.spools.clone());
