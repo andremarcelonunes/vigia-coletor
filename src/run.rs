@@ -255,6 +255,29 @@ fn deliver(input: Input, spool: Arc<Mutex<Spool>>, sink: Arc<dyn Sink>, shared: 
     }
 }
 
+/// Um número que o sistema sorteia: serve para não repetir, não para guardar segredo.
+fn random() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    std::collections::hash_map::RandomState::new().build_hasher().finish()
+}
+
+/// O identificador do coletor como autoridade de SNMP v3, e quantas vezes ele já subiu. O
+/// identificador é sorteado uma vez e guardado: quem manda INFORMs o aprende e conta com ele.
+fn engine(dir: &std::path::Path) -> io::Result<(Vec<u8>, u32)> {
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join("snmp.engine");
+    let saved = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut parts = saved.split_whitespace();
+    let id: Option<Vec<u8>> = parts.next().filter(|h| h.len() == 26 && h.is_ascii()).and_then(|h| (0..13).map(|i| u8::from_str_radix(&h[i * 2..i * 2 + 2], 16).ok()).collect());
+    let boots = parts.next().and_then(|b| b.parse::<u32>().ok()).unwrap_or(0);
+    // O formato da RFC 3411: o primeiro bit ligado, e oito octetos à escolha de quem o cria.
+    let id = id.unwrap_or_else(|| [&[0x80, 0, 0, 0, 5][..], &random().to_be_bytes()].concat());
+    // A norma para em 2^31-1; lá, as chaves têm de ser trocadas.
+    let boots = boots.saturating_add(1).min(0x7fff_ffff);
+    std::fs::write(&path, format!("{} {boots}\n", id.iter().map(|b| format!("{b:02x}")).collect::<String>()))?;
+    Ok((id, boots))
+}
+
 /// Põe o coletor para funcionar. `log` recebe o que uma pessoa precisa saber.
 pub fn start(config: &Config, sink: Arc<dyn Sink>, log: Arc<dyn Fn(&str) + Send + Sync>) -> io::Result<Running> {
     let stats = Arc::new(Stats::default());
@@ -304,21 +327,33 @@ pub fn start(config: &Config, sink: Arc<dyn Sink>, log: Arc<dyn Fn(&str) + Send 
             socket.set_read_timeout(Some(TICK))?;
             running.snmp_udp = Some(socket.local_addr()?);
             let (spool, shared, names, users) = (spool.clone(), shared.clone(), config.trap_names.clone(), config.snmp_users.clone());
+            // Com usuários de v3, o coletor é autoridade: tem identificador próprio, que não
+            // muda, e conta as vezes em que subiu. É o que deixa responder a INFORMs v3.
+            let engine = if users.is_empty() { None } else { Some(engine(&config.dir)?) };
+            let started = std::time::Instant::now();
             let mut refused = String::new();
             running.threads.push(named("snmp-udp").spawn(move || {
                 let mut buffer = vec![0u8; MAX_MESSAGE];
+                let mut unique = random();
                 while !shared.stop.load(Ordering::Relaxed) {
                     let Ok((n, peer)) = socket.recv_from(&mut buffer) else { continue };
-                    shared.stats.received.fetch_add(1, Ordering::Relaxed);
-                    match snmp::parse(&buffer[..n], &users) {
-                        Ok(trap) => {
+                    unique = unique.wrapping_add(1);
+                    let authority = engine.as_ref().map(|(id, boots)| snmp::Authority { id, boots: *boots, time: started.elapsed().as_secs() as u32, unique });
+                    match snmp::receive(&buffer[..n], &users, authority.as_ref()) {
+                        Ok(snmp::Got::Trap(trap)) => {
+                            shared.stats.received.fetch_add(1, Ordering::Relaxed);
                             keep(&spool, &shared, &event::snmp(&shared.name, &peer.ip().to_string(), SystemTime::now(), &trap, &names));
                             // Quem mandou um INFORM espera a resposta, e repete se não a recebe.
                             if let Some(reply) = &trap.reply {
                                 let _ = socket.send_to(reply, peer);
                             }
                         }
+                        // Quem pergunta quem o coletor é, ou está com o relógio fora, não mandou evento.
+                        Ok(snmp::Got::Reply(reply)) => {
+                            let _ = socket.send_to(&reply, peer);
+                        }
                         Err(snmp::Malformed(why)) => {
+                            shared.stats.received.fetch_add(1, Ordering::Relaxed);
                             shared.stats.malformed.fetch_add(1, Ordering::Relaxed);
                             // Uma recusa de v3 é quase sempre senha ou usuário errado: dito uma vez por motivo.
                             if why.contains("v3") && refused != why {

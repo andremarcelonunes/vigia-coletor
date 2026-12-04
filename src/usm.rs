@@ -177,11 +177,60 @@ impl User {
     /// Confere a autenticação de uma mensagem. `zeroed` é a mensagem com o campo da
     /// autenticação zerado; `tag` é o que veio nesse campo.
     pub fn authentic(&self, engine: &[u8], zeroed: &[u8], tag: &[u8]) -> bool {
-        let Some((how, key)) = &self.auth else { return false };
-        let want = how.hmac(&how.localize(key, engine), &[zeroed]);
-        let want = &want[..how.tag_len()];
+        let Some(want) = self.sign(engine, zeroed) else { return false };
         // Comparado inteiro, para o tempo não dizer onde difere.
         tag.len() == want.len() && tag.iter().zip(want).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
+    }
+
+    /// A autenticação de uma mensagem que o coletor manda: `zeroed` é a mensagem com o campo
+    /// da autenticação zerado.
+    pub fn sign(&self, engine: &[u8], zeroed: &[u8]) -> Option<Vec<u8>> {
+        let (how, key) = self.auth.as_ref()?;
+        let mut tag = how.hmac(&how.localize(key, engine), &[zeroed]);
+        tag.truncate(how.tag_len());
+        Some(tag)
+    }
+
+    /// Cifra o corpo de uma mensagem que o coletor manda, e devolve com ele o sal usado, que
+    /// vai nos parâmetros de privacidade. `unique` nunca se repete enquanto o coletor está no ar.
+    pub fn encrypt(&self, engine: &[u8], boots: u32, time: u32, unique: u64, data: &[u8]) -> Result<(Vec<u8>, [u8; 8]), &'static str> {
+        let (Some((how, _)), Some((cipher, key))) = (&self.auth, &self.privacy) else { return Err("the user has no privacy key") };
+        let key = how.localize(key, engine);
+        let mut out = data.to_vec();
+        let mut salt = unique.to_be_bytes();
+        match cipher {
+            Privacy::Des => {
+                // O sal do DES começa pelas reinicializações (RFC 3414, 8.1.1.1).
+                salt[..4].copy_from_slice(&boots.to_be_bytes());
+                out.resize(out.len().div_ceil(8) * 8, 0);
+                let des = des::Des::new(GenericArray::from_slice(&key[..8]));
+                let mut previous: Vec<u8> = key[8..16].iter().zip(salt).map(|(a, b)| a ^ b).collect();
+                for block in out.chunks_mut(8) {
+                    block.iter_mut().zip(&previous).for_each(|(b, p)| *b ^= p);
+                    des.encrypt_block(GenericArray::from_mut_slice(block));
+                    previous = block.to_vec();
+                }
+            }
+            aes => {
+                let mut iv = [0u8; 16];
+                iv[..4].copy_from_slice(&boots.to_be_bytes());
+                iv[4..8].copy_from_slice(&time.to_be_bytes());
+                iv[8..].copy_from_slice(&salt);
+                let key = &key[..aes.key_len()];
+                let encrypt = |block: &mut [u8; 16]| match aes {
+                    Privacy::Aes128 => aes::Aes128::new(GenericArray::from_slice(key)).encrypt_block(GenericArray::from_mut_slice(block)),
+                    Privacy::Aes192 => aes::Aes192::new(GenericArray::from_slice(key)).encrypt_block(GenericArray::from_mut_slice(block)),
+                    _ => aes::Aes256::new(GenericArray::from_slice(key)).encrypt_block(GenericArray::from_mut_slice(block)),
+                };
+                for block in out.chunks_mut(16) {
+                    let mut stream = iv;
+                    encrypt(&mut stream);
+                    block.iter_mut().zip(stream).for_each(|(b, s)| *b ^= s);
+                    iv[..block.len()].copy_from_slice(block);
+                }
+            }
+        }
+        Ok((out, salt))
     }
 
     /// Decifra o corpo de uma mensagem.
@@ -260,6 +309,24 @@ mod tests {
         assert_eq!(hex(&Auth::Md5.hmac(b"Jefe", &[b"what do ya want for nothing?"])), "750c783e6ab0b503eaa86e310a5db738");
         // uma chave maior que o bloco é resumida antes
         assert_eq!(hex(&Auth::Sha1.hmac(&[0xaa; 80], &[b"Test Using Larger Than Block-Size Key - Hash Key First"])), "aa4ae5e15272d00e95705637ce8a3b55ed402112");
+    }
+
+    #[test]
+    fn what_it_encrypts_it_decrypts() {
+        let engine = [0x80, 0, 0, 0, 5, 1, 2, 3, 4, 5, 6, 7, 8];
+        for (auth, cipher) in [(Auth::Md5, Privacy::Des), (Auth::Sha1, Privacy::Aes128), (Auth::Sha256, Privacy::Aes256), (Auth::Sha512, Privacy::Aes192)] {
+            let user = User::new("u", Some((auth, "authpass123")), Some((cipher, "privpass123"))).unwrap();
+            for text in [&b"exactly sixteen!"[..], b"seventeen bytes!!", b"x"] {
+                let (secret, salt) = user.encrypt(&engine, 7, 1000, 0x0102030405060708, text).unwrap();
+                assert_ne!(&secret[..text.len().min(secret.len())], text, "{cipher:?}");
+                let plain = user.decrypt(&engine, 7, 1000, &salt, &secret).unwrap();
+                assert_eq!(&plain[..text.len()], text, "{cipher:?}");
+            }
+        }
+        let open = User::new("u", Some((Auth::Sha1, "authpass123")), None).unwrap();
+        assert!(open.encrypt(&engine, 1, 1, 1, b"x").is_err());
+        assert_eq!(open.sign(&engine, b"message").unwrap().len(), 12);
+        assert!(User::new("u", None, None).unwrap().sign(&engine, b"message").is_none());
     }
 
     #[test]

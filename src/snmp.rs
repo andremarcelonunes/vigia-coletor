@@ -1,4 +1,5 @@
-//! Traps SNMP v1 e v2c: decodifica o BER de um datagrama e devolve o que ele diz.
+//! Traps e INFORMs SNMP v1, v2c e v3: decodifica o BER de um datagrama e devolve o que ele
+//! diz, com a resposta a mandar quando ele espera uma.
 //!
 //! Tudo aqui lê bytes vindos da rede, de quem quer que os mande. Cada comprimento é
 //! conferido contra o que de fato chegou, a profundidade é limitada, e o que não se entende
@@ -192,10 +193,97 @@ fn notification(pdu: &mut Reader) -> Result<(String, Option<u64>, Vec<(String, V
     Ok((trap_oid.ok_or(Malformed("a notification that does not say what it is"))?, uptime, vars))
 }
 
+/// O coletor como autoridade de SNMP v3: quem recebe um INFORM é quem dá o identificador e o
+/// relógio da conversa (RFC 3414). `unique` nunca se repete enquanto o coletor está no ar.
+#[derive(Debug, Clone, Copy)]
+pub struct Authority<'a> {
+    pub id: &'a [u8],
+    pub boots: u32,
+    pub time: u32,
+    pub unique: u64,
+}
+
+/// O que um datagrama pede do coletor.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Got {
+    /// Uma notificação, a guardar; e, se foi um INFORM, com a resposta a mandar.
+    Trap(Trap),
+    /// Só uma resposta a mandar: quem vai enviar um INFORM pergunta antes quem o coletor é,
+    /// e é corrigido quando o relógio dele está fora.
+    Reply(Vec<u8>),
+}
+
+fn ber(tag: u8, content: &[u8]) -> Vec<u8> {
+    let mut out = vec![tag];
+    match content.len() {
+        n if n < 0x80 => out.push(n as u8),
+        n if n < 0x100 => out.extend([0x81, n as u8]),
+        n => out.extend([0x82, (n >> 8) as u8, n as u8]),
+    }
+    out.extend(content);
+    out
+}
+
+fn ber_uint(tag: u8, n: u64) -> Vec<u8> {
+    let bytes = n.to_be_bytes();
+    let first = bytes.iter().position(|b| *b != 0).unwrap_or(7);
+    // Um zero à frente quando o primeiro bit está ligado: o número é positivo.
+    let mut content = if bytes[first] & 0x80 != 0 { vec![0] } else { Vec::new() };
+    content.extend(&bytes[first..]);
+    ber(tag, &content)
+}
+
+// usmStatsNotInTimeWindows e usmStatsUnknownEngineIDs, de 1.3.6.1.6.3.15.1.1.
+const NOT_IN_TIME_WINDOW: u8 = 2;
+const UNKNOWN_ENGINE: u8 = 4;
+/// Quanto o relógio de quem manda pode diferir do do coletor, em segundos (RFC 3414, 2.2.3).
+const TIME_WINDOW: u64 = 150;
+const MAX_REPLY: usize = 60_000;
+
+/// Um relatório: o que a norma manda responder a quem errou o identificador ou o relógio.
+fn report(a: &Authority, request: &[u8], which: u8) -> Vec<u8> {
+    let var = ber(SEQUENCE, &[ber(0x06, &[0x2b, 6, 1, 6, 3, 15, 1, 1, which, 0]), ber_uint(0x41, a.unique & 0x7fff_ffff)].concat());
+    let pdu = ber(0xa8, &[ber(0x02, request), ber(0x02, &[0]), ber(0x02, &[0]), ber(SEQUENCE, &var)].concat());
+    ber(SEQUENCE, &[ber(0x04, a.id), ber(0x04, &[]), pdu].concat())
+}
+
+/// Monta uma mensagem v3 do coletor, com a segurança do usuário: assinada se `sign`, e
+/// cifrada se `encrypt`. `scoped` é o conteúdo, já como sequência.
+fn message(id: &[u8], a: &Authority, name: &[u8], user: Option<&User>, sign: bool, encrypt: bool, scoped: Vec<u8>) -> Result<Vec<u8>, Malformed> {
+    let (data, salt) = match (encrypt, user) {
+        (true, Some(user)) => {
+            let (secret, salt) = user.encrypt(a.id, a.boots, a.time, a.unique, &scoped).map_err(Malformed)?;
+            (ber(0x04, &secret), salt.to_vec())
+        }
+        _ => (scoped, Vec::new()),
+    };
+    let tag_len = match (sign, user.and_then(|u| u.auth.as_ref())) {
+        (true, Some((how, _))) => how.tag_len(),
+        _ => 0,
+    };
+    let (tag, salt) = (ber(0x04, &vec![0; tag_len]), ber(0x04, &salt));
+    let security = ber(SEQUENCE, &[ber(0x04, a.id), ber_uint(0x02, a.boots as u64), ber_uint(0x02, a.time as u64), ber(0x04, name), tag, salt.clone()].concat());
+    let header = ber(SEQUENCE, &[ber(0x02, id), ber_uint(0x02, 65_507), ber(0x04, &[(sign as u8) | (encrypt as u8) << 1]), ber(0x02, &[3])].concat());
+    let mut whole = ber(SEQUENCE, &[ber(0x02, &[3]), header, ber(0x04, &security), data.clone()].concat());
+    if whole.len() > MAX_REPLY {
+        return Err(Malformed("a v3 INFORM too large to answer"));
+    }
+    if let (true, Some(user)) = (tag_len > 0, user) {
+        // A assinatura é sobre a mensagem inteira, com o campo dela ainda zerado; ele fica
+        // logo antes do sal e do conteúdo.
+        let at = whole.len() - data.len() - salt.len() - tag_len;
+        let signature = user.sign(a.id, &whole).ok_or(Malformed("the user has no authentication key"))?;
+        whole[at..at + tag_len].copy_from_slice(&signature);
+    }
+    Ok(whole)
+}
+
 /// Uma mensagem v3: confere o usuário, decifra se for o caso, e lê a notificação de dentro.
-fn v3(datagram: &[u8], msg: &mut Reader, users: &[User]) -> Result<Trap, Malformed> {
+/// Com `authority`, o coletor também responde a INFORMs: diz quem é a quem pergunta, confere
+/// o relógio de quem assina, e devolve a resposta com a mesma segurança.
+fn v3(datagram: &[u8], msg: &mut Reader, users: &[User], authority: Option<&Authority>) -> Result<Got, Malformed> {
     let mut global = Reader { data: msg.expect(SEQUENCE, "a v3 message with no header")? };
-    global.expect(0x02, "a v3 message with no id")?;
+    let id = global.expect(0x02, "a v3 message with no id")?;
     global.expect(0x02, "a v3 message with no size")?;
     let flags = *global.expect(0x04, "a v3 message with no flags")?.first().ok_or(Malformed("a v3 message with no flags"))?;
     if integer(global.expect(0x02, "a v3 message with no security model")?)? != 3 {
@@ -210,6 +298,21 @@ fn v3(datagram: &[u8], msg: &mut Reader, users: &[User]) -> Result<Trap, Malform
     let name = security.expect(0x04, "no user name")?;
     let tag = security.expect(0x04, "no authentication parameters")?;
     let salt = security.expect(0x04, "no privacy parameters")?;
+    // Quem vai mandar um INFORM pergunta primeiro quem o coletor é, com o identificador vazio.
+    if let (Some(a), true, false) = (authority, engine.is_empty(), signed) {
+        if flags & 4 == 0 {
+            return Err(Malformed("a v3 message with no engine id, that asks for no report"));
+        }
+        // O número do pedido só se lê quando o conteúdo veio às claras.
+        let request = Reader { data: msg.data }.expect(SEQUENCE, "").ok().and_then(|scoped| {
+            let mut scoped = Reader { data: scoped };
+            scoped.next().ok()?;
+            scoped.next().ok()?;
+            Reader { data: scoped.next().ok()?.1 }.expect(0x02, "").ok()
+        });
+        return Ok(Got::Reply(message(id, a, name, None, false, false, report(a, request.unwrap_or(&[0]), UNKNOWN_ENGINE))?));
+    }
+    let ours = authority.filter(|a| a.id == engine);
     let user = users.iter().find(|u| u.name.as_bytes() == name).ok_or(Malformed("a v3 message from a user that is not known"))?;
     // Quem tem senha tem de usá-la: uma mensagem sem assinatura, de um usuário que assina, é recusada.
     if user.auth.is_some() != signed || user.privacy.is_some() != encrypted {
@@ -223,34 +326,62 @@ fn v3(datagram: &[u8], msg: &mut Reader, users: &[User]) -> Result<Trap, Malform
         if !user.authentic(engine, &zeroed, tag) {
             return Err(Malformed("a v3 message whose authentication is wrong"));
         }
-    }
-    // O que vem dentro: o contexto e a notificação.
-    let inside = |mut scoped: Reader| -> Result<Trap, Malformed> {
-        scoped.expect(0x04, "no context engine")?;
-        scoped.expect(0x04, "no context name")?;
-        let (kind, content) = scoped.next()?;
-        match kind {
-            0xa7 => {
-                let (trap_oid, uptime, vars) = notification(&mut Reader { data: content })?;
-                Ok(Trap { version: "3", trap_oid, enterprise: None, agent: None, uptime, vars, reply: None })
+        // Dirigida ao coletor e assinada: o relógio tem de ser o dele, ou a mensagem pode
+        // ser uma antiga repetida. Quem erra é corrigido, com a resposta assinada.
+        if let Some(a) = ours {
+            if boots != a.boots as u64 || time.abs_diff(a.time as u64) > TIME_WINDOW {
+                return Ok(Got::Reply(message(id, a, name, Some(user), true, false, report(a, &[0], NOT_IN_TIME_WINDOW))?));
             }
-            // Responder a um INFORM v3 pede que o coletor seja a autoridade, com identificador e relógio próprios.
-            0xa6 => Err(Malformed(INFORM_V3)),
-            _ => Err(Malformed("a v3 message that is not a trap")),
         }
-    };
-    if !encrypted {
-        return inside(Reader { data: msg.expect(SEQUENCE, "a v3 message with no data")? });
     }
-    let data = msg.expect(0x04, "a v3 message that says it is encrypted, and is not")?;
-    let plain = user.decrypt(engine, boots as u32, time as u32, salt, data).map_err(Malformed)?;
-    // Com a senha errada, o que sai da cifra é ruído, e a leitura dele falha de um jeito
-    // qualquer: o que se diz é o que aconteceu, e não onde o ruído deixou de fazer sentido.
-    let read = Reader { data: &plain }.expect(SEQUENCE, "").and_then(|scoped| inside(Reader { data: scoped }));
-    read.map_err(|e| if e.0 == INFORM_V3 { e } else { Malformed("a v3 message that does not decrypt to a trap: the privacy password may be wrong") })
+    // O que vem dentro: o contexto e a notificação. De um INFORM sai também o conteúdo da resposta.
+    let inside = |mut scoped: Reader| -> Result<(Trap, Option<Vec<u8>>), Malformed> {
+        let context_engine = scoped.expect(0x04, "no context engine")?;
+        let context_name = scoped.expect(0x04, "no context name")?;
+        let (kind, content) = scoped.next()?;
+        if kind != 0xa7 && kind != 0xa6 {
+            return Err(Malformed("a v3 message that is not a trap"));
+        }
+        // Um INFORM só se responde como autoridade: tem de vir dirigido ao coletor.
+        if kind == 0xa6 && ours.is_none() {
+            return Err(Malformed(INFORM_V3));
+        }
+        let (trap_oid, uptime, vars) = notification(&mut Reader { data: content })?;
+        // A resposta é o próprio pedido, trocada a etiqueta para a de resposta.
+        let answer = (kind == 0xa6).then(|| ber(SEQUENCE, &[ber(0x04, context_engine), ber(0x04, context_name), ber(0xa2, content)].concat()));
+        Ok((Trap { version: "3", trap_oid, enterprise: None, agent: None, uptime, vars, reply: None }, answer))
+    };
+    let (mut trap, answer) = if !encrypted {
+        inside(Reader { data: msg.expect(SEQUENCE, "a v3 message with no data")? })?
+    } else {
+        let data = msg.expect(0x04, "a v3 message that says it is encrypted, and is not")?;
+        let plain = user.decrypt(engine, boots as u32, time as u32, salt, data).map_err(Malformed)?;
+        // Com a senha errada, o que sai da cifra é ruído, e a leitura dele falha de um jeito
+        // qualquer: o que se diz é o que aconteceu, e não onde o ruído deixou de fazer sentido.
+        let read = Reader { data: &plain }.expect(SEQUENCE, "").and_then(|scoped| inside(Reader { data: scoped }));
+        read.map_err(|e| if e.0 == INFORM_V3 { e } else { Malformed("a v3 message that does not decrypt to a trap: the privacy password may be wrong") })?
+    };
+    if let (Some(answer), Some(a)) = (answer, ours) {
+        trap.reply = Some(message(id, a, name, Some(user), signed, encrypted, answer)?);
+    }
+    Ok(Got::Trap(trap))
 }
 
-const INFORM_V3: &str = "a v3 INFORM, which this collector does not answer; send traps";
+const INFORM_V3: &str = "a v3 INFORM that is not addressed to this collector's engine; the sender must ask it who it is first, as the standard says";
+
+/// Lê um datagrama recebido na porta de traps, como autoridade de SNMP v3 se `authority` é
+/// dada: é o que deixa responder a INFORMs v3.
+pub fn receive(datagram: &[u8], users: &[User], authority: Option<&Authority>) -> Result<Got, Malformed> {
+    let mut top = Reader { data: datagram };
+    let mut msg = Reader { data: top.expect(SEQUENCE, "not an SNMP message")? };
+    if integer(msg.expect(0x02, "a message with no version")?)? == 3 {
+        if users.is_empty() {
+            return Err(Malformed("SNMP v3, and no user is configured"));
+        }
+        return v3(datagram, &mut msg, users, authority);
+    }
+    parse(datagram, users).map(Got::Trap)
+}
 
 /// Lê um datagrama recebido na porta de traps. `users` são os usuários de SNMP v3.
 pub fn parse(datagram: &[u8], users: &[User]) -> Result<Trap, Malformed> {
@@ -258,10 +389,11 @@ pub fn parse(datagram: &[u8], users: &[User]) -> Result<Trap, Malformed> {
     let mut msg = Reader { data: top.expect(SEQUENCE, "not an SNMP message")? };
     let version = integer(msg.expect(0x02, "a message with no version")?)?;
     if version == 3 {
-        if users.is_empty() {
-            return Err(Malformed("SNMP v3, and no user is configured"));
-        }
-        return v3(datagram, &mut msg, users);
+        // Sem autoridade, só traps: um INFORM v3 é recusado.
+        return match receive(datagram, users, None)? {
+            Got::Trap(trap) => Ok(trap),
+            Got::Reply(_) => Err(Malformed("a v3 message that is not a trap")),
+        };
     }
     msg.expect(0x04, "a message with no community")?;
     let pdu_at = datagram.len() - msg.data.len() - top.data.len();
@@ -403,6 +535,85 @@ pub mod tests {
         assert_eq!(standard(&t.trap_oid), Some(("linkDown", "link", "triggered")));
         assert_eq!(standard("1.3.6.1.6.3.1.1.5.4"), Some(("linkUp", "link", "recovered")));
         assert_eq!(standard("1.3.6.1.4.1.9.0.1"), None);
+    }
+
+    // Um INFORM v3 como um equipamento o mandaria ao coletor, com o relógio que ele acha que o coletor tem.
+    fn inform_v3(user: &User, engine: &[u8], boots: u32, time: u32) -> Vec<u8> {
+        let vars = [var(SYS_UPTIME, 0x43, &[0x2a]), var(SNMP_TRAP_OID, 0x06, &oid_bytes("1.3.6.1.6.3.1.1.5.3"))].concat();
+        let pdu = tlv(0xa6, &[tlv(0x02, &[0x12, 0x34]), tlv(0x02, &[0]), tlv(0x02, &[0]), tlv(SEQUENCE, &vars)].concat());
+        let scoped = tlv(SEQUENCE, &[tlv(0x04, engine), tlv(0x04, b""), pdu].concat());
+        let as_sender = Authority { id: engine, boots, time, unique: 99 };
+        message(&[0x55], &as_sender, user.name.as_bytes(), Some(user), user.auth.is_some(), user.privacy.is_some(), scoped).unwrap()
+    }
+
+    // Abre uma mensagem do coletor: as etiquetas do cabeçalho, quem assina, e o conteúdo às claras.
+    fn open(reply: &[u8], user: Option<&User>, engine: &[u8]) -> (u8, Vec<u8>) {
+        let mut top = Reader { data: reply };
+        let mut msg = Reader { data: top.expect(SEQUENCE, "").unwrap() };
+        msg.expect(0x02, "").unwrap();
+        let mut global = Reader { data: msg.expect(SEQUENCE, "").unwrap() };
+        assert_eq!(global.expect(0x02, "").unwrap(), [0x55], "the message id is echoed");
+        global.expect(0x02, "").unwrap();
+        let flags = global.expect(0x04, "").unwrap()[0];
+        let mut security = Reader { data: Reader { data: msg.expect(0x04, "").unwrap() }.expect(SEQUENCE, "").unwrap() };
+        assert_eq!(security.expect(0x04, "").unwrap(), engine);
+        let (boots, time) = (unsigned(security.expect(0x02, "").unwrap()).unwrap(), unsigned(security.expect(0x02, "").unwrap()).unwrap());
+        security.expect(0x04, "").unwrap();
+        let (tag, salt) = (security.expect(0x04, "").unwrap(), security.expect(0x04, "").unwrap());
+        if flags & 1 != 0 {
+            let at = tag.as_ptr() as usize - reply.as_ptr() as usize;
+            let mut zeroed = reply.to_vec();
+            zeroed[at..at + tag.len()].fill(0);
+            assert!(user.unwrap().authentic(engine, &zeroed, tag), "the reply is signed by the user");
+        }
+        let scoped = if flags & 2 != 0 { user.unwrap().decrypt(engine, boots as u32, time as u32, salt, msg.expect(0x04, "").unwrap()).unwrap() } else { tlv(SEQUENCE, msg.expect(SEQUENCE, "").unwrap()) };
+        let mut inner = Reader { data: Reader { data: &scoped }.expect(SEQUENCE, "").unwrap() };
+        inner.next().unwrap();
+        inner.next().unwrap();
+        let (kind, content) = inner.next().unwrap();
+        (kind, content.to_vec())
+    }
+
+    #[test]
+    fn answers_a_v3_inform_as_the_authority() {
+        use crate::usm::{Auth, Privacy};
+        let engine = [0x80, 0, 0, 0, 5, 1, 2, 3, 4, 5, 6, 7, 8];
+        let now = Authority { id: &engine, boots: 3, time: 1000, unique: 7 };
+        let users = [User::new("cifrado", Some((Auth::Sha1, "authpass123")), Some((Privacy::Aes128, "privpass123"))).unwrap(), User::new("antigo", Some((Auth::Md5, "authpass123")), Some((Privacy::Des, "privpass123"))).unwrap(), User::new("assinado", Some((Auth::Sha256, "authpass123")), None).unwrap(), User::new("aberto", None, None).unwrap()];
+        for user in &users {
+            // dentro da janela do relógio: o evento, e a resposta com a mesma segurança
+            let Got::Trap(trap) = receive(&inform_v3(user, &engine, 3, 1000 - 150), &users, Some(&now)).unwrap() else { panic!("{}: not a trap", user.name) };
+            assert_eq!((trap.version, trap.trap_oid.as_str(), trap.uptime), ("3", "1.3.6.1.6.3.1.1.5.3", Some(0x2a)));
+            let (kind, pdu) = open(&trap.reply.unwrap(), Some(user), &engine);
+            assert_eq!((kind, &pdu[..4]), (0xa2, &[0x02, 2, 0x12, 0x34][..]), "{}: the response repeats the request", user.name);
+            // sem autoridade, ou dirigido a outro, um INFORM não se responde
+            assert!(parse(&inform_v3(user, &engine, 3, 1000), &users).unwrap_err().0.contains("INFORM"));
+            assert!(receive(&inform_v3(user, &[0x80, 9, 9, 9, 9], 3, 1000), &users, Some(&now)).unwrap_err().0.contains("not addressed"));
+        }
+        // Fora da janela, ou de outra subida do coletor: nada é guardado, e quem assinou é corrigido.
+        for (boots, time) in [(3, 1000 - 151), (3, 1000 + 151), (2, 1000), (4, 1000)] {
+            let Got::Reply(reply) = receive(&inform_v3(&users[0], &engine, boots, time), &users, Some(&now)).unwrap() else { panic!("a replayed INFORM was taken") };
+            let (kind, pdu) = open(&reply, Some(&users[0]), &engine);
+            assert_eq!(kind, 0xa8);
+            assert!(pdu.windows(10).any(|w| w == [0x2b, 6, 1, 6, 3, 15, 1, 1, 2, 0]), "usmStatsNotInTimeWindows");
+        }
+        // Quem não assina não tem relógio a conferir.
+        assert!(matches!(receive(&inform_v3(&users[3], &engine, 0, 0), &users, Some(&now)).unwrap(), Got::Trap(_)));
+        // A pergunta de quem ainda não sabe quem o coletor é: sem identificador, sem usuário, pedindo relatório.
+        let ask = |flags: u8| {
+            let scoped = tlv(SEQUENCE, &[tlv(0x04, b""), tlv(0x04, b""), tlv(0xa0, &[tlv(0x02, &[0x77]), tlv(0x02, &[0]), tlv(0x02, &[0]), tlv(SEQUENCE, &[])].concat())].concat());
+            let security = tlv(SEQUENCE, &[tlv(0x04, b""), tlv(0x02, &[0]), tlv(0x02, &[0]), tlv(0x04, b""), tlv(0x04, b""), tlv(0x04, b"")].concat());
+            tlv(SEQUENCE, &[tlv(0x02, &[3]), tlv(SEQUENCE, &[tlv(0x02, &[0x55]), tlv(0x02, &[0x05, 0xdc]), tlv(0x04, &[flags]), tlv(0x02, &[3])].concat()), tlv(0x04, &security), scoped].concat())
+        };
+        let Got::Reply(reply) = receive(&ask(4), &users, Some(&now)).unwrap() else { panic!("the question was not answered") };
+        let (kind, pdu) = open(&reply, None, &engine);
+        assert_eq!((kind, &pdu[..3]), (0xa8, &[0x02, 1, 0x77][..]));
+        assert!(pdu.windows(10).any(|w| w == [0x2b, 6, 1, 6, 3, 15, 1, 1, 4, 0]), "usmStatsUnknownEngineIDs");
+        // quem não pede relatório não recebe, e sem autoridade a pergunta não é uma trap
+        assert!(receive(&ask(0), &users, Some(&now)).is_err());
+        assert!(receive(&ask(4), &users, None).is_err());
+        // os números do cabeçalho, como o BER os quer
+        assert_eq!((ber_uint(2, 0), ber_uint(2, 127), ber_uint(2, 128), ber_uint(2, 65_507)), (vec![2, 1, 0], vec![2, 1, 127], vec![2, 2, 0, 128], vec![2, 3, 0, 0xff, 0xe3]));
     }
 
     #[test]

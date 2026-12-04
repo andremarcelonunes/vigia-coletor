@@ -565,3 +565,68 @@ fn the_collector_is_told_what_to_do_from_afar() {
     manager.stop();
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn v3_informs_from_a_real_sender_are_answered() {
+    let version = std::process::Command::new("snmpinform").arg("-V").output().map(|o| format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))).unwrap_or_default();
+    if !version.contains("NET-SNMP") {
+        eprintln!("skipped: no snmpinform of net-snmp on this machine");
+        return;
+    }
+    use vigia_coletor::usm::{Auth, Privacy, User};
+    let (url, vigia) = vigia();
+    let dir = temp("real-inform");
+    let mut cfg = config(&url, &dir);
+    cfg.syslog = None;
+    cfg.snmp_users = vec![
+        User::new("cifrado", Some((Auth::Sha1, "authpass123")), Some((Privacy::Aes128, "privpass123"))).unwrap(),
+        User::new("forte", Some((Auth::Sha256, "authpass123")), Some((Privacy::Aes128, "privpass123"))).unwrap(),
+        User::new("antigo", Some((Auth::Md5, "authpass123")), Some((Privacy::Des, "privpass123"))).unwrap(),
+        User::new("assinado", Some((Auth::Sha1, "authpass123")), None).unwrap(),
+        User::new("aberto", None, None).unwrap(),
+    ];
+    let running = run::start(&cfg, http(&url), Arc::new(|_: &str| {})).unwrap();
+    let to = running.snmp_udp.unwrap();
+    // O snmpinform pergunta primeiro quem o coletor é, acerta o relógio, manda o INFORM e
+    // espera a resposta: só termina bem se a recebeu e a aceitou.
+    let inform = |args: &[&str]| {
+        let all: Vec<String> = ["-r", "1", "-t", "3"].iter().chain(args).map(|a| a.to_string()).chain([format!("udp:{to}"), "42".into(), "1.3.6.1.6.3.1.1.5.3".into(), "1.3.6.1.2.1.2.2.1.1.7".into(), "i".into(), "7".into()]).collect();
+        let out = std::process::Command::new("snmpinform").args(&all).output().unwrap();
+        (out.status.success(), String::from_utf8_lossy(&out.stderr).to_string())
+    };
+    let sent = [
+        ("SHA+AES", inform(&["-v", "3", "-u", "cifrado", "-a", "SHA", "-A", "authpass123", "-x", "AES", "-X", "privpass123", "-l", "authPriv"])),
+        ("SHA-256+AES", inform(&["-v", "3", "-u", "forte", "-a", "SHA-256", "-A", "authpass123", "-x", "AES", "-X", "privpass123", "-l", "authPriv"])),
+        ("MD5+DES", inform(&["-v", "3", "-u", "antigo", "-a", "MD5", "-A", "authpass123", "-x", "DES", "-X", "privpass123", "-l", "authPriv"])),
+        ("SHA only", inform(&["-v", "3", "-u", "assinado", "-a", "SHA", "-A", "authpass123", "-l", "authNoPriv"])),
+        ("open", inform(&["-v", "3", "-u", "aberto", "-l", "noAuthNoPriv"])),
+    ];
+    // Um net-snmp montado sem DES ou sem SHA-2 recusa a própria linha de comando: não é o coletor.
+    let mut answered = 0;
+    for (what, (ok, said)) in &sent {
+        if said.contains("Invalid") || said.contains("nvalid authentication protocol") || said.contains("nvalid privacy protocol") {
+            eprintln!("skipped {what}: this net-snmp does not have it: {said}");
+            continue;
+        }
+        assert!(ok, "the INFORM with {what} was not answered: {said}");
+        answered += 1;
+    }
+    assert!(answered >= 3, "too few combinations could be tried: {sent:?}");
+    eventually("every INFORM as an event", || lines(&vigia, "/in/rede").len() == answered);
+    assert!(lines(&vigia, "/in/rede").iter().all(|l| l.contains(r#""version":"3""#) && l.contains("linkDown")), "{:?}", lines(&vigia, "/in/rede"));
+    // Quem pergunta quem o coletor é não conta como evento, nem como erro.
+    assert_eq!((running.stats.received.load(Ordering::Relaxed), running.stats.malformed.load(Ordering::Relaxed)), (answered as u64, 0));
+    // Com a senha errada não há resposta: o snmpinform desiste.
+    let (ok, _) = inform(&["-v", "3", "-u", "cifrado", "-a", "SHA", "-A", "wrongpass123", "-x", "AES", "-X", "privpass123", "-l", "authPriv"]);
+    assert!(!ok, "an INFORM with the wrong password was answered");
+    assert_eq!(lines(&vigia, "/in/rede").len(), answered);
+    running.stop();
+    // O identificador fica guardado, e a contagem de subidas anda.
+    let saved = std::fs::read_to_string(dir.join("snmp.engine")).unwrap();
+    assert!(saved.starts_with("8000000005") && saved.trim_end().ends_with(" 1"), "{saved}");
+    let again = run::start(&cfg, http(&url), Arc::new(|_: &str| {})).unwrap();
+    again.stop();
+    let after = std::fs::read_to_string(dir.join("snmp.engine")).unwrap();
+    assert_eq!((&after[..26], after.trim_end().ends_with(" 2")), (&saved[..26], true), "{after}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
