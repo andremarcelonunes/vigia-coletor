@@ -409,7 +409,16 @@ pub fn start(config: &Config, sink: Arc<dyn Sink>, log: Arc<dyn Fn(&str) + Send 
             let mut said = false;
             while !shared_in.stop.load(Ordering::Relaxed) {
                 let mut command = if cfg!(windows) { Command::new("cmd") } else { Command::new("sh") };
-                command.arg(if cfg!(windows) { "/C" } else { "-c" }).arg(&input.command).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+                // No Windows a linha de comando vai como foi escrita: as aspas são do cmd, e não
+                // podem ser reescritas no caminho.
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    command.arg("/C").raw_arg(&input.command);
+                }
+                #[cfg(not(windows))]
+                command.arg("-c").arg(&input.command);
+                command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
                 // Num grupo só dele: parar o coletor encerra o comando e tudo o que ele lançou.
                 #[cfg(unix)]
                 {
