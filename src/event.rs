@@ -162,16 +162,16 @@ mod tests {
     #[test]
     fn a_trap_as_the_event_it_becomes() {
         use crate::snmp::tests::{v1, v2c, var};
-        let t = crate::snmp::parse(&v2c(0xa7, "1.3.6.1.6.3.1.1.5.3", &[var("1.3.6.1.2.1.2.2.1.1.3", 0x02, &[3]), var("1.3.6.1.2.1.2.2.1.2.3", 0x04, b"Gi0/3"), var("1.3.6.1.4.1.9.1", 0x05, &[])])).unwrap();
+        let t = crate::snmp::parse_one(&v2c(0xa7, "1.3.6.1.6.3.1.1.5.3", &[var("1.3.6.1.2.1.2.2.1.1.3", 0x02, &[3]), var("1.3.6.1.2.1.2.2.1.2.3", 0x04, b"Gi0/3"), var("1.3.6.1.4.1.9.1", 0x05, &[])])).unwrap();
         assert_eq!(
             snmp("dc-sp", "10.0.0.1", at(0, 0), &t, &[]),
             r#"{"kind":"snmp","collector":"dc-sp","peer":"10.0.0.1","version":"2c","trap_oid":"1.3.6.1.6.3.1.1.5.3","trap":"linkDown","object":"link","state":"triggered","uptime":66051,"if_index":3,"if_name":"Gi0/3","vars":{"1.3.6.1.2.1.2.2.1.1.3":3,"1.3.6.1.2.1.2.2.1.2.3":"Gi0/3","1.3.6.1.4.1.9.1":null},"ts":"1970-01-01T00:00:00.000Z"}"#
         );
         // a volta do link tem o mesmo objeto, e diz que é a volta
-        let up = crate::snmp::parse(&v2c(0xa7, "1.3.6.1.6.3.1.1.5.4", &[])).unwrap();
+        let up = crate::snmp::parse_one(&v2c(0xa7, "1.3.6.1.6.3.1.1.5.4", &[])).unwrap();
         assert!(snmp("c", "p", at(0, 0), &up, &[]).contains(r#""trap":"linkUp","object":"link","state":"recovered""#));
         // a de um fabricante segue pelo OID, e a comunidade nunca vai
-        let vendor = crate::snmp::parse(&v1("1.3.6.1.4.1.2636.4.1", 6, 7, &[])).unwrap();
+        let vendor = crate::snmp::parse_one(&v1("1.3.6.1.4.1.2636.4.1", 6, 7, &[])).unwrap();
         let event = snmp("c", "p", at(0, 0), &vendor, &[]);
         assert!(event.contains(r#""object":"1.3.6.1.4.1.2636.4.1.0.7","state":"triggered","enterprise":"1.3.6.1.4.1.2636.4.1","agent":"10.0.0.7""#), "{event}");
         assert!(!event.contains("public"));

@@ -1,6 +1,6 @@
 [package]
 name = "vigia-coletor"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Coletor do vigia: recebe syslog e traps SNMP na rede do cliente e os envia ao vigia por HTTPS"
 license = "UNLICENSED"
@@ -13,6 +13,12 @@ ureq = { version = "2", default-features = false }
 # autoridades certificadoras da casa além das públicas.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
 webpki-roots = { version = "0.26", optional = true }
+# SNMP v3: os resumos e as cifras que a norma pede (RFC 3414, 3826 e 7860). Rust puro, sem C.
+md-5 = "0.10"
+sha1 = "0.10"
+sha2 = "0.10"
+aes = "0.8"
+des = "0.8"
 
 [features]
 # Com TLS por padrão. Sem ele o coletor só fala HTTP: serve para conferir, de uma máquina,

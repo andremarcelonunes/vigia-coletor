@@ -303,13 +303,14 @@ pub fn start(config: &Config, sink: Arc<dyn Sink>, log: Arc<dyn Fn(&str) + Send 
             let socket = UdpSocket::bind(addr)?;
             socket.set_read_timeout(Some(TICK))?;
             running.snmp_udp = Some(socket.local_addr()?);
-            let (spool, shared, names) = (spool.clone(), shared.clone(), config.trap_names.clone());
+            let (spool, shared, names, users) = (spool.clone(), shared.clone(), config.trap_names.clone(), config.snmp_users.clone());
+            let mut refused = String::new();
             running.threads.push(named("snmp-udp").spawn(move || {
                 let mut buffer = vec![0u8; MAX_MESSAGE];
                 while !shared.stop.load(Ordering::Relaxed) {
                     let Ok((n, peer)) = socket.recv_from(&mut buffer) else { continue };
                     shared.stats.received.fetch_add(1, Ordering::Relaxed);
-                    match snmp::parse(&buffer[..n]) {
+                    match snmp::parse(&buffer[..n], &users) {
                         Ok(trap) => {
                             keep(&spool, &shared, &event::snmp(&shared.name, &peer.ip().to_string(), SystemTime::now(), &trap, &names));
                             // Quem mandou um INFORM espera a resposta, e repete se não a recebe.
@@ -317,8 +318,13 @@ pub fn start(config: &Config, sink: Arc<dyn Sink>, log: Arc<dyn Fn(&str) + Send 
                                 let _ = socket.send_to(reply, peer);
                             }
                         }
-                        Err(_) => {
+                        Err(snmp::Malformed(why)) => {
                             shared.stats.malformed.fetch_add(1, Ordering::Relaxed);
+                            // Uma recusa de v3 é quase sempre senha ou usuário errado: dito uma vez por motivo.
+                            if why.contains("v3") && refused != why {
+                                refused = why.to_string();
+                                (shared.log)(&format!("snmp: a message from {} was refused: {why}", peer.ip()));
+                            }
                         }
                     }
                 }

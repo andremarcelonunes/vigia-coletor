@@ -14,3 +14,4 @@ pub mod syslog;
 pub mod text;
 pub mod email;
 pub mod tail;
+pub mod usm;

@@ -26,6 +26,8 @@ pub struct Config {
     /// Só o que for desta severidade ou mais grave segue (0 é a mais grave).
     pub syslog_min: u8,
     pub snmp: Option<Input>,
+    /// Os usuários de SNMP v3, com as chaves já derivadas das senhas.
+    pub snmp_users: Vec<crate::usm::User>,
     /// Nomes para traps de fabricante: OID -> (nome, o que alerta, estado).
     pub trap_names: Vec<(String, TrapName)>,
     /// E-mail: onde o SMTP escuta (em `tcp`), e como o assunto é lido.
@@ -56,6 +58,7 @@ impl Config {
             syslog: None,
             syslog_min: 4,
             snmp: None,
+            snmp_users: Vec::new(),
             trap_names: Vec::new(),
             email: None,
             email_max_bytes: 512 << 10,
@@ -140,7 +143,9 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
         ];
         // Os arquivos são numerados: file.1.path, file.1.match, file.1.severity.
         let numbered = key.strip_prefix("file.").and_then(|r| r.split_once('.')).is_some_and(|(n, f)| n.parse::<u32>().is_ok() && matches!(f, "path" | "match" | "severity"));
-        if !KNOWN.contains(&key) && !numbered {
+        // E os usuários de SNMP v3: snmp.v3.1.user, .auth, .auth_password, .priv, .priv_password (ou *_password_file).
+        let user = key.strip_prefix("snmp.v3.").and_then(|r| r.split_once('.')).is_some_and(|(n, f)| n.parse::<u32>().is_ok() && matches!(f, "user" | "auth" | "auth_password" | "auth_password_file" | "priv" | "priv_password" | "priv_password_file"));
+        if !KNOWN.contains(&key) && !numbered && !user {
             return Err(Invalid(format!("line {}: `{key}` is not a setting of the collector", n + 1)));
         }
         if seen.insert(key.to_string(), value.to_string()).is_some() {
@@ -205,6 +210,48 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
     if syslog.is_none() && snmp.is_none() && email.is_none() && file.is_none() {
         return Err(Invalid("nothing to listen to: set `syslog.udp`, `syslog.tcp`, `snmp.udp`, `email.smtp` or `file.1.path`".into()));
     }
+    let mut snmp_users = Vec::new();
+    let mut numbers: Vec<u32> = seen.keys().filter_map(|k| k.strip_prefix("snmp.v3.")?.split_once('.')?.0.parse().ok()).collect();
+    numbers.sort_unstable();
+    numbers.dedup();
+    for n in numbers {
+        let at = |field: &str| get(&format!("snmp.v3.{n}.{field}"));
+        let name = at("user").ok_or_else(|| Invalid(format!("`snmp.v3.{n}.user` is required")))?;
+        // A senha vem escrita ou num arquivo, como as chaves.
+        let secret = |field: &str| -> Result<Option<String>, Invalid> {
+            match (at(field), at(&format!("{field}_file"))) {
+                (Some(_), Some(_)) => Err(Invalid(format!("`snmp.v3.{n}.{field}` and `snmp.v3.{n}.{field}_file`: give one of them"))),
+                (Some(p), None) => Ok(Some(p)),
+                (None, Some(path)) => read(&path).map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).map(Some).ok_or_else(|| Invalid(format!("`snmp.v3.{n}.{field}_file`: {path} could not be read, or is empty"))),
+                (None, None) => Ok(None),
+            }
+        };
+        let pair = |kind: &str, password: Option<String>| -> Result<Option<(String, String)>, Invalid> {
+            match (at(kind), password) {
+                (Some(k), Some(p)) => Ok(Some((k, p))),
+                (None, None) => Ok(None),
+                _ => Err(Invalid(format!("`snmp.v3.{n}.{kind}` and its password go together"))),
+            }
+        };
+        let auth = pair("auth", secret("auth_password")?)?;
+        let privacy = pair("priv", secret("priv_password")?)?;
+        let auth = match &auth {
+            Some((k, p)) => Some((crate::usm::Auth::named(k).ok_or_else(|| Invalid(format!("`snmp.v3.{n}.auth`: {k:?} is not md5, sha, sha224, sha256, sha384 or sha512")))?, p.as_str())),
+            None => None,
+        };
+        let privacy = match &privacy {
+            Some((k, p)) => Some((crate::usm::Privacy::named(k).ok_or_else(|| Invalid(format!("`snmp.v3.{n}.priv`: {k:?} is not des, aes, aes192 or aes256")))?, p.as_str())),
+            None => None,
+        };
+        let user = crate::usm::User::new(&name, auth, privacy).map_err(|e| Invalid(format!("`snmp.v3.{n}`: {e}")))?;
+        if snmp_users.iter().any(|u: &crate::usm::User| u.name == user.name) {
+            return Err(Invalid(format!("`snmp.v3.{n}.user`: {name:?} is declared twice")));
+        }
+        snmp_users.push(user);
+    }
+    if !snmp_users.is_empty() && snmp.is_none() {
+        return Err(Invalid("SNMP v3 users are declared, and `snmp.udp` is not".into()));
+    }
     let trap_names = match get("snmp.names_file") {
         Some(path) => trap_names(&read(&path).ok_or_else(|| Invalid(format!("`snmp.names_file`: {path} could not be read")))?)?,
         None => Vec::new(),
@@ -240,6 +287,7 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
         syslog,
         syslog_min,
         snmp,
+        snmp_users,
         trap_names,
         email,
         email_max_bytes: (number("email.max_kb", 512, 1, 65_536)? as usize) << 10,
@@ -304,6 +352,35 @@ mod tests {
         for bad in ["not a line", "abc = name", "1.3 = ", "1.3 = n, o, maybe"] {
             assert!(trap_names(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn reads_snmp_v3_users() {
+        let base = "vigia = https://v\ndir = /q\nsnmp.udp = 0.0.0.0:162\nsnmp.key = k\n";
+        let c = parse(
+            &format!("{base}snmp.v3.2.user = leitura\nsnmp.v3.1.user = ops\nsnmp.v3.1.auth = sha\nsnmp.v3.1.auth_password = authpass123\nsnmp.v3.1.priv = aes\nsnmp.v3.1.priv_password_file = /etc/priv\n"),
+            &|path| (path == "/etc/priv").then(|| "privpass123\n".to_string()),
+        )
+        .unwrap();
+        assert_eq!(c.snmp_users.len(), 2);
+        assert_eq!(format!("{:?}", c.snmp_users[0]), r#"User("ops", auth: Some(Sha1), privacy: Some(Aes128))"#);
+        assert_eq!(format!("{:?}", c.snmp_users[1]), r#"User("leitura", auth: None, privacy: None)"#);
+        for (lines, want) in [
+            ("snmp.v3.1.auth = sha\nsnmp.v3.1.auth_password = authpass123", "`snmp.v3.1.user` is required"),
+            ("snmp.v3.1.user = u\nsnmp.v3.1.auth = sha", "go together"),
+            ("snmp.v3.1.user = u\nsnmp.v3.1.auth = crc\nsnmp.v3.1.auth_password = authpass123", "is not md5"),
+            ("snmp.v3.1.user = u\nsnmp.v3.1.auth = sha\nsnmp.v3.1.auth_password = authpass123\nsnmp.v3.1.priv = rot13\nsnmp.v3.1.priv_password = privpass123", "is not des"),
+            ("snmp.v3.1.user = u\nsnmp.v3.1.auth = sha\nsnmp.v3.1.auth_password = short", "at least 8"),
+            ("snmp.v3.1.user = u\nsnmp.v3.2.user = u", "declared twice"),
+            ("snmp.v3.1.user = u\nsnmp.v3.1.colour = blue", "is not a setting"),
+            ("snmp.v3.1.user = u\nsnmp.v3.1.auth = sha\nsnmp.v3.1.auth_password = authpass123\nsnmp.v3.1.auth_password_file = /x", "give one of them"),
+        ] {
+            match parse(&format!("{base}{lines}"), &no_files) {
+                Err(Invalid(said)) => assert!(said.contains(want), "{lines:?}: said {said:?}, want {want:?}"),
+                Ok(_) => panic!("{lines:?} was taken"),
+            }
+        }
+        assert!(parse("vigia = https://v\ndir = /q\nsyslog.udp = 0.0.0.0:514\nsyslog.key = k\nsnmp.v3.1.user = u", &no_files).unwrap_err().0.contains("`snmp.udp` is not"));
     }
 
     #[test]

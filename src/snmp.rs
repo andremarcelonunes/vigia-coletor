@@ -4,6 +4,8 @@
 //! conferido contra o que de fato chegou, a profundidade é limitada, e o que não se entende
 //! é um erro, nunca uma leitura fora do datagrama.
 
+use crate::usm::User;
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Value {
     Int(i64),
@@ -18,7 +20,7 @@ pub enum Value {
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Trap {
-    /// "1" ou "2c".
+    /// "1", "2c" ou "3".
     pub version: &'static str,
     /// O que aconteceu, como um OID: o da v2c, ou o equivalente de uma trap v1 (RFC 3584).
     pub trap_oid: String,
@@ -168,11 +170,99 @@ fn varbinds(content: &[u8]) -> Result<Vec<(String, Value)>, Malformed> {
     Ok(out)
 }
 
-/// Lê um datagrama recebido na porta de traps.
-pub fn parse(datagram: &[u8]) -> Result<Trap, Malformed> {
+/// O que uma notificação (v2c ou v3) diz: o que é, há quanto tempo o equipamento está no ar, e as variáveis.
+fn notification(pdu: &mut Reader) -> Result<(String, Option<u64>, Vec<(String, Value)>), Malformed> {
+    pdu.expect(0x02, "a notification with no request id")?;
+    pdu.expect(0x02, "a notification with no error status")?;
+    pdu.expect(0x02, "a notification with no error index")?;
+    let mut vars = varbinds(pdu.expect(SEQUENCE, "a notification with no variables")?)?;
+    let mut uptime = None;
+    let mut trap_oid = None;
+    vars.retain(|(name, v)| match (name.as_str(), v) {
+        (SYS_UPTIME, Value::Uint(t)) => {
+            uptime = Some(*t);
+            false
+        }
+        (SNMP_TRAP_OID, Value::Oid(o)) => {
+            trap_oid = Some(o.clone());
+            false
+        }
+        _ => true,
+    });
+    Ok((trap_oid.ok_or(Malformed("a notification that does not say what it is"))?, uptime, vars))
+}
+
+/// Uma mensagem v3: confere o usuário, decifra se for o caso, e lê a notificação de dentro.
+fn v3(datagram: &[u8], msg: &mut Reader, users: &[User]) -> Result<Trap, Malformed> {
+    let mut global = Reader { data: msg.expect(SEQUENCE, "a v3 message with no header")? };
+    global.expect(0x02, "a v3 message with no id")?;
+    global.expect(0x02, "a v3 message with no size")?;
+    let flags = *global.expect(0x04, "a v3 message with no flags")?.first().ok_or(Malformed("a v3 message with no flags"))?;
+    if integer(global.expect(0x02, "a v3 message with no security model")?)? != 3 {
+        return Err(Malformed("a v3 message under a security model that is not the user-based one"));
+    }
+    let (signed, encrypted) = (flags & 1 != 0, flags & 2 != 0);
+    let mut outer = Reader { data: msg.expect(0x04, "a v3 message with no security parameters")? };
+    let mut security = Reader { data: outer.expect(SEQUENCE, "security parameters that are not a sequence")? };
+    let engine = security.expect(0x04, "no engine id")?;
+    let boots = unsigned(security.expect(0x02, "no engine boots")?)?;
+    let time = unsigned(security.expect(0x02, "no engine time")?)?;
+    let name = security.expect(0x04, "no user name")?;
+    let tag = security.expect(0x04, "no authentication parameters")?;
+    let salt = security.expect(0x04, "no privacy parameters")?;
+    let user = users.iter().find(|u| u.name.as_bytes() == name).ok_or(Malformed("a v3 message from a user that is not known"))?;
+    // Quem tem senha tem de usá-la: uma mensagem sem assinatura, de um usuário que assina, é recusada.
+    if user.auth.is_some() != signed || user.privacy.is_some() != encrypted {
+        return Err(Malformed("a v3 message with less security than its user has"));
+    }
+    if signed {
+        // A assinatura é sobre a mensagem inteira, com o próprio campo dela zerado.
+        let at = tag.as_ptr() as usize - datagram.as_ptr() as usize;
+        let mut zeroed = datagram.to_vec();
+        zeroed[at..at + tag.len()].fill(0);
+        if !user.authentic(engine, &zeroed, tag) {
+            return Err(Malformed("a v3 message whose authentication is wrong"));
+        }
+    }
+    // O que vem dentro: o contexto e a notificação.
+    let inside = |mut scoped: Reader| -> Result<Trap, Malformed> {
+        scoped.expect(0x04, "no context engine")?;
+        scoped.expect(0x04, "no context name")?;
+        let (kind, content) = scoped.next()?;
+        match kind {
+            0xa7 => {
+                let (trap_oid, uptime, vars) = notification(&mut Reader { data: content })?;
+                Ok(Trap { version: "3", trap_oid, enterprise: None, agent: None, uptime, vars, reply: None })
+            }
+            // Responder a um INFORM v3 pede que o coletor seja a autoridade, com identificador e relógio próprios.
+            0xa6 => Err(Malformed(INFORM_V3)),
+            _ => Err(Malformed("a v3 message that is not a trap")),
+        }
+    };
+    if !encrypted {
+        return inside(Reader { data: msg.expect(SEQUENCE, "a v3 message with no data")? });
+    }
+    let data = msg.expect(0x04, "a v3 message that says it is encrypted, and is not")?;
+    let plain = user.decrypt(engine, boots as u32, time as u32, salt, data).map_err(Malformed)?;
+    // Com a senha errada, o que sai da cifra é ruído, e a leitura dele falha de um jeito
+    // qualquer: o que se diz é o que aconteceu, e não onde o ruído deixou de fazer sentido.
+    let read = Reader { data: &plain }.expect(SEQUENCE, "").and_then(|scoped| inside(Reader { data: scoped }));
+    read.map_err(|e| if e.0 == INFORM_V3 { e } else { Malformed("a v3 message that does not decrypt to a trap: the privacy password may be wrong") })
+}
+
+const INFORM_V3: &str = "a v3 INFORM, which this collector does not answer; send traps";
+
+/// Lê um datagrama recebido na porta de traps. `users` são os usuários de SNMP v3.
+pub fn parse(datagram: &[u8], users: &[User]) -> Result<Trap, Malformed> {
     let mut top = Reader { data: datagram };
     let mut msg = Reader { data: top.expect(SEQUENCE, "not an SNMP message")? };
     let version = integer(msg.expect(0x02, "a message with no version")?)?;
+    if version == 3 {
+        if users.is_empty() {
+            return Err(Malformed("SNMP v3, and no user is configured"));
+        }
+        return v3(datagram, &mut msg, users);
+    }
     msg.expect(0x04, "a message with no community")?;
     let pdu_at = datagram.len() - msg.data.len() - top.data.len();
     let (tag, content) = msg.next()?;
@@ -193,24 +283,7 @@ pub fn parse(datagram: &[u8]) -> Result<Trap, Malformed> {
             Ok(Trap { version: "1", trap_oid, enterprise: Some(enterprise), agent: Some(agent), uptime: Some(uptime), vars, reply: None })
         }
         (1, 0xa7) | (1, 0xa6) => {
-            pdu.expect(0x02, "a notification with no request id")?;
-            pdu.expect(0x02, "a notification with no error status")?;
-            pdu.expect(0x02, "a notification with no error index")?;
-            let mut vars = varbinds(pdu.expect(SEQUENCE, "a notification with no variables")?)?;
-            let mut uptime = None;
-            let mut trap_oid = None;
-            vars.retain(|(name, v)| match (name.as_str(), v) {
-                (SYS_UPTIME, Value::Uint(t)) => {
-                    uptime = Some(*t);
-                    false
-                }
-                (SNMP_TRAP_OID, Value::Oid(o)) => {
-                    trap_oid = Some(o.clone());
-                    false
-                }
-                _ => true,
-            });
-            let trap_oid = trap_oid.ok_or(Malformed("a notification that does not say what it is"))?;
+            let (trap_oid, uptime, vars) = notification(&mut pdu)?;
             // Um INFORM é respondido com ele mesmo, trocada a etiqueta para a de resposta.
             let reply = (tag == 0xa6).then(|| {
                 let mut copy = datagram.to_vec();
@@ -219,9 +292,13 @@ pub fn parse(datagram: &[u8]) -> Result<Trap, Malformed> {
             });
             Ok(Trap { version: "2c", trap_oid, enterprise: None, agent: None, uptime, vars, reply })
         }
-        (3, _) => Err(Malformed("SNMP v3, which this collector does not read")),
         _ => Err(Malformed("a message that is not a trap")),
     }
+}
+
+/// Lê um datagrama v1 ou v2c, para quem não tem usuários de v3.
+pub fn parse_one(datagram: &[u8]) -> Result<Trap, Malformed> {
+    parse(datagram, &[])
 }
 
 /// O nome das notificações que todo equipamento manda (RFC 3418 e 2863), e o que dizem do
@@ -288,9 +365,13 @@ pub mod tests {
         tlv(SEQUENCE, &[tlv(0x02, &[0]), tlv(0x04, b"public"), tlv(0xa4, &pdu)].concat())
     }
 
+    fn parse_none(datagram: &[u8]) -> Result<Trap, Malformed> {
+        parse(datagram, &[])
+    }
+
     #[test]
     fn reads_a_v2c_trap() {
-        let t = parse(&v2c(
+        let t = parse_none(&v2c(
             0xa7,
             "1.3.6.1.6.3.1.1.5.3",
             &[
@@ -327,24 +408,24 @@ pub mod tests {
     #[test]
     fn answers_an_inform_with_itself() {
         let datagram = v2c(0xa6, "1.3.6.1.4.1.8072.2.3.0.1", &[]);
-        let t = parse(&datagram).unwrap();
+        let t = parse_none(&datagram).unwrap();
         let reply = t.reply.unwrap();
         assert_eq!(reply.len(), datagram.len());
         let changed: Vec<_> = (0..reply.len()).filter(|&i| reply[i] != datagram[i]).collect();
         assert_eq!(changed.len(), 1, "only the tag of the PDU changes");
         assert_eq!((datagram[changed[0]], reply[changed[0]]), (0xa6, 0xa2));
         // a resposta não é, ela mesma, uma trap
-        assert!(parse(&reply).is_err());
+        assert!(parse_none(&reply).is_err());
     }
 
     #[test]
     fn reads_a_v1_trap_as_the_notification_it_is() {
-        let t = parse(&v1("1.3.6.1.4.1.9.1.516", 2, 0, &[var("1.3.6.1.2.1.2.2.1.1.5", 0x02, &[5])])).unwrap();
+        let t = parse_none(&v1("1.3.6.1.4.1.9.1.516", 2, 0, &[var("1.3.6.1.2.1.2.2.1.1.5", 0x02, &[5])])).unwrap();
         assert_eq!((t.version, t.trap_oid.as_str()), ("1", "1.3.6.1.6.3.1.1.5.3"));
         assert_eq!((t.enterprise.as_deref(), t.agent.as_deref(), t.uptime), (Some("1.3.6.1.4.1.9.1.516"), Some("10.0.0.7"), Some(42)));
         assert_eq!(t.vars.len(), 1);
         // a específica de um fabricante: enterprise.0.specific
-        let t = parse(&v1("1.3.6.1.4.1.2636.4.1", 6, 7, &[])).unwrap();
+        let t = parse_none(&v1("1.3.6.1.4.1.2636.4.1", 6, 7, &[])).unwrap();
         assert_eq!(t.trap_oid, "1.3.6.1.4.1.2636.4.1.0.7");
         // um OID com um número grande, em vários bytes
         assert_eq!(oid(&oid_bytes("1.3.6.1.4.1.311.21.20.999999")).unwrap(), "1.3.6.1.4.1.311.21.20.999999");
@@ -354,17 +435,17 @@ pub mod tests {
     #[test]
     fn refuses_what_is_not_a_trap_without_reading_past_it() {
         let good = v2c(0xa7, "1.3.6.1.6.3.1.1.5.3", &[var("1.3.6.1.2.1.2.2.1.2.3", 0x04, b"eth0")]);
-        assert!(parse(&good).is_ok());
+        assert!(parse_none(&good).is_ok());
         // cortado em qualquer ponto, é recusado, e nunca derruba o processo
         for cut in 0..good.len() {
-            assert!(parse(&good[..cut]).is_err(), "cut at {cut}");
+            assert!(parse_none(&good[..cut]).is_err(), "cut at {cut}");
         }
         // cada byte trocado, um a um: pode ser recusado ou lido, mas não pode quebrar
         for i in 0..good.len() {
             for bad in [0x00, 0x7f, 0x80, 0x84, 0xff] {
                 let mut copy = good.clone();
                 copy[i] = bad;
-                let _ = parse(&copy);
+                let _ = parse_none(&copy);
             }
         }
         for (what, datagram) in [
@@ -376,11 +457,11 @@ pub mod tests {
             ("not BER at all", b"<34>Oct 11 22:14:15 host app: hello".to_vec()),
             ("empty", vec![]),
         ] {
-            assert!(parse(&datagram).is_err(), "{what}");
+            assert!(parse_none(&datagram).is_err(), "{what}");
         }
-        assert_eq!(parse(&tlv(SEQUENCE, &[tlv(0x02, &[3]), tlv(0x04, b""), tlv(0xa7, &[])].concat())), Err(Malformed("SNMP v3, which this collector does not read")));
+        assert_eq!(parse_none(&tlv(SEQUENCE, &[tlv(0x02, &[3]), tlv(0x04, b""), tlv(0xa7, &[])].concat())), Err(Malformed("SNMP v3, and no user is configured")));
         // variáveis demais
         let many: Vec<Vec<u8>> = (0..300).map(|_| var("1.3.6.1.2.1.1.1.0", 0x05, &[])).collect();
-        assert!(parse(&v2c(0xa7, "1.3.6.1.6.3.1.1.5.3", &many)).is_err());
+        assert!(parse_none(&v2c(0xa7, "1.3.6.1.6.3.1.1.5.3", &many)).is_err());
     }
 }

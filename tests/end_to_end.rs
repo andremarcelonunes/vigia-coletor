@@ -372,3 +372,72 @@ fn the_collector_goes_out_through_a_proxy() {
     running.stop();
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// Roda o `snmptrap` do net-snmp, o emissor que quase todo equipamento Linux usa.
+fn snmptrap(args: &[&str], to: std::net::SocketAddr) -> bool {
+    let mut all: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+    all.push(to.to_string());
+    // sem tempo de atividade explícito, e um linkDown na interface 7
+    all.extend(["", "1.3.6.1.6.3.1.1.5.3", "1.3.6.1.2.1.2.2.1.1.7", "i", "7"].map(String::from));
+    std::process::Command::new("snmptrap").args(&all).output().map(|o| o.status.success()).unwrap_or(false)
+}
+
+#[test]
+fn traps_from_a_real_sender_are_read_in_every_version() {
+    if std::process::Command::new("snmptrap").arg("-V").output().is_err() {
+        eprintln!("skipped: no snmptrap (net-snmp) on this machine");
+        return;
+    }
+    use vigia_coletor::usm::{Auth, Privacy, User};
+    let (url, vigia) = vigia();
+    let dir = temp("real-snmp");
+    let logged = Arc::new(Mutex::new(Vec::<String>::new()));
+    let log = logged.clone();
+    let mut cfg = config(&url, &dir);
+    cfg.syslog = None;
+    cfg.snmp_users = vec![
+        User::new("cifrado", Some((Auth::Sha1, "authpass123")), Some((Privacy::Aes128, "privpass123"))).unwrap(),
+        User::new("antigo", Some((Auth::Md5, "authpass123")), Some((Privacy::Des, "privpass123"))).unwrap(),
+        User::new("assinado", Some((Auth::Sha1, "authpass123")), None).unwrap(),
+        User::new("aberto", None, None).unwrap(),
+    ];
+    let running = run::start(&cfg, http(&url), Arc::new(move |l: &str| log.lock().unwrap().push(l.to_string()))).unwrap();
+    let to = running.snmp_udp.unwrap();
+    let engine = ["-e", "0x8000000001020304"];
+    let sent = [
+        ("2c", snmptrap(&["-v", "2c", "-c", "public"], to)),
+        ("3 SHA+AES", snmptrap(&[&["-v", "3"], &engine[..], &["-u", "cifrado", "-a", "SHA", "-A", "authpass123", "-x", "AES", "-X", "privpass123", "-l", "authPriv"]].concat(), to)),
+        ("3 MD5+DES", snmptrap(&[&["-v", "3"], &engine[..], &["-u", "antigo", "-a", "MD5", "-A", "authpass123", "-x", "DES", "-X", "privpass123", "-l", "authPriv"]].concat(), to)),
+        ("3 SHA only", snmptrap(&[&["-v", "3"], &engine[..], &["-u", "assinado", "-a", "SHA", "-A", "authpass123", "-l", "authNoPriv"]].concat(), to)),
+        ("3 open", snmptrap(&[&["-v", "3"], &engine[..], &["-u", "aberto", "-l", "noAuthNoPriv"]].concat(), to)),
+    ];
+    for (what, ok) in sent {
+        assert!(ok, "snmptrap could not send {what}");
+    }
+    eventually("the five traps", || lines(&vigia, "/in/rede").len() == 5);
+    let got = lines(&vigia, "/in/rede");
+    for line in &got {
+        assert!(line.contains(r#""trap":"linkDown","object":"link","state":"triggered""#) && line.contains(r#""if_index":7"#), "{line}");
+    }
+    assert_eq!(got.iter().filter(|l| l.contains(r#""version":"3""#)).count(), 4);
+    assert_eq!(got.iter().filter(|l| l.contains(r#""version":"2c""#)).count(), 1);
+    assert!(got.iter().all(|l| !l.contains("authpass123") && !l.contains("privpass123") && !l.contains("public")));
+    assert!(logged.lock().unwrap().is_empty(), "{:?}", logged.lock().unwrap());
+
+    // Quem erra a senha, quem não é conhecido e quem manda com menos segurança do que tem: recusados.
+    let refused = [
+        snmptrap(&[&["-v", "3"], &engine[..], &["-u", "cifrado", "-a", "SHA", "-A", "wrongpass123", "-x", "AES", "-X", "privpass123", "-l", "authPriv"]].concat(), to),
+        snmptrap(&[&["-v", "3"], &engine[..], &["-u", "cifrado", "-a", "SHA", "-A", "authpass123", "-x", "AES", "-X", "wrongpass123", "-l", "authPriv"]].concat(), to),
+        snmptrap(&[&["-v", "3"], &engine[..], &["-u", "estranho", "-l", "noAuthNoPriv"]].concat(), to),
+        snmptrap(&[&["-v", "3"], &engine[..], &["-u", "cifrado", "-a", "SHA", "-A", "authpass123", "-l", "authNoPriv"]].concat(), to),
+    ];
+    assert!(refused.iter().all(|ok| *ok), "snmptrap could not send");
+    eventually("the four refusals", || running.stats.malformed.load(Ordering::Relaxed) == 4);
+    assert_eq!(lines(&vigia, "/in/rede").len(), 5, "a refused trap was sent on");
+    // A contagem sobe antes de a linha ser escrita: espera-se pela linha.
+    for want in ["authentication is wrong", "privacy password may be wrong", "user that is not known", "less security than its user has"] {
+        eventually(want, || logged.lock().unwrap().iter().any(|l| l.contains(want)));
+    }
+    running.stop();
+    std::fs::remove_dir_all(dir).unwrap();
+}
