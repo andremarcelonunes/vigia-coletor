@@ -13,6 +13,8 @@ pub enum Reply {
     /// A mensagem terminou e foi aceita.
     Accepted(Mail),
     Quit,
+    /// O cliente pediu TLS, e há certificado: a conversa recomeça sob ele.
+    StartTls,
 }
 
 #[derive(Debug, PartialEq, Eq, Default, Clone)]
@@ -30,6 +32,8 @@ pub struct Session {
     in_data: bool,
     max_bytes: usize,
     too_big: bool,
+    /// Se a conversa pode passar para TLS: há certificado, e ela ainda está às claras.
+    starttls: bool,
 }
 
 fn address(arg: &str) -> String {
@@ -44,6 +48,11 @@ fn address(arg: &str) -> String {
 impl Session {
     pub fn new(max_bytes: usize) -> Session {
         Session { max_bytes, ..Session::default() }
+    }
+
+    /// Uma conversa que oferece STARTTLS a quem se apresenta com EHLO.
+    pub fn offering_tls(max_bytes: usize) -> Session {
+        Session { max_bytes, starttls: true, ..Session::default() }
     }
 
     /// Uma linha do cliente, sem a quebra de linha.
@@ -71,7 +80,11 @@ impl Session {
         let text = String::from_utf8_lossy(line);
         let upper = text.to_ascii_uppercase();
         let arg = |prefix: &str| text.get(prefix.len()..).unwrap_or("").to_string();
-        if upper.starts_with("HELO") || upper.starts_with("EHLO") {
+        if upper.starts_with("EHLO") && self.starttls {
+            Reply::Line("250-vigia-coletor\r\n250 STARTTLS")
+        } else if upper == "STARTTLS" && self.starttls {
+            Reply::StartTls
+        } else if upper.starts_with("HELO") || upper.starts_with("EHLO") {
             Reply::Line("250 vigia-coletor")
         } else if upper.starts_with("MAIL FROM:") {
             self.mail = Mail { from: address(&arg("MAIL FROM:")), ..Mail::default() };
@@ -266,6 +279,9 @@ mod tests {
         }
         // a conexão serve para outra mensagem, e começa do zero
         assert_eq!(run(&mut s, &["DATA", "RCPT TO:<a@b>", "NOOP", "RSET", "QUIT"]), vec![Reply::Line("503 MAIL and RCPT first"), Reply::Line("503 MAIL first"), Reply::Line("250 ok"), Reply::Line("250 ok"), Reply::Quit]);
+        // com certificado, o STARTTLS é oferecido a quem diz EHLO, e aceito
+        let mut t = Session::offering_tls(1 << 20);
+        assert_eq!(run(&mut t, &["HELO old", "EHLO tool.local", "starttls", "STARTTLS now"]), vec![Reply::Line("250 vigia-coletor"), Reply::Line("250-vigia-coletor\r\n250 STARTTLS"), Reply::StartTls, Reply::Line("502 not offered")]);
         assert_eq!(run(&mut s, &["STARTTLS", "AUTH LOGIN", "VRFY x", "\u{0}\u{1}"]), vec![Reply::Line("502 not offered"), Reply::Line("502 not offered"), Reply::Line("500 not understood"), Reply::Line("500 not understood")]);
     }
 

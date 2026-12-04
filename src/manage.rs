@@ -61,8 +61,8 @@ pub fn effective(local: &str, told: &str) -> String {
     let mut out = String::new();
     for line in local.lines() {
         if let Some(key) = setting(line) {
-            // Os nomes das traps são arquivos da máquina: ficam, se de longe não veio outro.
-            if of_the_machine(key) || (matches!(key, "snmp.names_file" | "snmp.mibs_dir") && !said.contains(&key)) {
+            // Os nomes das traps e o certificado são arquivos da máquina: ficam, se de longe não veio outro.
+            if of_the_machine(key) || (matches!(key, "snmp.names_file" | "snmp.mibs_dir" | "tls.cert_file" | "tls.key_file") && !said.contains(&key)) {
                 out.push_str(line.trim());
                 out.push('\n');
             }

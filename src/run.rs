@@ -8,6 +8,7 @@ use crate::sink::{Outcome, Sink};
 use crate::spool::Spool;
 use crate::email::{Reply, Session};
 use crate::tail::{self, Tail};
+use crate::tls::{Acceptor, Conn};
 use crate::{event, snmp, syslog};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
@@ -37,6 +38,7 @@ pub struct Stats {
 pub struct Running {
     pub syslog_udp: Option<SocketAddr>,
     pub syslog_tcp: Option<SocketAddr>,
+    pub syslog_tls: Option<SocketAddr>,
     pub snmp_udp: Option<SocketAddr>,
     pub email_smtp: Option<SocketAddr>,
     pub stats: Arc<Stats>,
@@ -88,8 +90,7 @@ fn on_syslog(raw: &[u8], peer: &str, min: u8, spool: &Mutex<Spool>, shared: &Sha
     keep(spool, shared, &event::syslog(&shared.name, peer, SystemTime::now(), &message));
 }
 
-fn connection(mut stream: TcpStream, peer: String, min: u8, spool: Arc<Mutex<Spool>>, shared: Arc<Shared>) {
-    let _ = stream.set_read_timeout(Some(TICK));
+fn connection(mut stream: Conn, peer: String, min: u8, spool: Arc<Mutex<Spool>>, shared: Arc<Shared>) {
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 8192];
     while !shared.stop.load(Ordering::Relaxed) {
@@ -114,15 +115,16 @@ fn connection(mut stream: TcpStream, peer: String, min: u8, spool: Arc<Mutex<Spo
 
 /// Uma conversa SMTP: recebe mensagens e as põe na fila. Só confirma uma mensagem ao cliente
 /// depois de ela estar gravada.
-fn smtp(mut stream: TcpStream, peer: String, config: Arc<Config>, spool: Arc<Mutex<Spool>>, shared: Arc<Shared>) {
+fn smtp(stream: TcpStream, peer: String, config: Arc<Config>, tls: Option<Arc<Acceptor>>, spool: Arc<Mutex<Spool>>, shared: Arc<Shared>) {
     let _ = stream.set_read_timeout(Some(TICK));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
-    let say = |stream: &mut TcpStream, line: &str| stream.write_all(format!("{line}\r\n").as_bytes()).is_ok();
+    let mut stream = Conn::Plain(stream);
+    let say = |stream: &mut Conn, line: &str| stream.write_all(format!("{line}\r\n").as_bytes()).and_then(|_| stream.flush()).is_ok();
     if !say(&mut stream, "220 vigia-coletor") {
         shared.stats.connections.fetch_sub(1, Ordering::Relaxed);
         return;
     }
-    let mut session = Session::new(config.email_max_bytes);
+    let mut session = if tls.is_some() { Session::offering_tls(config.email_max_bytes) } else { Session::new(config.email_max_bytes) };
     let mut buffer: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 8192];
     let started = std::time::Instant::now();
@@ -151,6 +153,20 @@ fn smtp(mut stream: TcpStream, peer: String, config: Arc<Config>, spool: Arc<Mut
                 Reply::Quit => {
                     say(&mut stream, "221 bye");
                     break 'conversation;
+                }
+                Reply::StartTls => {
+                    let Some(acceptor) = &tls else { break 'conversation };
+                    if !say(&mut stream, "220 go ahead") {
+                        break 'conversation;
+                    }
+                    // Daqui em diante, sob TLS, e do começo: o que foi dito às claras não vale mais.
+                    stream = match acceptor.upgrade(stream) {
+                        Ok(secure) => secure,
+                        Err(_) => break 'conversation,
+                    };
+                    session = Session::new(config.email_max_bytes);
+                    buffer.clear();
+                    continue 'conversation;
                 }
             };
             if !ok {
@@ -283,8 +299,13 @@ pub fn start(config: &Config, sink: Arc<dyn Sink>, log: Arc<dyn Fn(&str) + Send 
     let stats = Arc::new(Stats::default());
     let stop = Arc::new(AtomicBool::new(false));
     let shared = Arc::new(Shared { name: config.name.clone(), stats: stats.clone(), stop: stop.clone(), log });
-    let mut running = Running { syslog_udp: None, syslog_tcp: None, snmp_udp: None, email_smtp: None, stats, spools: Vec::new(), stop, threads: Vec::new() };
+    let mut running = Running { syslog_udp: None, syslog_tcp: None, syslog_tls: None, snmp_udp: None, email_smtp: None, stats, spools: Vec::new(), stop, threads: Vec::new() };
     let whole = Arc::new(config.clone());
+    // O certificado do coletor, para o syslog sob TLS e o STARTTLS do e-mail.
+    let acceptor = match &config.tls {
+        Some(tls) => Some(Arc::new(Acceptor::new(&tls.cert_pem, &tls.key_pem).map_err(io::Error::other)?)),
+        None => None,
+    };
     let named = |what: &str| thread::Builder::new().name(what.to_string());
 
     if let Some(input) = &config.syslog {
@@ -312,7 +333,29 @@ pub fn start(config: &Config, sink: Arc<dyn Sink>, log: Arc<dyn Fn(&str) + Send 
             let (spool, shared) = (spool.clone(), shared.clone());
             running.threads.push(named("syslog-tcp").spawn(move || {
                 let each = shared.clone();
-                accept(listener, shared, move |stream, peer| connection(stream, peer, min, spool.clone(), each.clone()))
+                accept(listener, shared, move |stream, peer| {
+                    let _ = stream.set_read_timeout(Some(TICK));
+                    connection(Conn::Plain(stream), peer, min, spool.clone(), each.clone())
+                })
+            })?);
+        }
+        if let (Some(addr), Some(acceptor)) = (config.syslog_tls, &acceptor) {
+            let listener = TcpListener::bind(addr)?;
+            listener.set_nonblocking(true)?;
+            running.syslog_tls = Some(listener.local_addr()?);
+            let (spool, shared, acceptor) = (spool.clone(), shared.clone(), acceptor.clone());
+            running.threads.push(named("syslog-tls").spawn(move || {
+                let each = shared.clone();
+                accept(listener, shared, move |stream, peer| {
+                    let _ = stream.set_read_timeout(Some(TICK));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+                    match acceptor.accept(stream) {
+                        Ok(secure) => connection(secure, peer, min, spool.clone(), each.clone()),
+                        Err(_) => {
+                            each.stats.connections.fetch_sub(1, Ordering::Relaxed);
+                        }
+                    }
+                })
             })?);
         }
         let (input, sink, shared) = (input.clone(), sink.clone(), shared.clone());
@@ -376,10 +419,10 @@ pub fn start(config: &Config, sink: Arc<dyn Sink>, log: Arc<dyn Fn(&str) + Send 
             let listener = TcpListener::bind(addr)?;
             listener.set_nonblocking(true)?;
             running.email_smtp = Some(listener.local_addr()?);
-            let (spool, shared, whole) = (spool.clone(), shared.clone(), whole.clone());
+            let (spool, shared, whole, acceptor) = (spool.clone(), shared.clone(), whole.clone(), acceptor.clone());
             running.threads.push(named("email-smtp").spawn(move || {
                 let each = shared.clone();
-                accept(listener, shared, move |stream, peer| smtp(stream, peer, whole.clone(), spool.clone(), each.clone()))
+                accept(listener, shared, move |stream, peer| smtp(stream, peer, whole.clone(), acceptor.clone(), spool.clone(), each.clone()))
             })?);
         }
         let (input, sink, shared) = (input.clone(), sink.clone(), shared.clone());

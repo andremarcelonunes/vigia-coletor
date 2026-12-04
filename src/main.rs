@@ -52,7 +52,7 @@ fn prepare(path: &str) -> Result<Ready, String> {
 
 fn listening(manager: &manage::Manager) {
     let Some(running) = manager.running() else { return };
-    for (what, addr) in [("syslog udp", running.syslog_udp), ("syslog tcp", running.syslog_tcp), ("snmp udp", running.snmp_udp), ("email smtp", running.email_smtp)] {
+    for (what, addr) in [("syslog udp", running.syslog_udp), ("syslog tcp", running.syslog_tcp), ("syslog tls", running.syslog_tls), ("snmp udp", running.snmp_udp), ("email smtp", running.email_smtp)] {
         if let Some(addr) = addr {
             log(&format!("listening: {what} on {addr}"));
         }

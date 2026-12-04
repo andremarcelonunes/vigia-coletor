@@ -50,8 +50,26 @@ pub struct Config {
     pub ca_file: Option<PathBuf>,
     /// Um arquivo para onde vai o que o coletor diz: um serviço não tem tela.
     pub log: Option<PathBuf>,
+    /// Onde o syslog escuta sob TLS (RFC 5425), e o certificado que o coletor mostra ali e no
+    /// STARTTLS do e-mail.
+    pub syslog_tls: Option<SocketAddr>,
+    pub tls: Option<Tls>,
     /// A gestão de longe: com ela, o coletor se apresenta ao vigia e recebe de lá as entradas.
     pub remote: Option<Remote>,
+}
+
+/// O certificado e a chave do coletor, como estão nos arquivos PEM.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Tls {
+    pub cert_pem: String,
+    pub key_pem: String,
+}
+
+impl std::fmt::Debug for Tls {
+    // A chave não aparece em mensagem nenhuma.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Tls(..)")
+    }
 }
 
 /// Como o coletor é gerido de longe, dito no arquivo da própria máquina e só nele.
@@ -93,6 +111,8 @@ impl Config {
             proxy: None,
             ca_file: None,
             log: None,
+            syslog_tls: None,
+            tls: None,
             remote: None,
         }
     }
@@ -190,10 +210,10 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
             return Err(Invalid(format!("line {}: expected `name = value`", n + 1)));
         };
         let (key, value) = (key.trim(), value.trim());
-        const KNOWN: [&str; 38] = [
+        const KNOWN: [&str; 41] = [
             "vigia", "name", "dir", "log", "queue.max_mb", "proxy", "ca_file", "syslog.udp", "syslog.tcp", "syslog.source", "syslog.key", "syslog.key_file", "syslog.min_severity", "snmp.udp", "snmp.source",
             "snmp.key", "snmp.key_file", "snmp.names_file", "snmp.mibs_dir", "email.smtp", "email.source", "email.key", "email.key_file", "email.max_kb", "email.recovered_words", "email.problem_words", "file.source",
-            "file.key", "file.key_file", "heartbeat.source", "heartbeat.key", "heartbeat.key_file", "heartbeat.every", "heartbeat.off", "collector.key", "collector.key_file", "collector.every", "collector.allow",
+            "file.key", "file.key_file", "heartbeat.source", "heartbeat.key", "heartbeat.key_file", "heartbeat.every", "heartbeat.off", "collector.key", "collector.key_file", "collector.every", "collector.allow", "tls.cert_file", "tls.key_file", "syslog.tls",
         ];
         // Os arquivos são numerados: file.1.path, file.1.match, file.1.severity.
         let numbered = key.strip_prefix("file.").and_then(|r| r.split_once('.')).is_some_and(|(n, f)| n.parse::<u32>().is_ok() && matches!(f, "path" | "match" | "severity"));
@@ -242,13 +262,28 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
         Ok(source)
     };
     let words = |key: &str, default: &str| -> Vec<String> { get(key).unwrap_or_else(|| default.to_string()).split(',').map(|w| w.trim().to_lowercase()).filter(|w| !w.is_empty()).collect() };
+    let tls = match (get("tls.cert_file"), get("tls.key_file")) {
+        (Some(cert), Some(key)) => {
+            let cert_pem = read(&cert).ok_or_else(|| Invalid(format!("`tls.cert_file`: {cert} could not be read")))?;
+            let key_pem = read(&key).ok_or_else(|| Invalid(format!("`tls.key_file`: {key} could not be read")))?;
+            // Conferido já: um certificado que não serve é dito ao ler a configuração, e não à primeira conexão.
+            crate::tls::Acceptor::new(&cert_pem, &key_pem).map_err(|e| Invalid(format!("`tls.cert_file` and `tls.key_file`: {e}")))?;
+            Some(Tls { cert_pem, key_pem })
+        }
+        (None, None) => None,
+        _ => return Err(Invalid("`tls.cert_file` and `tls.key_file` go together: the certificate the collector shows, and its key".into())),
+    };
+    let syslog_tls = addr("syslog.tls")?;
+    if syslog_tls.is_some() && tls.is_none() {
+        return Err(Invalid("`syslog.tls` needs `tls.cert_file` and `tls.key_file`: the certificate the collector shows".into()));
+    }
     let input = |prefix: &str, default_source: &str| -> Result<Option<Input>, Invalid> {
         let (udp, tcp) = match prefix {
             "syslog" => (addr("syslog.udp")?, addr("syslog.tcp")?),
             "email" => (None, addr("email.smtp")?),
             _ => (addr(&format!("{prefix}.udp"))?, None),
         };
-        if udp.is_none() && tcp.is_none() {
+        if udp.is_none() && tcp.is_none() && !(prefix == "syslog" && syslog_tls.is_some()) {
             return Ok(None);
         }
         let key = key_of(prefix)?.ok_or_else(|| Invalid(format!("`{prefix}.key` is required: the key of the source in vigia")))?;
@@ -401,6 +436,8 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
         proxy,
         ca_file: get("ca_file").map(PathBuf::from),
         log: get("log").map(PathBuf::from),
+        syslog_tls,
+        tls,
         remote,
     })
 }
@@ -456,6 +493,21 @@ mod tests {
         assert_eq!((m.syslog.unwrap().key.as_str(), m.snmp.unwrap().key.as_str(), m.heartbeat.unwrap().key.as_str()), ("vgk_col", "other", "vgk_col"));
         for (bad, want) in [("collector.every = 10", "need `collector.key`"), ("collector.key = k\ncollector.allow = shell", "is not `file` or `exec`"), ("collector.key = k\ncollector.every = 1", "between 5 and 3600"), ("collector.key = k\ncollector.key_file = /k", "give one of them"), ("collector.key_file = /k", "could not be read")] {
             assert!(parse(&format!("vigia = https://v\ndir = /q\n{bad}"), &no_files).unwrap_err().0.contains(want), "{bad}");
+        }
+        // TLS na entrada: o certificado e a chave vão juntos, e o syslog sob TLS precisa deles
+        let pems = |file: &str| match file {
+            "/cert" => Some(include_str!("../tests/tls/cert.pem").to_string()),
+            "/key" => Some(include_str!("../tests/tls/key.pem").to_string()),
+            _ => None,
+        };
+        for (bad, want) in [("syslog.tls = 0.0.0.0:6514\nsyslog.key = k", "needs `tls.cert_file`"), ("tls.cert_file = /cert\nsyslog.udp = 0.0.0.0:514\nsyslog.key = k", "go together"), ("tls.cert_file = /nope\ntls.key_file = /key\nsyslog.udp = 0.0.0.0:514\nsyslog.key = k", "/nope could not be read"), ("tls.cert_file = /key\ntls.key_file = /key\nsyslog.udp = 0.0.0.0:514\nsyslog.key = k", "no certificate")] {
+            assert!(parse(&format!("vigia = https://v\ndir = /q\n{bad}"), &pems).unwrap_err().0.contains(want), "{bad}");
+        }
+        #[cfg(feature = "tls")]
+        {
+            let t = parse("vigia = https://v\ndir = /q\ntls.cert_file = /cert\ntls.key_file = /key\nsyslog.tls = 0.0.0.0:6514\nsyslog.key = k", &pems).unwrap();
+            assert_eq!((t.syslog_tls, t.syslog.as_ref().map(|s| (s.udp, s.tcp))), ("0.0.0.0:6514".parse().ok(), Some((None, None))));
+            assert_eq!(format!("{:?}", t.tls), "Some(Tls(..))");
         }
         // um comando basta como entrada
         let e = parse("vigia = https://v\ndir = /q\nexec.2.command = journalctl -f -o json -p warning\nexec.2.name = journal\nexec.2.source = journald\nexec.2.key = kj\nexec.2.match = failed\nexec.2.severity = warning", &no_files).unwrap();

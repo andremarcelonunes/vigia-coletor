@@ -630,3 +630,105 @@ fn v3_informs_from_a_real_sender_are_answered() {
     assert_eq!((&after[..26], after.trim_end().ends_with(" 2")), (&saved[..26], true), "{after}");
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[cfg(feature = "tls")]
+mod under_tls {
+    use super::*;
+    use rustls::pki_types::{CertificateDer, ServerName};
+
+    const CERT: &str = include_str!("tls/cert.pem");
+    const KEY: &str = include_str!("tls/key.pem");
+
+    /// Um cliente TLS de verdade, que só confia no certificado de teste.
+    fn client(stream: TcpStream) -> rustls::StreamOwned<rustls::ClientConnection, TcpStream> {
+        let mut roots = rustls::RootCertStore::empty();
+        for der in sink::certificates(CERT).unwrap() {
+            roots.add(CertificateDer::from(der)).unwrap();
+        }
+        #[allow(deprecated)]
+        let provider = rustls::crypto::ring::default_provider();
+        let config = rustls::ClientConfig::builder_with_provider(Arc::new(provider)).with_safe_default_protocol_versions().unwrap().with_root_certificates(roots).with_no_client_auth();
+        let session = rustls::ClientConnection::new(Arc::new(config), ServerName::try_from("localhost").unwrap()).unwrap();
+        rustls::StreamOwned::new(session, stream)
+    }
+
+    fn secured(url: &str, dir: &PathBuf) -> Config {
+        let any = "127.0.0.1:0".parse().ok();
+        let mut c = Config::bare(url, dir);
+        c.name = "teste".into();
+        c.tls = Some(vigia_coletor::config::Tls { cert_pem: CERT.into(), key_pem: KEY.into() });
+        c.syslog = Some(Input { udp: None, tcp: None, source: "syslog".into(), key: "vgk_sys".into() });
+        c.syslog_tls = any;
+        c.email = Some(Input { udp: None, tcp: any, source: "email".into(), key: "vgk_mail".into() });
+        c
+    }
+
+    #[test]
+    fn syslog_arrives_under_tls() {
+        let (url, vigia) = vigia();
+        let dir = temp("syslog-tls");
+        let running = run::start(&secured(&url, &dir), http(&url), Arc::new(|_: &str| {})).unwrap();
+        let to = running.syslog_tls.unwrap();
+        let mut tls = client(TcpStream::connect(to).unwrap());
+        // Como a RFC 5425 manda: cada mensagem com o tamanho à frente.
+        let one = "<27>1 2026-12-04T10:00:00Z fw-01 ipsec - - - tunnel down under tls";
+        tls.write_all(format!("{} {one}{} {one} again", one.len(), one.len() + 6).as_bytes()).unwrap();
+        tls.flush().unwrap();
+        eventually("both messages", || lines(&vigia, "/in/syslog").len() == 2);
+        assert!(lines(&vigia, "/in/syslog")[1].contains("tunnel down under tls again"));
+        tls.conn.send_close_notify();
+        let _ = tls.flush();
+        drop(tls);
+        // Quem fala às claras na porta de TLS não é ouvido, e não derruba nada.
+        let mut plain = TcpStream::connect(to).unwrap();
+        plain.write_all(b"<27>Oct 11 22:14:15 host app: in the clear\n").unwrap();
+        drop(plain);
+        let mut tls = client(TcpStream::connect(to).unwrap());
+        tls.write_all(b"<27>Oct 11 22:14:15 host app: third\n").unwrap();
+        tls.flush().unwrap();
+        eventually("the third message", || lines(&vigia, "/in/syslog").len() == 3);
+        assert!(!lines(&vigia, "/in/syslog").iter().any(|l| l.contains("in the clear")));
+        drop(tls);
+        eventually("the connections closed", || running.stats.connections.load(Ordering::Relaxed) == 0);
+        running.stop();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn email_arrives_after_starttls() {
+        let (url, vigia) = vigia();
+        let dir = temp("smtp-tls");
+        let running = run::start(&secured(&url, &dir), http(&url), Arc::new(|_: &str| {})).unwrap();
+        let to = running.email_smtp.unwrap();
+        let mut plain = BufReader::new(TcpStream::connect(to).unwrap());
+        let mut line = String::new();
+        let mut hear = |from: &mut dyn BufRead| {
+            line.clear();
+            from.read_line(&mut line).unwrap();
+            line.trim_end().to_string()
+        };
+        assert_eq!(hear(&mut plain), "220 vigia-coletor");
+        plain.get_mut().write_all(b"EHLO tool.local\r\n").unwrap();
+        assert_eq!((hear(&mut plain), hear(&mut plain)), ("250-vigia-coletor".to_string(), "250 STARTTLS".to_string()));
+        // O que é dito às claras antes do TLS não vale depois dele.
+        plain.get_mut().write_all(b"MAIL FROM:<before@tool.local>\r\n").unwrap();
+        assert_eq!(hear(&mut plain), "250 ok");
+        plain.get_mut().write_all(b"STARTTLS\r\n").unwrap();
+        assert_eq!(hear(&mut plain), "220 go ahead");
+        let mut tls = BufReader::new(client(plain.into_inner()));
+        tls.get_mut().write_all(b"EHLO tool.local\r\n").unwrap();
+        // sob TLS, o STARTTLS não é oferecido de novo
+        assert_eq!(hear(&mut tls), "250 vigia-coletor");
+        tls.get_mut().write_all(b"RCPT TO:<noc@acme.com>\r\n").unwrap();
+        assert_eq!(hear(&mut tls), "503 MAIL first");
+        for (say, want) in [("MAIL FROM:<nagios@tool.local>", "250 ok"), ("RCPT TO:<noc@acme.com>", "250 ok"), ("DATA", "354 end with a dot on a line by itself"), ("Subject: PROBLEM: db-01 is DOWN\r\n\r\nunder tls\r\n.", "250 kept"), ("QUIT", "221 bye")] {
+            tls.get_mut().write_all(format!("{say}\r\n").as_bytes()).unwrap();
+            assert_eq!(hear(&mut tls), want, "{say}");
+        }
+        eventually("the message", || lines(&vigia, "/in/email").len() == 1);
+        let got = &lines(&vigia, "/in/email")[0];
+        assert!(got.contains("PROBLEM: db-01 is DOWN") && got.contains("nagios@tool.local") && !got.contains("before@tool.local"), "{got}");
+        running.stop();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
