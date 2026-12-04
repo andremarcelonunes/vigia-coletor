@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- O instalador do Windows: põe o programa e os scripts em Arquivos de Programas. O serviço
+     é registrado depois, por instalar-windows.ps1, porque precisa do arquivo de configuração. -->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*" Name="vigia-coletor" Language="1046" Codepage="1252" Version="$(var.Version)" Manufacturer="vigia" UpgradeCode="6f3c1c1e-7b0a-4c58-9d3e-2a8f5f0b7c41">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine" Platform="x64" SummaryCodepage="1252" />
+    <MajorUpgrade AllowSameVersionUpgrades="yes" DowngradeErrorMessage="Uma versao mais nova do vigia-coletor ja esta instalada." />
+    <MediaTemplate EmbedCab="yes" />
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="INSTALLFOLDER" Name="vigia-coletor">
+          <Component Id="Programa" Guid="b0b6d7c2-41a8-4d0e-8a57-0c6a2a0f3d11" Win64="yes">
+            <File Id="Exe" Source="$(var.Source)\vigia-coletor.exe" KeyPath="yes" />
+            <File Id="Instalar" Source="$(var.Source)\instalar-windows.ps1" />
+            <File Id="Eventos" Source="$(var.Source)\eventos-windows.ps1" />
+            <File Id="Exemplo" Source="$(var.Source)\coletor.exemplo.conf" />
+            <File Id="Leia" Source="$(var.Source)\README.md" />
+          </Component>
+        </Directory>
+      </Directory>
+    </Directory>
+    <Feature Id="Tudo" Title="vigia-coletor" Level="1">
+      <ComponentRef Id="Programa" />
+    </Feature>
+  </Product>
+</Wix>

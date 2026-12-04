@@ -6,6 +6,8 @@ on:
     branches: [main]
     tags: ["v*"]
   pull_request:
+  # À mão: constrói os pacotes e a imagem e os confere, sem publicar nada.
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -68,33 +70,138 @@ jobs:
           ($fila -split "`n" | Select-String "from the event log test" | Select-Object -First 1).Line
 
   binaries:
-    if: startsWith(github.ref, 'refs/tags/v')
+    # Numa etiqueta de versão, publica; chamado à mão, só constrói e guarda, para conferir.
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     needs: test
     permissions:
       contents: write
     strategy:
+      fail-fast: false
       matrix:
         include:
-          - {os: ubuntu-latest, target: x86_64-unknown-linux-musl, name: vigia-coletor-linux-x86_64}
-          - {os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, name: vigia-coletor-linux-arm64}
+          - {os: ubuntu-latest, target: x86_64-unknown-linux-musl, name: vigia-coletor-linux-x86_64, arch: x86_64}
+          - {os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, name: vigia-coletor-linux-arm64, arch: arm64}
           - {os: windows-latest, target: x86_64-pc-windows-msvc, name: vigia-coletor-windows-x86_64.exe}
           - {os: macos-latest, target: aarch64-apple-darwin, name: vigia-coletor-macos-arm64}
     runs-on: ${{ matrix.os }}
+    env:
+      WINDOWS_CERT_PFX: ${{ secrets.WINDOWS_CERT_PFX }}
+      WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
     steps:
       - uses: actions/checkout@v4
       - if: contains(matrix.target, 'musl')
-        run: sudo apt-get update && sudo apt-get install -y musl-tools
+        run: sudo apt-get update && sudo apt-get install -y musl-tools rpm
       - run: rustup target add ${{ matrix.target }}
       - run: cargo build --release --locked --target ${{ matrix.target }}
+      - id: version
+        shell: bash
+        run: echo "version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)" >> "$GITHUB_OUTPUT"
       - shell: bash
         run: |
+          mkdir -p dist
           bin=target/${{ matrix.target }}/release/vigia-coletor
           [ -f "$bin.exe" ] && bin="$bin.exe"
-          cp "$bin" "${{ matrix.name }}"
+          cp "$bin" "dist/${{ matrix.name }}"
+      # Linux: os pacotes .deb e .rpm, instalados aqui mesmo para conferir que instalam.
+      - if: contains(matrix.target, 'musl')
+        run: |
+          packaging/pacotes.sh "dist/${{ matrix.name }}" ${{ matrix.arch }} ${{ steps.version.outputs.version }} dist
+          sudo dpkg -i dist/*.deb
+          test "$(vigia-coletor --version)" = "vigia-coletor ${{ steps.version.outputs.version }}"
+          getent passwd vigia-coletor && test -d /var/lib/vigia-coletor && systemctl cat vigia-coletor | grep -q /usr/bin/vigia-coletor
+          sudo stat -c '%a %G' /etc/vigia-coletor.conf | grep -q '640 vigia-coletor'
+          # o pacote sobe de verdade como serviço, com uma configuração mínima
+          printf 'vigia = http://127.0.0.1:9\nname = ci\ndir = /var/lib/vigia-coletor\nsyslog.udp = 127.0.0.1:5514\nsyslog.key = k\n' | sudo tee /etc/vigia-coletor.conf >/dev/null
+          sudo systemctl start vigia-coletor && sleep 2 && systemctl is-active vigia-coletor
+          echo '<27>Oct 11 22:14:15 host app: from the package test' | nc -u -w1 127.0.0.1 5514
+          sleep 2 && sudo grep -rq 'from the package test' /var/lib/vigia-coletor/syslog/
+          sudo systemctl stop vigia-coletor
+          rpm -qip dist/*.rpm | grep -E '^(Name|Version|Architecture)'
+          rpm -qlp dist/*.rpm | grep -q /usr/bin/vigia-coletor
+          sudo dpkg -r vigia-coletor
+      # Windows: um zip com o programa e os scripts, e o instalador MSI.
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $v = "${{ steps.version.outputs.version }}"
+          New-Item -ItemType Directory -Force -Path pacote | Out-Null
+          Copy-Item "dist\${{ matrix.name }}" pacote\vigia-coletor.exe
+          Copy-Item packaging\instalar-windows.ps1, packaging\eventos-windows.ps1, coletor.exemplo.conf, README.md pacote\
+          Compress-Archive -Path pacote\* -DestinationPath "dist\vigia-coletor-$v-windows-x86_64.zip"
+          # O WiX que a máquina da rotina já traz; sem ele, não há MSI, e isso é um erro.
+          $wix = if ($env:WIX) { Join-Path $env:WIX 'bin' } else { (Get-ChildItem 'C:\Program Files (x86)\WiX Toolset*' -ErrorAction SilentlyContinue | Select-Object -First 1 | ForEach-Object { Join-Path $_.FullName 'bin' }) }
+          if (-not $wix -or -not (Test-Path "$wix\candle.exe")) { throw "o WiX nao esta nesta maquina" }
+          $msiVersion = ($v -split '-')[0]
+          & "$wix\candle.exe" -nologo -arch x64 "-dVersion=$msiVersion" "-dSource=$PWD\pacote" -out pacote\coletor.wixobj packaging\vigia-coletor.wxs
+          if ($LASTEXITCODE -ne 0) { throw "candle falhou" }
+          & "$wix\light.exe" -nologo -sval -out "dist\vigia-coletor-$v-windows-x86_64.msi" pacote\coletor.wixobj
+          if ($LASTEXITCODE -ne 0) { throw "light falhou" }
+          # Instalado aqui mesmo, para conferir que instala e que o programa roda de lá.
+          $p = Start-Process msiexec -ArgumentList "/i", "dist\vigia-coletor-$v-windows-x86_64.msi", "/qn", "/norestart" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "o MSI nao instalou: $($p.ExitCode)" }
+          $dito = & "$env:ProgramFiles\vigia-coletor\vigia-coletor.exe" --version
+          if ($dito -ne "vigia-coletor $v") { throw "instalado, o programa diz: $dito" }
+      # Assinatura do Windows: só quando o certificado está nos segredos do repositório.
+      - if: runner.os == 'Windows' && env.WINDOWS_CERT_PFX != ''
+        shell: pwsh
+        run: |
+          [IO.File]::WriteAllBytes("$env:RUNNER_TEMP\cert.pfx", [Convert]::FromBase64String($env:WINDOWS_CERT_PFX))
+          $signtool = (Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName | Select-Object -Last 1).FullName
+          foreach ($f in (Get-ChildItem dist\*.exe, dist\*.msi)) {
+            & $signtool sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /f "$env:RUNNER_TEMP\cert.pfx" /p $env:WINDOWS_CERT_PASSWORD $f.FullName
+            if ($LASTEXITCODE -ne 0) { throw "a assinatura de $($f.Name) falhou" }
+          }
+          Remove-Item "$env:RUNNER_TEMP\cert.pfx"
+      - shell: bash
+        run: |
+          cd dist
           # sha256sum existe no Linux e no Windows; no macOS, é shasum.
-          if command -v sha256sum >/dev/null; then sha256sum "${{ matrix.name }}"; else shasum -a 256 "${{ matrix.name }}"; fi > "${{ matrix.name }}.sha256"
-      - uses: softprops/action-gh-release@v2
+          for f in *; do if command -v sha256sum >/dev/null; then sha256sum "$f"; else shasum -a 256 "$f"; fi > "$f.sha256"; done
+          ls -l
+      - uses: actions/upload-artifact@v4
         with:
-          files: |
-            ${{ matrix.name }}
-            ${{ matrix.name }}.sha256
+          name: ${{ matrix.name }}
+          path: dist/
+      - if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+
+  # A imagem de contêiner, das duas arquiteturas, a partir dos binários já construídos.
+  image:
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    needs: binaries
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: vigia-coletor-linux-*
+          path: baixados
+      - run: |
+          mkdir imagem
+          cp baixados/vigia-coletor-linux-x86_64/vigia-coletor-linux-x86_64 imagem/vigia-coletor-linux-amd64
+          cp baixados/vigia-coletor-linux-arm64/vigia-coletor-linux-arm64 imagem/vigia-coletor-linux-arm64
+          chmod 0755 imagem/*
+          cp packaging/Dockerfile.release imagem/Dockerfile
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: tags
+        run: |
+          repo=$(echo "ghcr.io/${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
+          version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          if [ "${{ startsWith(github.ref, 'refs/tags/v') }}" = "true" ]; then echo "tags=$repo:$version,$repo:latest" >> "$GITHUB_OUTPUT"; else echo "tags=$repo:teste" >> "$GITHUB_OUTPUT"; fi
+      - uses: docker/build-push-action@v6
+        with:
+          context: imagem
+          platforms: linux/amd64,linux/arm64
+          # Só uma etiqueta de versão publica; chamada à mão, a imagem é construída e conferida, e não sai daqui.
+          push: ${{ startsWith(github.ref, 'refs/tags/v') }}
+          tags: ${{ steps.tags.outputs.tags }}

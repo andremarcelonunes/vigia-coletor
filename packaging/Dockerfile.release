@@ -1,0 +1,7 @@
+# A imagem publicada: só o binário já construído, estático, sem sistema por baixo.
+# A rotina de build põe ao lado os binários de cada arquitetura, com o nome que o Docker dá a elas.
+FROM scratch
+ARG TARGETARCH
+COPY vigia-coletor-linux-${TARGETARCH} /vigia-coletor
+VOLUME /var/lib/vigia-coletor
+ENTRYPOINT ["/vigia-coletor", "--config", "/etc/vigia-coletor.conf"]
