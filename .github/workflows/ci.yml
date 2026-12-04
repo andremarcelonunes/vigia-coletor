@@ -21,6 +21,29 @@ jobs:
       - uses: actions/checkout@v4
       - run: cargo test --locked
       - run: cargo build --release --locked
+      # No Windows, o coletor é instalado como serviço de verdade, recebe uma mensagem e é parado.
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $dir = "$env:RUNNER_TEMP\coletor"
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $conf = "$dir\coletor.conf"
+          $linhas = "vigia = http://127.0.0.1:9", "name = ci", "dir = $dir\fila", "log = $dir\coletor.log", "syslog.udp = 127.0.0.1:5514", "syslog.key = k"
+          [IO.File]::WriteAllLines($conf, $linhas)
+          .\packaging\instalar-windows.ps1 -Binario .\target\release\vigia-coletor.exe -Config $conf
+          Start-Sleep -Seconds 3
+          if ((Get-Service vigia-coletor).Status -ne 'Running') { Get-Content "$env:ProgramData\vigia-coletor\coletor.conf"; throw "o serviço não ficou no ar" }
+          $udp = New-Object System.Net.Sockets.UdpClient
+          $msg = [Text.Encoding]::ASCII.GetBytes("<27>Oct 11 22:14:15 host app: from the service test")
+          [void]$udp.Send($msg, $msg.Length, "127.0.0.1", 5514)
+          Start-Sleep -Seconds 3
+          Stop-Service vigia-coletor
+          if ((Get-Service vigia-coletor).Status -ne 'Stopped') { throw "o serviço não parou" }
+          Get-Content "$dir\coletor.log"
+          if (-not (Select-String -Path "$dir\coletor.log" -Pattern "listening: syslog udp" -Quiet)) { throw "o serviço não escutou" }
+          if (-not (Select-String -Path "$dir\coletor.log" -Pattern "stopping" -Quiet)) { throw "o serviço não parou com ordem" }
+          $fila = Get-ChildItem "$dir\fila\syslog\*.q" | Get-Content -Raw
+          if ($fila -notmatch "from the service test") { throw "a mensagem não chegou à fila" }
 
   binaries:
     if: startsWith(github.ref, 'refs/tags/v')

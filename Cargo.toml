@@ -1,6 +1,6 @@
 [package]
 name = "vigia-coletor"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 description = "Coletor do vigia: recebe syslog e traps SNMP na rede do cliente e os envia ao vigia por HTTPS"
 license = "UNLICENSED"
@@ -19,6 +19,10 @@ sha1 = "0.10"
 sha2 = "0.10"
 aes = "0.8"
 des = "0.8"
+
+# Só no Windows: para o coletor se apresentar ao sistema como um serviço.
+[target.'cfg(windows)'.dependencies]
+windows-service = "0.7"
 
 [features]
 # Com TLS por padrão. Sem ele o coletor só fala HTTP: serve para conferir, de uma máquina,

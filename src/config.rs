@@ -28,6 +28,8 @@ pub struct Config {
     pub snmp: Option<Input>,
     /// Os usuários de SNMP v3, com as chaves já derivadas das senhas.
     pub snmp_users: Vec<crate::usm::User>,
+    /// Um diretório de MIBs, de onde saem os nomes das notificações.
+    pub mibs_dir: Option<PathBuf>,
     /// Nomes para traps de fabricante: OID -> (nome, o que alerta, estado).
     pub trap_names: Vec<(String, TrapName)>,
     /// E-mail: onde o SMTP escuta (em `tcp`), e como o assunto é lido.
@@ -44,6 +46,8 @@ pub struct Config {
     /// Um proxy HTTP para sair, e um arquivo com as autoridades certificadoras da casa.
     pub proxy: Option<String>,
     pub ca_file: Option<PathBuf>,
+    /// Um arquivo para onde vai o que o coletor diz: um serviço não tem tela.
+    pub log: Option<PathBuf>,
 }
 
 impl Config {
@@ -59,6 +63,7 @@ impl Config {
             syslog_min: 4,
             snmp: None,
             snmp_users: Vec::new(),
+            mibs_dir: None,
             trap_names: Vec::new(),
             email: None,
             email_max_bytes: 512 << 10,
@@ -70,6 +75,7 @@ impl Config {
             heartbeat_secs: 60,
             proxy: None,
             ca_file: None,
+            log: None,
         }
     }
 }
@@ -79,6 +85,23 @@ pub struct TrapName {
     pub name: String,
     pub object: String,
     pub state: String,
+}
+
+impl Config {
+    /// Acrescenta os nomes tirados das MIBs. O que o arquivo de nomes já diz vale mais: é
+    /// onde se corrige um palpite errado.
+    pub fn name_from_mibs(&mut self, found: &[crate::mib::Notification]) -> usize {
+        let mut added = 0;
+        for n in found {
+            if self.trap_names.iter().any(|(oid, _)| *oid == n.oid) {
+                continue;
+            }
+            let (object, state) = crate::mib::reading(&n.name);
+            self.trap_names.push((n.oid.clone(), TrapName { name: n.name.clone(), object, state: state.to_string() }));
+            added += 1;
+        }
+        added
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -136,9 +159,9 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
             return Err(Invalid(format!("line {}: expected `name = value`", n + 1)));
         };
         let (key, value) = (key.trim(), value.trim());
-        const KNOWN: [&str; 32] = [
-            "vigia", "name", "dir", "queue.max_mb", "proxy", "ca_file", "syslog.udp", "syslog.tcp", "syslog.source", "syslog.key", "syslog.key_file", "syslog.min_severity", "snmp.udp", "snmp.source",
-            "snmp.key", "snmp.key_file", "snmp.names_file", "email.smtp", "email.source", "email.key", "email.key_file", "email.max_kb", "email.recovered_words", "email.problem_words", "file.source",
+        const KNOWN: [&str; 34] = [
+            "vigia", "name", "dir", "log", "queue.max_mb", "proxy", "ca_file", "syslog.udp", "syslog.tcp", "syslog.source", "syslog.key", "syslog.key_file", "syslog.min_severity", "snmp.udp", "snmp.source",
+            "snmp.key", "snmp.key_file", "snmp.names_file", "snmp.mibs_dir", "email.smtp", "email.source", "email.key", "email.key_file", "email.max_kb", "email.recovered_words", "email.problem_words", "file.source",
             "file.key", "file.key_file", "heartbeat.source", "heartbeat.key", "heartbeat.key_file", "heartbeat.every", "heartbeat.off",
         ];
         // Os arquivos são numerados: file.1.path, file.1.match, file.1.severity.
@@ -288,6 +311,7 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
         syslog_min,
         snmp,
         snmp_users,
+        mibs_dir: get("snmp.mibs_dir").map(PathBuf::from),
         trap_names,
         email,
         email_max_bytes: (number("email.max_kb", 512, 1, 65_536)? as usize) << 10,
@@ -299,6 +323,7 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
         heartbeat_secs: number("heartbeat.every", 60, 5, 3600)?,
         proxy,
         ca_file: get("ca_file").map(PathBuf::from),
+        log: get("log").map(PathBuf::from),
     })
 }
 
@@ -352,6 +377,15 @@ mod tests {
         for bad in ["not a line", "abc = name", "1.3 = ", "1.3 = n, o, maybe"] {
             assert!(trap_names(bad).is_err(), "{bad}");
         }
+        // os nomes das MIBs entram onde o arquivo de nomes não disse nada
+        let mut c = Config { trap_names: c.trap_names, ..Config::bare("https://v", std::path::Path::new("/q")) };
+        let found = vec![
+            crate::mib::Notification { oid: "1.3.6.1.4.1.9.0.1".into(), name: "ciscoBgpDown".into() },
+            crate::mib::Notification { oid: "1.3.6.1.4.1.99999.0.2".into(), name: "acmeFanOk".into() },
+        ];
+        assert_eq!(c.name_from_mibs(&found), 1);
+        assert_eq!(c.trap_names[1].1.name, "bgpDown", "what the names file says is kept");
+        assert_eq!(c.trap_names[3], ("1.3.6.1.4.1.99999.0.2".to_string(), TrapName { name: "acmeFanOk".into(), object: "acmeFan".into(), state: "recovered".into() }));
     }
 
     #[test]
