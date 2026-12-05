@@ -37,6 +37,8 @@ if ! getent passwd vigia-coletor >/dev/null; then
   useradd --system --home /var/lib/vigia-coletor --shell /usr/sbin/nologin vigia-coletor
 fi
 install -d -o vigia-coletor -g vigia-coletor -m 0750 /var/lib/vigia-coletor
+# As versões que o coletor baixou sozinho saem: o pacote é a versão que vale.
+rm -rf /var/lib/vigia-coletor/program
 chgrp vigia-coletor /etc/vigia-coletor.conf
 chmod 0640 /etc/vigia-coletor.conf
 if [ -d /run/systemd/system ]; then

@@ -141,7 +141,7 @@ collector.key_file = /etc/vigia-coletor.key
 - **A troca de configuração para e sobe as entradas.** A fila em disco não se perde, mas o
   que chegar por UDP durante a troca (uma fração de segundo) se perde.
 - **O que vem de longe pode ter senhas de SNMP.** No vigia, fica cifrado se ele tiver a chave (`-secret-key-file`), e só quem pode alterar o lê. No coletor, fica em `dir/remote.conf`, em texto, num arquivo que só o usuário do coletor lê.
-- **Trocar o próprio programa** só onde a máquina deixou (`collector.allow = update`) e onde o usuário do coletor pode escrever o arquivo do programa: instalado pelo pacote, em `/usr/bin`, ele não pode, e a atualização vem pelo pacote. O coletor confere o SHA-256 que o vigia diz e que o programa novo roda e é a versão pedida; não há assinatura do arquivo.
+- **Trocar o próprio programa** só onde a máquina deixou (`collector.allow = update`), e só por um programa assinado pela chave de lançamento. O coletor confere, nesta ordem, a assinatura (que o vigia repassa em `X-Vigia-Collector-Program-Signature`) com a chave compilada nele (`packaging/lancamento.pub`) ou com a da máquina (`collector.update_key_file`, só no arquivo dela), o SHA-256 que o vigia diz, e que o programa novo roda e é a versão pedida. Um programa que não confere é recusado ("the program offered is not signed by the release key") e o motivo aparece na tela do vigia. Onde o arquivo em uso pode ser escrito (uma instalação à mão, em `/usr/local/bin`), o novo toma o lugar dele. Onde não pode (o do pacote, em `/usr/bin`), o novo vai para `dir/program/` (`vigia-coletor-<versão>`, a assinatura ao lado, e `current` com o nome do que vale; ficam as duas versões mais novas), e o instalado, ao subir, passa o bastão a ele: confere de novo a assinatura e que a versão é mais nova que a sua, sobe-o como processo filho com os mesmos argumentos, repassa a parada e espera. Se o novo cai nos primeiros 60 segundos duas vezes seguidas, vai para `dir/program/failed`, não é buscado de novo (o vigia fica sabendo em `status.error`), e o bastão volta à versão anterior ou ao instalado. Um pacote novo instalado por cima apaga `dir/program/`. **No Windows o bastão ainda não é passado**: lá o programa só se troca no lugar, onde o serviço pode escrevê-lo.
 - A gestão de longe foi testada com um coletor e um vigia de verdade nesta máquina, inclusive a troca do programa; não através de um proxy.
 
 - **Os testes rodam em Linux, Windows e macOS** a cada mudança (`.github/workflows/ci.yml`), e uma etiqueta de versão publica os binários, os pacotes e a imagem. Como serviço, o coletor sobe a cada versão no Linux e no Windows da rotina de build. Com equipamentos de verdade, ainda não rodou.
@@ -159,6 +159,24 @@ collector.key_file = /etc/vigia-coletor.key
   `snmptrap` do net-snmp, e o e-mail contra a biblioteca SMTP do Python; o resto, contra
   pacotes montados nos testes.
 
+## Lançar uma versão assinada
+
+O coletor só aceita do vigia um programa assinado pela chave de lançamento (Ed25519), e o vigia
+só oferece um programa que tem a assinatura ao lado. A chave privada fica offline, com quem
+lança; a pública está em `packaging/lancamento.pub` e é compilada no coletor.
+
+```sh
+packaging/gerar-chave.sh ~/chave-offline          # uma vez: lancamento.key (offline) e lancamento.pub
+cp ~/chave-offline/lancamento.pub packaging/      # a pública que vai compilada (trocá-la pede um pacote novo)
+packaging/assinar.sh ~/chave-offline/lancamento.key dist/0.9.0   # o último passo: um .sig ao lado de cada vigia-coletor-*
+```
+
+Os dois scripts pedem um OpenSSL 3. O `openssl` do macOS é o LibreSSL, que não tem Ed25519: lá,
+`OPENSSL=$(brew --prefix openssl@3)/bin/openssl packaging/assinar.sh ...`. A chave de
+`packaging/lancamento.pub` de hoje é de desenvolvimento; a de lançamento troca-a antes da
+primeira versão assinada. Num laboratório, a máquina pode aceitar outra chave com
+`collector.update_key_file` (a pública, em base64) e assinar com a privada dela.
+
 ## Desenvolver
 
 ```sh
@@ -168,4 +186,4 @@ cargo build --release
 
 As camadas apontam para dentro, como no vigia: `syslog`, `snmp`, `json` e `event` não
 conhecem rede nem disco; `sink` é a porta de saída e `spool` a fila; `run` junta tudo; só
-`main` sabe que o destino é HTTP. As dependências são o cliente HTTP (`ureq`) e as bibliotecas de TLS que ele já usa.
+`main` sabe que o destino é HTTP. As dependências são o cliente HTTP (`ureq`), as bibliotecas de TLS que ele já usa e, para conferir a assinatura de um programa novo, `ed25519-dalek`.

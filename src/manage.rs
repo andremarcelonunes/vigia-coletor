@@ -20,11 +20,20 @@ pub struct Told {
     pub program: Option<String>,
 }
 
+/// O programa que o vigia entrega: os bytes, o SHA-256 que ele diz que têm, e a assinatura
+/// da chave de lançamento que veio com eles (vazia, se não veio nenhuma).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Program {
+    pub bytes: Vec<u8>,
+    pub sha256: String,
+    pub signature: Vec<u8>,
+}
+
 /// A porta por onde o coletor se apresenta.
 pub trait Control: Send + Sync {
     fn sync(&self, name: &str, key: &str, status: &str) -> Result<Told, String>;
-    /// O programa do coletor para este sistema, e o SHA-256 que o vigia diz que ele tem.
-    fn program(&self, name: &str, key: &str, system: &str, arch: &str) -> Result<(Vec<u8>, String), String>;
+    /// O programa do coletor para este sistema.
+    fn program(&self, name: &str, key: &str, system: &str, arch: &str) -> Result<Program, String>;
 }
 
 /// O sistema e a arquitetura desta máquina, como os arquivos de uma versão os nomeiam.
@@ -36,41 +45,42 @@ pub fn platform() -> (&'static str, &'static str) {
     (std::env::consts::OS, arch)
 }
 
-/// Põe o programa recebido no lugar do que está rodando. Antes de trocar, confere que os
-/// bytes são os que o vigia disse e que o arquivo roda e é a versão pedida: um programa que
-/// não sobe não toma o lugar de um que funciona.
-pub fn replace(exe: &std::path::Path, bytes: &[u8], sum: &str, version: &str) -> Result<(), String> {
+/// Põe o programa recebido no lugar do que está rodando. Antes, confere nesta ordem: que a
+/// assinatura é da chave de lançamento (`key`), que os bytes são os que o vigia disse, e que o
+/// arquivo roda e é a versão pedida. Um programa que não é de quem lança o coletor, ou que não
+/// sobe, não toma o lugar de um que funciona.
+///
+/// Onde: quando o arquivo em uso pode ser trocado (uma instalação à mão, em `/usr/local/bin`),
+/// no lugar dele, como sempre. Quando não pode (o do pacote, de `root`, em `/usr/bin`), ou
+/// quando ele mesmo já é uma versão de `<dir>/program/`, ali, com `current` apontando para o
+/// novo: o instalado passa o bastão a ele ao subir (`program::hand_over`).
+pub fn replace(exe: &std::path::Path, dir: &std::path::Path, program: &Program, key: &[u8; 32], version: &str) -> Result<(), String> {
     use sha2::{Digest, Sha256};
+    crate::chave_de_lancamento::confere(key, &program.bytes, &program.signature)?;
+    let bytes = program.bytes.as_slice();
     let got: String = Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect();
-    if !got.eq_ignore_ascii_case(sum.trim()) {
+    if !got.eq_ignore_ascii_case(program.sha256.trim()) {
         return Err(format!("what arrived is not what vigia said it sent (SHA-256 {got})"));
     }
     let name = exe.file_name().and_then(|n| n.to_str()).ok_or("the path of the program cannot be read")?;
     let beside = exe.with_file_name(if cfg!(windows) { format!("{name}.new.exe") } else { format!("{name}.new") });
-    let wrote = (|| -> std::io::Result<()> {
-        use std::io::Write;
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o755);
-        }
-        let mut file = options.open(&beside)?;
-        file.write_all(bytes)?;
-        file.sync_all()
-    })();
     let undo = |why: String| {
         let _ = std::fs::remove_file(&beside);
         Err(why)
     };
-    if let Err(e) = wrote {
-        return undo(format!("the new program could not be written beside the current one ({}): {e}", beside.display()));
+    // No lugar só o que não é de `program/`, não está só para leitura, e ao lado do qual se escreve.
+    let canonical = |p: &std::path::Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let handed = canonical(exe).starts_with(canonical(&dir.join(crate::program::DIR)));
+    let read_only = std::fs::metadata(exe).map(|m| m.permissions().readonly()).unwrap_or(false);
+    if handed || read_only || crate::program::write_program(&beside, bytes).is_err() {
+        let _ = std::fs::remove_file(&beside);
+        if !crate::program::HANDS_OVER {
+            return Err(format!("{} cannot be written, and handing over to a program kept elsewhere is not done on this system yet", exe.display()));
+        }
+        return crate::program::install(dir, bytes, &program.signature, version).map(|_| ());
     }
-    match std::process::Command::new(&beside).arg("--version").stdin(std::process::Stdio::null()).output() {
-        Ok(out) if out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == format!("vigia-coletor {version}") => {}
-        Ok(out) => return undo(format!("the new program does not say it is version {version}: it says {:?}", String::from_utf8_lossy(&out.stdout).trim())),
-        Err(e) => return undo(format!("the new program does not run on this machine: {e}")),
+    if let Err(e) = crate::program::says(&beside, version) {
+        return undo(e);
     }
     // No Windows o programa em uso não pode ser sobrescrito, mas pode mudar de nome.
     if cfg!(windows) {
@@ -323,8 +333,16 @@ impl Manager {
         if !remote.allow_update || self.replaced || offered == self.running_version || offered == self.failed_program {
             return;
         }
+        // Uma versão que recebeu o bastão e caiu logo ao subir, duas vezes, não é buscada de novo.
+        if crate::program::failed(&self.config.dir).contains(&crate::program::file_name(offered)) {
+            self.failed_program = offered.to_string();
+            self.program_error = format!("program {offered}: it stopped with an error within {} s of starting, twice in a row, and was set aside", crate::program::QUICK.as_secs());
+            (self.log)(&format!("the program was not updated; going on with this one. {}", self.program_error));
+            return;
+        }
         let (system, arch) = platform();
-        let done = self.control.program(&self.config.name, &remote.key, system, arch).and_then(|(bytes, sum)| replace(&exe, &bytes, &sum, offered));
+        let key = self.config.update_key.unwrap_or_else(crate::chave_de_lancamento::compilada);
+        let done = self.control.program(&self.config.name, &remote.key, system, arch).and_then(|program| replace(&exe, &self.config.dir, &program, &key, offered));
         match done {
             Ok(()) => {
                 self.replaced = true;
@@ -387,7 +405,7 @@ mod tests {
 
     #[test]
     fn keeps_to_the_machine_what_is_the_machines() {
-        for key in ["vigia", "name", "dir", "log", "proxy", "ca_file", "collector.key", "collector.key_file", "collector.allow", "collector.every"] {
+        for key in ["vigia", "name", "dir", "log", "proxy", "ca_file", "collector.key", "collector.key_file", "collector.allow", "collector.every", "collector.update_key_file"] {
             let why = refusal(&format!("syslog.udp = 0.0.0.0:514\n  {key} = x"), &remote(true, true)).unwrap();
             assert!(why.contains(key) && why.contains("this machine's own file"), "{why}");
         }

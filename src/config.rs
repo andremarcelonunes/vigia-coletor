@@ -78,6 +78,9 @@ pub struct Config {
     pub tls: Option<Tls>,
     /// A gestão de longe: com ela, o coletor se apresenta ao vigia e recebe de lá as entradas.
     pub remote: Option<Remote>,
+    /// A chave pública que confere um programa novo, quando a máquina põe outra no lugar da
+    /// compilada (`collector.update_key_file`): para um laboratório, ou quem lança o próprio coletor.
+    pub update_key: Option<[u8; 32]>,
 }
 
 /// O certificado e a chave do coletor, como estão nos arquivos PEM.
@@ -154,6 +157,7 @@ impl Config {
             syslog_tls: None,
             tls: None,
             remote: None,
+            update_key: None,
         }
     }
 }
@@ -298,7 +302,7 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
         const KNOWN: &[&str] = &[
             "vigia", "name", "dir", "log", "queue.max_mb", "proxy", "ca_file", "syslog.udp", "syslog.tcp", "syslog.source", "syslog.key", "syslog.key_file", "syslog.min_severity", "snmp.udp", "snmp.source",
             "snmp.key", "snmp.key_file", "snmp.names_file", "snmp.mibs_dir", "email.smtp", "email.source", "email.key", "email.key_file", "email.max_kb", "email.recovered_words", "email.problem_words", "file.source",
-            "file.key", "file.key_file", "heartbeat.source", "heartbeat.key", "heartbeat.key_file", "heartbeat.every", "heartbeat.off", "collector.key", "collector.key_file", "collector.every", "collector.allow", "tls.cert_file", "tls.key_file", "syslog.tls", "tls.client_ca_file", "allow", "syslog.allow", "snmp.allow", "email.allow", "syslog.max_per_second", "snmp.max_per_second", "syslog.drop", "winlog.channels", "winlog.max_level", "winlog.source", "winlog.key", "winlog.key_file",
+            "file.key", "file.key_file", "heartbeat.source", "heartbeat.key", "heartbeat.key_file", "heartbeat.every", "heartbeat.off", "collector.key", "collector.key_file", "collector.every", "collector.allow", "collector.update_key_file", "tls.cert_file", "tls.key_file", "syslog.tls", "tls.client_ca_file", "allow", "syslog.allow", "snmp.allow", "email.allow", "syslog.max_per_second", "snmp.max_per_second", "syslog.drop", "winlog.channels", "winlog.max_level", "winlog.source", "winlog.key", "winlog.key_file",
             "site",
             "host_metrics.every", "host_metrics.source", "host_metrics.key", "host_metrics.key_file",
             "discovery.network", "discovery.every", "discovery.source", "discovery.key", "discovery.key_file",
@@ -332,6 +336,11 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
         (Some(k), None) => Some(k),
         (None, Some(path)) => Some(read(&path).map(|k| k.trim().to_string()).filter(|k| !k.is_empty()).ok_or_else(|| Invalid(format!("`collector.key_file`: {path} could not be read, or is empty")))?),
         (None, None) => None,
+    };
+    // Uma chave de lançamento da máquina no lugar da compilada: a pública, em base64.
+    let update_key = match get("collector.update_key_file") {
+        Some(path) => Some(read(&path).and_then(|k| crate::chave_de_lancamento::ler(&k)).ok_or_else(|| Invalid(format!("`collector.update_key_file`: {path} could not be read, or is not an Ed25519 public key in base64 (32 bytes)")))?),
+        None => None,
     };
     if own.is_none() && (get("collector.every").is_some() || get("collector.allow").is_some()) {
         return Err(Invalid("`collector.every` and `collector.allow` need `collector.key`: the key of this collector in vigia".into()));
@@ -656,6 +665,7 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
         syslog_tls,
         tls,
         remote,
+        update_key,
     })
 }
 
@@ -748,7 +758,11 @@ mod tests {
         let m = parse("vigia = https://v\ndir = /q\ncollector.key = vgk_col\ncollector.every = 10\ncollector.allow = exec, file, update\nsyslog.udp = 0.0.0.0:514\nsnmp.udp = 0.0.0.0:162\nsnmp.key = other\nheartbeat.every = 30", &no_files).unwrap();
         assert_eq!(m.remote, Some(Remote { key: "vgk_col".into(), every: 10, allow_file: true, allow_exec: true, allow_update: true }));
         assert_eq!((m.syslog.unwrap().key.as_str(), m.snmp.unwrap().key.as_str(), m.heartbeat.unwrap().key.as_str()), ("vgk_col", "other", "vgk_col"));
-        for (bad, want) in [("collector.every = 10", "need `collector.key`"), ("collector.key = k\ncollector.allow = shell", "is not `file`, `exec` or `update`"), ("collector.key = k\ncollector.every = 1", "between 5 and 3600"), ("collector.key = k\ncollector.key_file = /k", "give one of them"), ("collector.key_file = /k", "could not be read")] {
+        assert_eq!(m.update_key, None);
+        // a chave de lançamento da máquina, no lugar da compilada
+        let k = parse("vigia = https://v\ndir = /q\ncollector.key = k\ncollector.update_key_file = /pub", &|_| Some("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n".into())).unwrap();
+        assert_eq!(k.update_key, Some([0; 32]));
+        for (bad, want) in [("collector.every = 10", "need `collector.key`"), ("collector.key = k\ncollector.allow = shell", "is not `file`, `exec` or `update`"), ("collector.key = k\ncollector.every = 1", "between 5 and 3600"), ("collector.key = k\ncollector.key_file = /k", "give one of them"), ("collector.key_file = /k", "could not be read"), ("collector.key = k\ncollector.update_key_file = /k", "is not an Ed25519 public key")] {
             assert!(parse(&format!("vigia = https://v\ndir = /q\n{bad}"), &no_files).unwrap_err().0.contains(want), "{bad}");
         }
         // o log de eventos do Windows basta como entrada

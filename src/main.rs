@@ -5,7 +5,7 @@ use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
-use vigia_coletor::{config, event, manage, sink};
+use vigia_coletor::{chave_de_lancamento, config, event, manage, program, sink};
 
 const USAGE: &str = "vigia-coletor: recebe syslog, traps SNMP, e-mail e linhas de log e os envia ao vigia
 
@@ -141,13 +141,42 @@ fn serve(ready: Ready, stop: &AtomicBool) -> Result<bool, String> {
     Ok(false)
 }
 
+/// Passa o bastão a uma versão mais nova guardada em `<dir>/program/`, se há uma que serve
+/// (ver `program`), e sai com o código dela quando ela termina. Do arquivo da máquina só se
+/// leem `dir` e `collector.update_key_file`, linha a linha, sem a leitura completa: uma versão
+/// mais nova pode entender opções que esta não entende, e é ela quem deve julgá-las.
+fn hand_over(path: &str, args: &[String]) {
+    let Ok(text) = std::fs::read_to_string(path) else { return };
+    let get = |key: &str| {
+        text.lines().map(str::trim).filter(|l| !l.starts_with('#')).filter_map(|l| l.split_once('=')).find(|(k, _)| k.trim() == key).map(|(_, v)| v.trim().to_string())
+    };
+    let Some(dir) = get("dir") else { return };
+    let key = match get("collector.update_key_file") {
+        // Uma chave que não se lê: a leitura completa diz por quê, e este roda.
+        Some(file) => match std::fs::read_to_string(&file).ok().and_then(|k| chave_de_lancamento::ler(&k)) {
+            Some(key) => key,
+            None => return,
+        },
+        None => chave_de_lancamento::compilada(),
+    };
+    if let Some(code) = program::hand_over(std::path::Path::new(&dir), &key, env!("CARGO_PKG_VERSION"), args, &log) {
+        std::process::exit(code);
+    }
+}
+
 /// Sobe de novo, agora com o programa novo no lugar do antigo.
 fn start_again() -> ! {
+    // Quem recebeu o bastão volta a quem o passou, para ele escolher de novo.
+    if std::env::var_os(program::HANDED).is_some() {
+        std::process::exit(program::START_AGAIN);
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     let exe = std::env::current_exe().unwrap_or_else(|_| "vigia-coletor".into());
     #[cfg(unix)]
     {
-        // No mesmo processo: quem o vigia (o systemd, um contêiner) não vê ninguém sair.
+        // No mesmo processo: quem o vigia (o systemd, um contêiner) não vê ninguém sair. O
+        // programa novo pode estar no lugar deste ou em `<dir>/program/`: aí este, ao subir,
+        // passa o bastão a ele.
         use std::os::unix::process::CommandExt;
         let failed = std::process::Command::new(&exe).args(&args).exec();
         log(&format!("the new program could not be started: {failed}"));
@@ -264,6 +293,10 @@ fn main() {
         fail("--service is for Windows; here, use the systemd unit in packaging/".into());
         #[cfg(windows)]
         return;
+    }
+    // Antes de tudo: se há uma versão mais nova baixada, é ela que roda.
+    if !check {
+        hand_over(&path, &args);
     }
     let ready = prepare(&path).unwrap_or_else(|e| fail(e));
     if check {

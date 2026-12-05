@@ -1,0 +1,34 @@
+#!/bin/sh
+# Assina os programas de uma versão do coletor com a chave de lançamento.
+#   packaging/assinar.sh <chave privada> <diretório da versão>
+# Ao lado de cada vigia-coletor-<sistema>-<arquitetura>[.exe] do diretório, escreve um .sig com
+# a assinatura Ed25519 dos bytes do arquivo, em binário, 64 bytes. É o último passo de um
+# lançamento, à mão, com a chave offline: o vigia só oferece um programa que tem o .sig ao lado,
+# e o coletor só aceita um que a assinatura confere com a chave compilada nele.
+#
+# Precisa de um OpenSSL 3 (o -rawin do pkeyutl, para Ed25519). O openssl do macOS é o LibreSSL,
+# que não tem Ed25519 nem -rawin: lá, use o do Homebrew,
+#   OPENSSL=$(brew --prefix openssl@3)/bin/openssl packaging/assinar.sh lancamento.key dist/0.9.0
+set -eu
+openssl=${OPENSSL:-openssl}
+key=$1 dir=$2
+signed=0
+for file in "$dir"/vigia-coletor-*; do
+  [ -f "$file" ] || continue
+  case "$file" in *.sig|*.sha256|*.deb|*.rpm|*.msi|*.tar.gz|*.zip) continue ;; esac
+  "$openssl" pkeyutl -sign -inkey "$key" -rawin -in "$file" -out "$file.sig"
+  size=$(wc -c < "$file.sig" | tr -d ' ')
+  if [ "$size" != 64 ]; then
+    echo "$file.sig tem $size bytes, e não 64: a chave é Ed25519?" >&2
+    rm -f "$file.sig"
+    exit 1
+  fi
+  # Confere com a pública tirada da própria chave, para não publicar uma assinatura que não vale.
+  "$openssl" pkeyutl -verify -inkey "$key" -rawin -in "$file" -sigfile "$file.sig" >/dev/null
+  echo "assinado: $file"
+  signed=$((signed + 1))
+done
+if [ "$signed" = 0 ]; then
+  echo "nenhum vigia-coletor-* em $dir" >&2
+  exit 1
+fi

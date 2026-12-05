@@ -126,17 +126,19 @@ impl crate::manage::Control for Http {
         }
     }
 
-    fn program(&self, name: &str, key: &str, system: &str, arch: &str) -> Result<(Vec<u8>, String), String> {
+    fn program(&self, name: &str, key: &str, system: &str, arch: &str) -> Result<crate::manage::Program, String> {
         use std::io::Read;
         let url = format!("{}/collectors/{}/program", self.base, name);
         let request = self.agent.get(&url).timeout(Duration::from_secs(120)).query("os", system).query("arch", arch).set("Authorization", &format!("Bearer {key}"));
         match request.call() {
             Ok(response) => {
                 let sum = response.header("X-Vigia-Collector-Program-Sha256").map(str::to_string).ok_or("the answer does not say the SHA-256 of the program")?;
+                // Sem assinatura, ou uma que não é base64: vazia, e recusada ao conferir.
+                let signature = response.header("X-Vigia-Collector-Program-Signature").and_then(crate::text::base64).unwrap_or_default();
                 // Um teto: um programa do coletor tem poucos megabytes.
                 let mut bytes = Vec::new();
                 response.into_reader().take(64 << 20).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-                Ok((bytes, sum))
+                Ok(crate::manage::Program { bytes, sha256: sum, signature })
             }
             Err(ureq::Error::Status(code, response)) => Err(format!("HTTP {code}: {}", response.into_string().unwrap_or_default().trim().chars().take(200).collect::<String>())),
             Err(other) => Err(other.to_string()),

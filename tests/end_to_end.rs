@@ -20,8 +20,9 @@ struct Vigia {
     told: Option<(u64, String)>,
     /// O que cada coletor que se apresentou disse de si.
     reports: Vec<String>,
-    /// O programa que o vigia oferece: a versão, os bytes, e o SHA-256 que ele diz.
-    program: Option<(String, Vec<u8>, String)>,
+    /// O programa que o vigia oferece: a versão, os bytes, o SHA-256 que ele diz, e a
+    /// assinatura em base64, se manda uma.
+    program: Option<(String, Vec<u8>, String, Option<String>)>,
 }
 
 /// Um vigia de mentira: aceita pedidos, guarda-os e responde o que o teste mandou.
@@ -58,8 +59,9 @@ fn vigia() -> (String, Arc<Mutex<Vigia>>) {
                 let mut s = shared.lock().unwrap();
                 s.reports.push(format!("{path} {auth}"));
                 let mut stream: TcpStream = reader.into_inner();
-                if let Some((version, bytes, sum)) = &s.program {
-                    let _ = write!(stream, "HTTP/1.1 200 X\r\nX-Vigia-Collector-Program: {version}\r\nX-Vigia-Collector-Program-Sha256: {sum}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len());
+                if let Some((version, bytes, sum, signature)) = &s.program {
+                    let signature = signature.as_ref().map(|s| format!("X-Vigia-Collector-Program-Signature: {s}\r\n")).unwrap_or_default();
+                    let _ = write!(stream, "HTTP/1.1 200 X\r\nX-Vigia-Collector-Program: {version}\r\nX-Vigia-Collector-Program-Sha256: {sum}\r\n{signature}Content-Length: {}\r\nConnection: close\r\n\r\n", bytes.len());
                     let _ = stream.write_all(bytes);
                 } else {
                     let _ = write!(stream, "HTTP/1.1 404 X\r\nContent-Length: 2\r\nConnection: close\r\n\r\nno");
@@ -72,7 +74,7 @@ fn vigia() -> (String, Arc<Mutex<Vigia>>) {
                 let mut s = shared.lock().unwrap();
                 s.reports.push(format!("{path} {auth} {said}"));
                 let mut stream: TcpStream = reader.into_inner();
-                let offer = s.program.as_ref().map(|(v, _, _)| format!("X-Vigia-Collector-Program: {v}\r\n")).unwrap_or_default();
+                let offer = s.program.as_ref().map(|(v, _, _, _)| format!("X-Vigia-Collector-Program: {v}\r\n")).unwrap_or_default();
                 let _ = match &s.told {
                     None => write!(stream, "HTTP/1.1 401 X\r\nContent-Length: 2\r\nConnection: close\r\n\r\nno"),
                     Some((version, _)) if said.contains(&format!("\"applied\":{version},")) => write!(stream, "HTTP/1.1 204 X\r\nX-Vigia-Collector-Version: {version}\r\n{offer}Connection: close\r\n\r\n"),
@@ -871,6 +873,40 @@ fn only_who_may_send_is_heard_and_not_more_than_allowed() {
     std::fs::remove_dir_all(other).unwrap();
 }
 
+/// A chave de lançamento de mentira dos testes: a privada fica aqui, a pública vai para o
+/// `collector.update_key_file` da máquina.
+#[cfg(unix)]
+fn release_key(seed: u8) -> ed25519_dalek::SigningKey {
+    ed25519_dalek::SigningKey::from_bytes(&[seed; 32])
+}
+
+#[cfg(unix)]
+fn base64(bytes: &[u8]) -> String {
+    const ABC: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let n = chunk.iter().enumerate().fold(0u32, |n, (i, b)| n | (*b as u32) << (16 - 8 * i));
+        for i in 0..4 {
+            out.push(if i <= chunk.len() { ABC[(n >> (18 - 6 * i) & 63) as usize] as char } else { '=' });
+        }
+    }
+    out
+}
+
+#[cfg(unix)]
+fn sign(seed: u8, bytes: &[u8]) -> Vec<u8> {
+    use ed25519_dalek::Signer;
+    release_key(seed).sign(bytes).to_bytes().to_vec()
+}
+
+/// Escreve a pública da chave de teste num arquivo, como a máquina a daria.
+#[cfg(unix)]
+fn public_key_file(dir: &std::path::Path, seed: u8) -> PathBuf {
+    let path = dir.join("lancamento.pub");
+    std::fs::write(&path, base64(&release_key(seed).verifying_key().to_bytes()) + "\n").unwrap();
+    path
+}
+
 #[cfg(unix)]
 #[test]
 fn the_program_is_replaced_by_the_one_on_offer_when_the_machine_allows() {
@@ -880,6 +916,7 @@ fn the_program_is_replaced_by_the_one_on_offer_when_the_machine_allows() {
     let (url, vigia) = vigia();
     let dir = temp("update");
     std::fs::create_dir_all(&dir).unwrap();
+    let key_file = public_key_file(&dir, 1);
     let exe = dir.join("vigia-coletor");
     let current = "#!/bin/sh\necho 'vigia-coletor 1.0.0'\n";
     let install = || {
@@ -888,15 +925,18 @@ fn the_program_is_replaced_by_the_one_on_offer_when_the_machine_allows() {
     };
     install();
     let sum = |bytes: &[u8]| Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect::<String>();
-    let offer = |version: &str, body: &str, said: Option<&str>| {
+    // Assinado pela chave 1 (a da máquina), salvo quando o teste diz outra coisa.
+    let offer_signed = |version: &str, body: &str, said: Option<&str>, signature: Option<Vec<u8>>| {
         let bytes = body.as_bytes().to_vec();
         let said = said.map(str::to_string).unwrap_or_else(|| sum(&bytes));
-        vigia.lock().unwrap().program = Some((version.to_string(), bytes, said));
+        let signature = signature.map(|s| base64(&s));
+        vigia.lock().unwrap().program = Some((version.to_string(), bytes, said, signature));
     };
+    let offer = |version: &str, body: &str, said: Option<&str>| offer_signed(version, body, said, Some(sign(1, body.as_bytes())));
     let start = |allow: &str| {
-        let local = format!("vigia = {url}\nname = dc-sp\ndir = {}\ncollector.key = vgk_col\n{allow}", dir.join("fila").display());
+        let local = format!("vigia = {url}\nname = dc-sp\ndir = {}\ncollector.key = vgk_col\ncollector.update_key_file = {}\n{allow}", dir.join("fila").display(), key_file.display());
         let client = http(&url);
-        let mut m = Manager::start(&local, Box::new(|_| None), client.clone(), client, Arc::new(|_: &str| {})).unwrap();
+        let mut m = Manager::start(&local, Box::new(|p| std::fs::read_to_string(p).ok()), client.clone(), client, Arc::new(|_: &str| {})).unwrap();
         m.updates(exe.clone(), "1.0.0");
         m
     };
@@ -911,7 +951,17 @@ fn the_program_is_replaced_by_the_one_on_offer_when_the_machine_allows() {
     manager.stop();
 
     let mut manager = start("collector.allow = update\n");
-    // O que chega diferente do que o vigia disse, o que não roda e o que é outra versão não tomam o lugar.
+    // O que não é assinado pela chave de lançamento (sem assinatura, de outra chave, ou de outros
+    // bytes) é recusado antes de tudo; depois, o que chega diferente do que o vigia disse, o que
+    // não roda e o que é outra versão também não tomam o lugar.
+    let unsigned = "the program offered is not signed by the release key";
+    let body = "#!/bin/sh\necho 'vigia-coletor 1.9.0'\n";
+    for (version, signature, why) in [("1.9.0", None, unsigned), ("1.9.1", Some(sign(2, body.as_bytes())), unsigned), ("1.9.2", Some(sign(1, b"other bytes")), unsigned), ("1.9.3", Some(vec![0; 10]), unsigned)] {
+        offer_signed(version, body, Some("00ff"), signature);
+        manager.sync();
+        assert!(!manager.replaced() && manager.status().contains(&format!("program {version}: {why}")), "{}", manager.status());
+        assert_eq!(std::fs::read_to_string(&exe).unwrap(), current, "{version}");
+    }
     for (version, body, said, why) in [
         ("2.0.0", "#!/bin/sh\necho 'vigia-coletor 2.0.0'\n", Some("00ff"), "is not what vigia said it sent"),
         ("2.0.1", "not a program at all", None, "does not"),
@@ -940,7 +990,150 @@ fn the_program_is_replaced_by_the_one_on_offer_when_the_machine_allows() {
     assert!(manager.replaced() && !manager.status().contains("program "), "{}", manager.status());
     assert_eq!(std::fs::read_to_string(&exe).unwrap(), good);
     assert_eq!(std::fs::metadata(&exe).unwrap().permissions().mode() & 0o777, 0o755);
+    assert!(!dir.join("fila").join("program").exists());
     assert!(vigia.lock().unwrap().reports.iter().any(|r| r.starts_with("/collectors/dc-sp/program?os=") && r.contains("&arch=") && r.ends_with("Bearer vgk_col")));
     manager.stop();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_program_that_cannot_be_written_is_updated_in_its_own_directory() {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::PermissionsExt;
+    use vigia_coletor::manage::Manager;
+    let (url, vigia) = vigia();
+    let dir = temp("update-elsewhere");
+    std::fs::create_dir_all(&dir).unwrap();
+    let key_file = public_key_file(&dir, 1);
+    // O instalado, só para leitura, como o do pacote para o usuário do serviço.
+    let exe = dir.join("vigia-coletor");
+    let installed = "#!/bin/sh\necho 'vigia-coletor 1.0.0'\n";
+    std::fs::write(&exe, installed).unwrap();
+    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let queue = dir.join("fila");
+    let programs = queue.join("program");
+    let local = format!("vigia = {url}\nname = dc-sp\ndir = {}\ncollector.key = vgk_col\ncollector.update_key_file = {}\ncollector.allow = update\n", queue.display(), key_file.display());
+    vigia.lock().unwrap().told = Some((1, "".into()));
+    let mut offers = 0;
+    let mut update = |version: &str, exe: &std::path::Path, running: &str| {
+        let body = format!("#!/bin/sh\necho 'vigia-coletor {version}'\n");
+        let sum = Sha256::digest(body.as_bytes()).iter().map(|b| format!("{b:02x}")).collect::<String>();
+        vigia.lock().unwrap().program = Some((version.to_string(), body.as_bytes().to_vec(), sum, Some(base64(&sign(1, body.as_bytes())))));
+        let client = http(&url);
+        let mut m = Manager::start(&local, Box::new(|p| std::fs::read_to_string(p).ok()), client.clone(), client, Arc::new(|_: &str| {})).unwrap();
+        m.updates(exe.to_path_buf(), running);
+        m.sync();
+        offers += 1;
+        let (replaced, status) = (m.replaced(), m.status());
+        m.stop();
+        (replaced, status, body)
+    };
+    let (replaced, status, body) = update("2.0.0", &exe, "1.0.0");
+    assert!(replaced, "{status}");
+    // O instalado fica como estava; o novo vai para program/, com a assinatura ao lado e current apontando para ele.
+    assert_eq!(std::fs::read_to_string(&exe).unwrap(), installed);
+    assert_eq!(std::fs::read_to_string(programs.join("vigia-coletor-2.0.0")).unwrap(), body);
+    assert_eq!(std::fs::metadata(programs.join("vigia-coletor-2.0.0")).unwrap().permissions().mode() & 0o777, 0o755);
+    assert_eq!(std::fs::read(programs.join("vigia-coletor-2.0.0.sig")).unwrap(), sign(1, body.as_bytes()));
+    assert_eq!(std::fs::read_to_string(programs.join("current")).unwrap().trim(), "vigia-coletor-2.0.0");
+    // A versão que já roda de program/ também se troca ali, e não no lugar; ficam as duas mais novas.
+    let (replaced, status, _) = update("2.1.0", &programs.join("vigia-coletor-2.0.0"), "2.0.0");
+    assert!(replaced, "{status}");
+    assert_eq!(std::fs::read_to_string(programs.join("vigia-coletor-2.0.0")).unwrap(), body);
+    let (replaced, status, _) = update("10.0.0", &programs.join("vigia-coletor-2.1.0"), "2.1.0");
+    assert!(replaced, "{status}");
+    let mut kept: Vec<String> = std::fs::read_dir(&programs).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    kept.sort();
+    assert_eq!(kept, ["current", "vigia-coletor-10.0.0", "vigia-coletor-10.0.0.sig", "vigia-coletor-2.1.0", "vigia-coletor-2.1.0.sig"]);
+    assert_eq!(std::fs::read_to_string(programs.join("current")).unwrap().trim(), "vigia-coletor-10.0.0");
+    // Uma versão posta de lado por cair ao subir não é buscada de novo, e o vigia fica sabendo.
+    std::fs::write(programs.join("failed"), "vigia-coletor-11.0.0\n").unwrap();
+    let before = vigia.lock().unwrap().reports.iter().filter(|r| r.contains("/program")).count();
+    let (replaced, status, _) = update("11.0.0", &exe, "1.0.0");
+    assert!(!replaced && status.contains("program 11.0.0: it stopped with an error within 60 s of starting, twice in a row"), "{status}");
+    assert_eq!(vigia.lock().unwrap().reports.iter().filter(|r| r.contains("/program")).count(), before);
+    assert_eq!(offers, 4);
+    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// O programa instalado de verdade (o binário deste pacote) passando o bastão a "versões" de
+/// mentira em `program/`: scripts que dizem a versão em `--version` e, rodando, anotam como
+/// foram chamados e ficam no ar (ou caem, se o teste quer).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn the_installed_program_hands_over_to_a_newer_signed_one_and_comes_back_from_one_that_fails() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Command, Stdio};
+    let dir = temp("hand-over");
+    let programs = dir.join("fila").join("program");
+    std::fs::create_dir_all(&programs).unwrap();
+    let key_file = public_key_file(&dir, 1);
+    let conf = dir.join("coletor.conf");
+    std::fs::write(&conf, format!("vigia = http://127.0.0.1:9\ndir = {}\ncollector.update_key_file = {}\nsyslog.udp = 127.0.0.1:0\nsyslog.key = k\n", dir.join("fila").display(), key_file.display())).unwrap();
+    let fake = |version: &str, fails: bool, seed: u8| {
+        let ran = dir.join(format!("ran-{version}"));
+        let then = if fails { "exit 1".to_string() } else { "exec sleep 30".to_string() };
+        let body = format!("#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'vigia-coletor {version}'; exit 0; fi\necho \"$$ $VIGIA_COLETOR_HANDED $*\" >> '{}'\n{then}\n", ran.display());
+        let path = programs.join(format!("vigia-coletor-{version}"));
+        std::fs::write(&path, &body).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(programs.join(format!("vigia-coletor-{version}.sig")), sign(seed, body.as_bytes())).unwrap();
+        ran
+    };
+    let point = |version: &str| std::fs::write(programs.join("current"), format!("vigia-coletor-{version}\n")).unwrap();
+    let start = || Command::new(env!("CARGO_BIN_EXE_vigia-coletor")).arg("--config").arg(&conf).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap();
+    let ran = |path: &PathBuf| std::fs::read_to_string(path).unwrap_or_default();
+    let alive = |pid: &str| Command::new("kill").args(["-0", pid]).stderr(Stdio::null()).status().unwrap().success();
+    let stop = |child: &mut std::process::Child| {
+        Command::new("kill").args(["-TERM", &child.id().to_string()]).status().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                return status;
+            }
+            assert!(Instant::now() < deadline, "the installed program did not stop");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+
+    // Uma versão mais nova, assinada: recebe o bastão, com os mesmos argumentos, e a parada chega a ela.
+    let good = fake("90.0.0", false, 1);
+    point("90.0.0");
+    let mut installed = start();
+    eventually("the hand-over", || !ran(&good).is_empty());
+    let line = ran(&good);
+    let (pid, rest) = line.trim().split_once(' ').unwrap();
+    assert_eq!(rest, format!("1 --config {}", conf.display()));
+    assert!(alive(pid));
+    stop(&mut installed);
+    eventually("the handed-over program stops with the installed one", || !alive(pid));
+
+    // A que cai logo ao subir, duas vezes seguidas, é posta de lado: o bastão vai à anterior.
+    let bad = fake("91.0.0", true, 1);
+    point("91.0.0");
+    std::fs::remove_file(&good).unwrap();
+    let mut installed = start();
+    eventually("the hand-over to the one before", || !ran(&good).is_empty());
+    assert_eq!(ran(&bad).lines().count(), 2);
+    assert_eq!(std::fs::read_to_string(programs.join("failed")).unwrap(), "vigia-coletor-91.0.0\n");
+    stop(&mut installed);
+
+    // Uma assinatura de outra chave, ou uma versão que não é mais nova: o instalado roda ele mesmo.
+    for (version, seed) in [("92.0.0", 2), ("0.0.1", 1)] {
+        std::fs::remove_file(programs.join("vigia-coletor-90.0.0")).unwrap();
+        let other = fake(version, false, seed);
+        point(version);
+        let mut installed = start();
+        let mut err = BufReader::new(installed.stderr.take().unwrap());
+        let mut said = String::new();
+        while !said.contains("sending to") {
+            assert!(err.read_line(&mut said).unwrap() > 0, "{said}");
+        }
+        assert!(!said.contains("handing over") && ran(&other).is_empty(), "{said}");
+        stop(&mut installed);
+        fake("90.0.0", false, 2);
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }

@@ -2,7 +2,8 @@
 //!
 //! As camadas apontam para dentro, como no vigia: `syslog`, `snmp`, `json` e `event` não
 //! conhecem rede nem disco; `sink` é a porta de saída e `spool` a fila; `run` junta tudo;
-//! `manage` troca o que roda pelo que o vigia mandou; e só `main` sabe que o destino é HTTP.
+//! `manage` troca o que roda pelo que o vigia mandou, e `program` guarda as versões baixadas
+//! e passa o bastão a elas; e só `main` sabe que o destino é HTTP.
 pub mod config;
 pub mod event;
 pub mod json;
@@ -21,6 +22,8 @@ pub mod tail;
 pub mod usm;
 pub mod mib;
 pub mod manage;
+pub mod program;
+pub mod chave_de_lancamento;
 pub mod tls;
 pub mod guard;
 pub mod winlog;
