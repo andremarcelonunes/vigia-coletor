@@ -1,6 +1,7 @@
 mod ipp;
 mod mdns;
 mod platform;
+mod ports;
 mod snmp;
 
 use crate::config::Discovery;
@@ -108,6 +109,8 @@ struct Device {
     ipp_path: Option<String>,
     /// O que respondeu ao GET de SNMP, se respondeu.
     snmp: Option<snmp::Answer>,
+    /// As portas TCP conhecidas que aceitaram conexão, pelo nome.
+    ports: BTreeMap<&'static str, u16>,
 }
 
 impl Device {
@@ -131,6 +134,20 @@ impl Device {
     fn friendly(&self, address: Ipv4Addr) -> String {
         self.name.clone().or_else(|| self.hostname.as_ref().map(|h| h.trim_end_matches(".local").to_string()))
             .or_else(|| self.snmp.as_ref().and_then(|answer| answer.sysname.clone())).unwrap_or_else(|| address.to_string())
+    }
+
+    /// As portas abertas vão em evidence, cada nome uma vez só (o IPP pode já ter posto o seu)...
+    fn port_evidence<'a>(&'a self, evidence: &mut Vec<&'a str>) {
+        for name in self.ports.keys() {
+            if !evidence.contains(name) { evidence.push(name) }
+        }
+    }
+
+    /// ... e em details, cada uma como `{"port": N}` sob o nome que o inventário lê.
+    fn port_details(&self, payload: &mut Object) {
+        for (name, port) in &self.ports {
+            payload.raw(name, &ports::details(*port));
+        }
     }
 
     fn identity(&self, address: Ipv4Addr) -> (String, &'static str) {
@@ -252,12 +269,31 @@ impl Monitor {
             None => "off",
         };
         if stop.load(Ordering::Relaxed) { return }
+        // Depois do SNMP, uma conexão a cada porta conhecida de cada um, na mesma ordem.
+        let (mut port_probes, mut port_answers) = (0, 0);
+        let ports_status = if config.ports {
+            let targets: Vec<_> = devices.iter().filter(|(_, d)| d.gateway).chain(devices.iter().filter(|(_, d)| !d.gateway))
+                .flat_map(|(ip, _)| ports::PORTS.iter().map(move |&(name, port)| (SocketAddrV4::new(*ip, port), name))).collect();
+            let found = ports::probe(&targets, ports::TIMEOUT, ports::BUDGET, stop);
+            port_probes = found.tried;
+            for (ip, open) in found.open {
+                if let Some(device) = devices.get_mut(&ip) {
+                    port_answers += open.len();
+                    device.ports = open;
+                }
+            }
+            "ok"
+        } else { "off" };
+        if stop.load(Ordering::Relaxed) { return }
         let snmp_answers = devices.values().filter(|d| d.snmp.is_some()).count();
         let mut ipp_count = 0;
         for (ip, device) in &devices {
             if stop.load(Ordering::Relaxed) { return }
             let (id, quality) = device.identity(*ip);
-            let (category, mut confidence, mut basis) = device.classification();
+            let (mut category, mut confidence, mut basis) = device.classification();
+            if let Some(refined) = ports::refine(category, &device.ports.keys().copied().collect()) {
+                (category, confidence, basis) = (refined, "inferred", "open_port");
+            }
             let mut model = device.model.as_deref();
             let mut evidence = Vec::new();
             if device.gateway { evidence.push("gateway") }
@@ -295,6 +331,7 @@ impl Monitor {
                 }
                 emit(event.finish());
             }
+            device.port_evidence(&mut evidence);
             // O modelo dito por SNMP só vale para quem não tinha outro, nem pelo mDNS nem pelo IPP.
             let snmp_model = device.snmp.as_ref().and_then(snmp::Answer::model);
             let model = model.or(snmp_model.as_deref());
@@ -308,6 +345,7 @@ impl Monitor {
             if let (Some(answer), Some(community)) = (&device.snmp, &config.snmp) {
                 payload.raw("snmp", &answer.details(community));
             }
+            device.port_details(&mut payload);
             if category == "printer" {
                 let mut capabilities = Object::new();
                 capabilities.raw("ipp", if printer.as_ref().is_some_and(|status| status.status == "ok") { "true" } else { "null" })
@@ -321,10 +359,11 @@ impl Monitor {
             emit(event.finish());
         }
         let mut methods = Object::new();
-        methods.str("neighbors", arp_status).str("mdns", mdns_status).str("ssdp", ssdp_status).str("snmp", snmp_status);
+        methods.str("neighbors", arp_status).str("mdns", mdns_status).str("ssdp", ssdp_status).str("snmp", snmp_status).str("ports", ports_status);
         status.str("status", "completed").str("coverage", "partial_observed_lan").uint("devices", devices.len() as u64)
             .uint("ipp_probes", ipp_count as u64)
-            .uint("snmp_probes", snmp_probes as u64).uint("snmp_answers", snmp_answers as u64).uint("limit", MAX_DEVICES as u64).raw("methods", &methods.finish());
+            .uint("snmp_probes", snmp_probes as u64).uint("snmp_answers", snmp_answers as u64)
+            .uint("port_probes", port_probes as u64).uint("port_answers", port_answers as u64).uint("limit", MAX_DEVICES as u64).raw("methods", &methods.finish());
         emit(status.finish());
     }
 }
@@ -358,5 +397,31 @@ mod tests {
         assert_eq!(answer.details("public"), r#"{"community":"public","sysdescr":"Cisco IOS Software, C1111\nTechnical Support","sysname":"borda-matriz"}"#);
         let announced = Device { hostname: Some("roteador.local".into()), snmp: Some(answer), ..Device::default() };
         assert_eq!(announced.friendly(ip), "roteador");
+    }
+
+    #[test]
+    fn open_ports_go_to_details_and_evidence() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let open = listener.local_addr().unwrap().port();
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let shut = closed.local_addr().unwrap().port();
+        drop(closed);
+        let started = Instant::now();
+        let targets = [(SocketAddrV4::new(Ipv4Addr::LOCALHOST, open), "ipp"), (SocketAddrV4::new(Ipv4Addr::LOCALHOST, shut), "smb")];
+        let mut found = ports::probe(&targets, ports::TIMEOUT, ports::BUDGET, &AtomicBool::new(false));
+        assert!(started.elapsed() < ports::TIMEOUT + Duration::from_millis(500), "{:?}", started.elapsed());
+        let device = Device { ports: found.open.remove(&Ipv4Addr::LOCALHOST).unwrap(), ..Device::default() };
+        // O IPP já confirmado não se repete em evidence.
+        let mut evidence = vec!["neighbor_cache", "ipp"];
+        device.port_evidence(&mut evidence);
+        assert_eq!(evidence, ["neighbor_cache", "ipp"]);
+        let mut payload = Object::new();
+        payload.str("ip", "127.0.0.1");
+        device.port_details(&mut payload);
+        assert_eq!(payload.finish(), format!(r#"{{"ip":"127.0.0.1","ipp":{{"port":{open}}}}}"#));
+        let ssh = Device { ports: [("ssh", 22), ("jetdirect", 9100)].into_iter().collect(), ..Device::default() };
+        let mut evidence = vec!["mdns"];
+        ssh.port_evidence(&mut evidence);
+        assert_eq!(evidence, ["mdns", "jetdirect", "ssh"]);
     }
 }

@@ -216,6 +216,9 @@ pub struct Discovery {
     /// A comunidade do GET de SNMP feito a cada dispositivo achado (`discovery.snmp_community`,
     /// `public` por omissão); nenhuma com `discovery.snmp = no`.
     pub snmp: Option<String>,
+    /// Se a cada dispositivo achado se tenta abrir as portas TCP conhecidas
+    /// (`discovery.ports`, `yes` por omissão).
+    pub ports: bool,
 }
 
 impl Config {
@@ -319,7 +322,7 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
             "site",
             "host_metrics.every", "host_metrics.source", "host_metrics.key", "host_metrics.key_file",
             "host_inventory.every", "host_inventory.source", "host_inventory.key", "host_inventory.key_file",
-            "discovery.network", "discovery.every", "discovery.source", "discovery.key", "discovery.key_file", "discovery.snmp", "discovery.snmp_community",
+            "discovery.network", "discovery.every", "discovery.source", "discovery.key", "discovery.key_file", "discovery.snmp", "discovery.snmp_community", "discovery.ports",
         ];
         // Os arquivos são numerados: file.1.path, file.1.match, file.1.severity.
         let numbered = key.strip_prefix("file.").and_then(|r| r.split_once('.')).is_some_and(|(n, f)| n.parse::<u32>().is_ok() && matches!(f, "path" | "match" | "exclude" | "severity"));
@@ -657,8 +660,13 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
             Some("no") => None,
             Some(other) => return Err(Invalid(format!("`discovery.snmp`: {other:?} is not yes or no"))),
         };
+        let ports = match get("discovery.ports").as_deref() {
+            None | Some("yes") => true,
+            Some("no") => false,
+            Some(other) => return Err(Invalid(format!("`discovery.ports`: {other:?} is not yes or no"))),
+        };
         Some(Discovery { network, prefix, every: number("discovery.every", 300, 120, 3600)?,
-                         input: telemetry_input("discovery")?, snmp })
+                         input: telemetry_input("discovery")?, snmp, ports })
     } else { None };
     if syslog.is_none() && snmp.is_none() && email.is_none() && file.is_none() && execs.is_empty()
         && winlog.is_none() && remote.is_none() && snmp_polls.is_empty() && host_metrics.is_none() && host_inventory.is_none() && discovery.is_none() {
@@ -817,6 +825,24 @@ mod tests {
         let told = "discovery.network = 192.168.0.0/24\ndiscovery.snmp = yes\ndiscovery.snmp_community = filial\n";
         let config = parse(&crate::manage::effective(local, told), &read).unwrap();
         assert_eq!(config.discovery.unwrap().snmp.as_deref(), Some("filial"));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn discovery_knocks_on_the_ports_unless_told_not_to() {
+        let read = |_: &str| Some("source-key".into());
+        let base = "vigia = https://v\ndir = /q\ndiscovery.key_file = /source\ndiscovery.network = 192.168.0.0/24\n";
+        let ports = |more: &str| parse(&format!("{base}{more}"), &read).map(|c| c.discovery.unwrap().ports);
+        assert!(ports("").unwrap());
+        assert!(ports("discovery.ports = yes").unwrap());
+        assert!(!ports("discovery.ports = no").unwrap());
+        assert!(ports("discovery.ports = talvez").is_err());
+        // Dito de longe, como as outras chaves de discovery.*, sem pedir nada à máquina.
+        let remote = Remote { key: "k".into(), every: 30, allow_file: false, allow_exec: false, allow_update: false };
+        assert_eq!(crate::manage::refusal("discovery.ports = no", &remote), None);
+        let local = "vigia = https://v\ndir = /q\ncollector.key = own\n";
+        let told = "discovery.network = 192.168.0.0/24\ndiscovery.ports = no\n";
+        assert!(!parse(&crate::manage::effective(local, told), &read).unwrap().discovery.unwrap().ports);
     }
 
     #[test]

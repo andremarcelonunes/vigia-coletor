@@ -100,6 +100,14 @@ tela do coletor e vai para a fonte `observacao` do vigia, só para as regras.
   não tinha; quem não responde não ganha nada. `discovery.snmp = no` desliga a pergunta;
   `discovery.snmp_community` troca a comunidade (`public` por omissão). Ambas se dizem de longe,
   como as outras `discovery.*`.
+  Depois do SNMP, cada dispositivo recebe uma tentativa de conexão TCP em cada porta conhecida
+  (22 `ssh`, 80 `http`, 443 `https`, 445 `smb`, 3389 `rdp`, 631 `ipp`, 9100 `jetdirect`): 500 ms
+  de espera, nada se manda e a conexão se fecha logo, 32 no ar e no máximo 5 s no todo. Cada
+  porta aberta põe em `details` a chave do seu nome com `{"port": N}` e o nome em `evidence`.
+  Com isso a categoria se refina, com cuidado: um `unknown` que fala `rdp` ou `smb`, ou só
+  `ssh`, vira `computer_or_server`; quem fala `jetdirect` vira `printer` (menos o gateway);
+  nada mais muda. `discovery.status` conta `port_probes` (conexões tentadas) e `port_answers`
+  (portas abertas). `discovery.ports = no` desliga as conexões; diz-se de longe também.
 - `site = loja-12`: o lugar onde o coletor está, carimbado em cada evento que sai.
 
 Cada fato diz `type`, `resource_id`, `observed_at`, `ttl_seconds` e `status`, e vai pela mesma
