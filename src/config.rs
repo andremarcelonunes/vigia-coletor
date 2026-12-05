@@ -700,8 +700,16 @@ mod tests {
             assert!(parse(&format!("{base}{bad}"), &read).is_err(), "{bad}");
         }
         // Gerido de longe, a chave do coletor serve para o que se mede.
-        let c = parse("vigia = https://v\ndir = /q\ncollector.key = own\nsnmp_poll.1.target = 192.168.1.1\nsnmp_poll.1.community = c\nhost_metrics.every = 60", &read).unwrap();
-        assert_eq!((c.snmp_polls[0].input.key.as_str(), c.host_metrics.as_ref().map(|h| h.input.key.as_str())), ("own", Some("own")));
+        let own = "vigia = https://v\ndir = /q\ncollector.key = own\nsnmp_poll.1.target = 192.168.1.1\nsnmp_poll.1.community = c";
+        assert_eq!(parse(own, &read).unwrap().snmp_polls[0].input.key, "own");
+        // As medidas do equipamento existem so onde ha o que medir: Linux e macOS.
+        let with_host = parse(&format!("{own}\nhost_metrics.every = 60"), &read);
+        if cfg!(any(target_os = "linux", target_os = "macos")) {
+            let c = with_host.unwrap();
+            assert_eq!(c.host_metrics.as_ref().map(|h| h.input.key.as_str()), Some("own"));
+        } else {
+            assert!(with_host.is_err());
+        }
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
