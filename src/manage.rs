@@ -213,11 +213,39 @@ fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
 type Read = Box<dyn Fn(&str) -> Option<String> + Send>;
 type Log = Arc<dyn Fn(&str) + Send + Sync>;
 
-fn build(local: &str, told: &str, remote: &Remote, read: &Read) -> Result<Config, String> {
+/// Se o que veio de longe não traz entrada nenhuma: nenhuma chave fora as da máquina, `site`,
+/// `heartbeat.*` e comentários. Um texto vazio, ou só `site = x`, não diz nada.
+fn says_nothing(told: &str) -> bool {
+    told.lines().filter_map(setting).all(|k| of_the_machine(k) || k == "site" || k.starts_with("heartbeat."))
+}
+
+/// O que vem de longe, com o padrão acrescentado quando a versão não traz entrada nenhuma
+/// (e o arquivo da máquina também não). O `site` dito de longe fica.
+fn told_or_defaults(local: &str, told: &str, infer: &dyn Fn() -> Option<String>, log: &Log) -> String {
+    if !says_nothing(told) {
+        return told.to_string();
+    }
+    let network = defaults(local, None).and_then(|_| infer());
+    let Some(lines) = defaults(local, network.as_deref()) else { return told.to_string() };
+    let beat = told.lines().filter_map(setting).any(|k| k.starts_with("heartbeat."));
+    let mut out = told.to_string();
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    for line in lines.lines().filter(|l| !(beat && l.starts_with("heartbeat."))) {
+        out.push_str(line);
+        out.push('\n');
+    }
+    log(&defaults_said(network.as_deref()));
+    out
+}
+
+fn build(local: &str, told: &str, remote: &Remote, read: &Read, infer: &dyn Fn() -> Option<String>, log: &Log) -> Result<Config, String> {
     if let Some(why) = refusal(told, remote) {
         return Err(why);
     }
-    let mut config = config::parse(&effective(local, told), &**read).map_err(|e| e.to_string())?;
+    let text = told_or_defaults(local, told, infer, log);
+    let mut config = config::parse(&effective(local, &text), &**read).map_err(|e| e.to_string())?;
     finish(&mut config)?;
     Ok(config)
 }
@@ -263,7 +291,7 @@ impl Manager {
             if let Ok(saved) = std::fs::read_to_string(config.dir.join(STATE)) {
                 let (first, told) = saved.split_once('\n').unwrap_or((&saved, ""));
                 match first.strip_prefix("# version ").and_then(|v| v.trim().parse::<u64>().ok()) {
-                    Some(version) => match build(local, told, &remote, &read) {
+                    Some(version) => match build(local, told, &remote, &read, infer, &log) {
                         Ok(kept) => (config, applied) = (kept, version),
                         Err(e) => log(&format!("what was last told from afar (version {version}) is not used: {e}")),
                     },
@@ -416,7 +444,7 @@ impl Manager {
     }
 
     fn apply(&mut self, version: u64, told: &str, remote: &Remote) -> Result<(), String> {
-        let config = build(&self.local, told, remote, &self.read)?;
+        let config = build(&self.local, told, remote, &self.read, &default_network, &self.log)?;
         // Trocar é parar e subir de novo: o que está na fila fica no disco e segue depois.
         let counted = self.counted();
         self.before = [counted[0], counted[1], counted[2]];
@@ -486,6 +514,9 @@ mod tests {
         assert_eq!(effective(local, ""), "vigia = https://v\nname = dc-sp\ndir = /q\ncollector.key = k\nsnmp.names_file = /etc/names\n");
     }
 
+    /// Onde há medidas da máquina e descoberta (no Windows o padrão é só o sinal de vida).
+    const FULL: bool = cfg!(any(target_os = "linux", target_os = "macos"));
+
     #[test]
     fn a_new_collector_runs_the_defaults_until_told_otherwise() {
         let minimal = "vigia = https://v\nname = filial-3\ndir = /q\ncollector.key_file = /etc/k\ncollector.allow = update\n# nada mais\n";
@@ -494,15 +525,20 @@ mod tests {
         let c = config::parse(&effective(minimal, &lines), &read).unwrap();
         let heartbeat = c.heartbeat.unwrap();
         assert_eq!((heartbeat.source.as_str(), heartbeat.key.as_str(), c.heartbeat_secs), ("coletor", "vgk_col", 30));
-        let host = c.host_metrics.unwrap();
-        assert_eq!((host.every, host.input.source.as_str(), host.input.key.as_str()), (60, "observacao", "vgk_col"));
-        let discovery = c.discovery.unwrap();
-        assert_eq!((discovery.network, discovery.prefix, discovery.every, discovery.input.source.as_str()), (std::net::Ipv4Addr::new(192, 168, 0, 0), 24, 300, "observacao"));
-        assert_eq!(defaults_said(Some("192.168.0.0/24")), "running the defaults until told otherwise: host metrics and discovery of 192.168.0.0/24");
+        if FULL {
+            let host = c.host_metrics.unwrap();
+            assert_eq!((host.every, host.input.source.as_str(), host.input.key.as_str()), (60, "observacao", "vgk_col"));
+            let discovery = c.discovery.unwrap();
+            assert_eq!((discovery.network, discovery.prefix, discovery.every, discovery.input.source.as_str()), (std::net::Ipv4Addr::new(192, 168, 0, 0), 24, 300, "observacao"));
+            assert_eq!(defaults_said(Some("192.168.0.0/24")), "running the defaults until told otherwise: host metrics and discovery of 192.168.0.0/24");
+        } else {
+            assert!(c.host_metrics.is_none() && c.discovery.is_none());
+            assert_eq!(defaults_said(Some("192.168.0.0/24")), "running the defaults until told otherwise: the heartbeat");
+        }
         // sem a rede, sem descoberta, e o log diz por quê
         let c = config::parse(&effective(minimal, &defaults(minimal, None).unwrap()), &read).unwrap();
-        assert!(c.host_metrics.is_some() && c.discovery.is_none());
-        assert!(defaults_said(None).contains("no discovery"));
+        assert!(c.host_metrics.is_some() == FULL && c.discovery.is_none());
+        assert!(defaults_said(None).contains("no discovery") == FULL);
         // uma entrada no arquivo da máquina, ou um coletor que não é gerido: sem padrão
         assert_eq!(defaults(&format!("{minimal}file.1.path = /var/log/a.log\n"), Some("192.168.0.0/24")), None);
         assert_eq!(defaults(&format!("{minimal}syslog.udp = 0.0.0.0:514\n"), Some("192.168.0.0/24")), None);
@@ -527,6 +563,27 @@ mod tests {
     }
 
     #[test]
+    fn a_version_from_afar_with_no_input_still_means_the_defaults() {
+        let local = "vigia = https://v\nname = filial-3\ndir = /q\ncollector.key = k\n";
+        let log: Log = Arc::new(|_: &str| {});
+        let net = || Some("192.168.0.0/24".to_string());
+        for told in ["", "# nada\n", "site = casa\nheartbeat.every = 10\n"] {
+            let text = told_or_defaults(local, told, &net, &log);
+            assert!(text.starts_with(told) && text.contains("host_metrics.every = 60") == FULL && text.contains("heartbeat."), "{text}");
+        }
+        let text = told_or_defaults(local, "site = casa", &net, &log);
+        assert!(text.starts_with("site = casa\n") && text.contains("heartbeat.every = 30") && text.contains("host_metrics.every = 60") == FULL, "{text}");
+        // com heartbeat dito de longe, o padrão não o repete
+        assert_eq!(told_or_defaults(local, "heartbeat.every = 10\n", &net, &log).matches("heartbeat.").count(), 1);
+        // qualquer entrada, e só ela vale
+        for told in ["host_metrics.every = 60\n", "snmp_poll.1.target = 10.0.0.1\n", "discovery.network = 10.0.0.0/24\n", "exec.1.command = x\n", "syslog.udp = 0.0.0.0:514\n", "file.1.path = /a\n"] {
+            assert_eq!(told_or_defaults(local, told, &net, &log), told);
+        }
+        // arquivo da máquina com entrada: sem padrão
+        assert_eq!(told_or_defaults(&format!("{local}syslog.udp = 0.0.0.0:514\n"), "", &net, &log), "");
+    }
+
+    #[test]
     fn a_version_from_afar_replaces_the_defaults() {
         let dir = std::env::temp_dir().join(format!("vigia-coletor-padrao-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -537,8 +594,9 @@ mod tests {
         let log: Log = Arc::new(move |line: &str| kept.lock().unwrap().push(line.to_string()));
         let told = "syslog.udp = 127.0.0.1:0\n";
         let mut m = Manager::begin(&local, Box::new(|_: &str| None), Arc::new(Quiet), Arc::new(Says(told.into())), log, &|| None).unwrap();
-        assert!(m.config().heartbeat.is_some() && m.config().host_metrics.is_some(), "the defaults run");
-        assert!(said.lock().unwrap().iter().any(|l| l.starts_with("running the defaults until told otherwise: host metrics; no discovery")), "{:?}", said.lock().unwrap());
+        assert!(m.config().heartbeat.is_some() && m.config().host_metrics.is_some() == FULL, "the defaults run");
+        let line = if FULL { "running the defaults until told otherwise: host metrics; no discovery" } else { "running the defaults until told otherwise: the heartbeat" };
+        assert!(said.lock().unwrap().iter().any(|l| l.starts_with(line)), "{:?}", said.lock().unwrap());
         assert_eq!((m.applied(), m.error()), (0, ""));
         m.sync();
         assert_eq!((m.applied(), m.error()), (4, ""));

@@ -144,7 +144,8 @@ pedir: `heartbeat.every = 30` (fonte `coletor`), `host_metrics.every = 60` e
 reduzida a `/24` quando é maior. Ele diz no log `running the defaults until told otherwise:
 host metrics and discovery of 192.168.0.0/24`; se a rede não se infere (sem rota padrão, ou
 uma rede que não é privada), roda sem a descoberta e diz isso. Assim que uma versão chega de
-longe, só ela vale. Quem não quer o padrão diz qualquer entrada no arquivo da máquina (até
+longe, só ela vale, a não ser que não traga entrada nenhuma (texto vazio, ou só `site`
+e `heartbeat.*`): uma versão de longe sem nada dentro ainda significa o padrão. Quem não quer o padrão diz qualquer entrada no arquivo da máquina (até
 `heartbeat.off = yes`). No Windows, por ora, o padrão é só o sinal de vida.
 
 ## Limites
