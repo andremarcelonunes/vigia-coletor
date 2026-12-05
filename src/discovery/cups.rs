@@ -155,7 +155,7 @@ fn fact(attributes: &Attributes, queue: &str, host: &str, observed: &str, ttl: u
     }
     event.raw("supplies", &format!("[{}]", supplies.join(",")));
     if let Some(jobs) = numbers(attributes, "queued-job-count").first().and_then(|n| u64::try_from(*n).ok()) {
-        event.uint("jobs_queued", jobs);
+        event.uint("jobs", jobs);
     }
     if let Some(Value::Bool(accepting)) = attributes.get("printer-is-accepting-jobs").and_then(|v| v.first()) {
         event.raw("accepting_jobs", if *accepting { "true" } else { "false" });
@@ -227,7 +227,7 @@ mod tests {
         r#"{"name":"Magenta Cartridge HP 206A","type":"toner","color":"magenta","level_percent":0,"state":"empty"},"#,
         r#"{"name":"Yellow Cartridge HP 206A","type":"toner","color":"yellow","state":"unknown"},"#,
         r#"{"name":"Imaging Drum","type":"drum","state":"unknown"}],"#,
-        r#""jobs_queued":2,"accepting_jobs":true}"#);
+        r#""jobs":2,"accepting_jobs":true}"#);
 
     #[test]
     fn a_usb_queue_says_its_levels_in_the_same_fact() {

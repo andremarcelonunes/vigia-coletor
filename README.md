@@ -138,7 +138,7 @@ tela do coletor e vai para a fonte `observacao` do vigia, só para as regras.
   `host`, `method = ipp`, `connection` (`usb`, `network` ou `other`, pelo device-uri),
   `model`, `status` (`idle`, `printing`, `stopped`), `errors` (os mesmos nomes, tirados de
   printer-state-reasons), `reasons`, `supplies` (de marker-names, -colors, -levels e -types;
-  níveis negativos ficam `unknown`), `jobs_queued` e `accepting_jobs`. Sem CUPS, nada. Linux e
+  níveis negativos ficam `unknown`), `jobs` e `accepting_jobs`. Sem CUPS, nada. Linux e
   macOS; no Windows, o agente da máquina cobre as impressoras locais.
 - `site = loja-12`: o lugar onde o coletor está, carimbado em cada evento que sai.
 
