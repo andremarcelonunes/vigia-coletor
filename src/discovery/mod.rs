@@ -276,7 +276,7 @@ impl Monitor {
             }
             let mut event = fact("device.observed", &id);
             event.str("device", &friendly).str("name", &friendly).str("ip", &ip.to_string()).opt("mac", device.mac.map(mac_text).as_deref())
-                .str("category", category).opt("model", model).str("identity_quality", quality).raw("device", &payload.finish());
+                .str("category", category).opt("model", model).str("identity_quality", quality).raw("details", &payload.finish());
             emit(event.finish());
         }
         let mut methods = Object::new();
