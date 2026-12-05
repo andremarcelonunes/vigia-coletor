@@ -59,7 +59,9 @@ fn connection(uri: Option<&str>) -> &'static str {
     let Some(uri) = uri else { return "other" };
     let scheme = uri.split(':').next().unwrap_or("").to_ascii_lowercase();
     match scheme.as_str() {
-        "usb" => "usb",
+        "usb" | "ippusb" => "usb",
+        // O dnssd do macOS carrega o ippusb no nome do serviço (impressora USB anunciada por IPP).
+        "dnssd" if uri.to_ascii_lowercase().contains("ippusb") => "usb",
         "ipp" | "ipps" | "http" | "https" | "socket" | "lpd" | "dnssd" | "smb" | "beh" => "network",
         // O HPLIP diz por onde no caminho: hp:/usb/... ou hp:/net/...
         "hp" | "hpfax" if uri.contains("/usb/") => "usb",
@@ -315,6 +317,11 @@ mod tests {
         assert_eq!(connection(Some("usb://Brother/HL-L2350DW?serial=E78")), "usb");
         assert_eq!(connection(Some("hp:/usb/HP_LaserJet_M15w?serial=VNC")), "usb");
         assert_eq!(connection(Some("hp:/net/HP_LaserJet?ip=10.0.0.9")), "network");
+        assert_eq!(connection(Some("ippusb://HP%20LaserJet/ipp/print")), "usb");
+        assert_eq!(connection(Some("hpfax:/usb/HP_Fax?serial=VNC")), "usb");
+        assert_eq!(connection(Some("dnssd://HP._ippusb._tcp.local/")), "usb");
+        assert_eq!(connection(Some("ipps://10.0.0.9/ipp/print")), "network");
+        assert_eq!(connection(Some("parallel:/dev/lp0")), "other");
         for uri in ["ipp://10.0.0.9/ipp/print", "socket://10.0.0.9:9100", "dnssd://HP._ipp._tcp.local/", "lpd://10.0.0.9/queue"] {
             assert_eq!(connection(Some(uri)), "network", "{uri}");
         }
