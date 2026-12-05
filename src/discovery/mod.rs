@@ -229,13 +229,25 @@ impl Monitor {
             if device.mac.is_some() { evidence.push("neighbor_cache") }
             if !device.services.is_empty() { evidence.push("mdns") }
             if device.ssdp_seen { evidence.push("ssdp") }
+            // O nome pelo qual uma pessoa conhece o dispositivo: o que ele anuncia, ou o endereço.
+            let friendly = device.name.clone().or_else(|| device.hostname.as_ref().map(|h| h.trim_end_matches(".local").to_string())).unwrap_or_else(|| ip.to_string());
             let printer = device.ipp_path.as_deref().filter(|_| ipp_count < MAX_IPP).map(|path| {
                 ipp_count += 1;
                 ipp::query(&self.ipp, *ip, path)
             });
             if let Some(ipp) = &printer {
                 let mut event = fact("printer.status", &id);
-                event.str("method", "ipp").str("status", ipp.status);
+                event.str("device", &friendly).str("ip", &ip.to_string()).str("method", "ipp").str("status", ipp.status);
+                if let Some(attributes) = &ipp.attributes {
+                    // O estado como se lê: 3 parado à espera, 4 imprimindo, 5 parado com problema.
+                    let state = |n: &str| attributes.contains(&format!("\"printer-state\":{n}"));
+                    event.str("printer_state", if state("3") { "idle" } else if state("4") { "printing" } else if state("5") { "stopped" } else { "unknown" });
+                    if let Some(start) = attributes.find("\"printer-state-reasons\":[") {
+                        let rest = &attributes[start + 24..];
+                        if let Some(end) = rest.find(']') { event.raw("printer_reasons", &format!("[{}]", &rest[..end])); }
+                    }
+                    event.raw("accepting_jobs", if attributes.contains("\"printer-is-accepting-jobs\":true") { "true" } else if attributes.contains("\"printer-is-accepting-jobs\":false") { "false" } else { "null" });
+                }
                 if let Some(attributes) = &ipp.attributes { event.raw("attributes", attributes); }
                 if let Some(code) = ipp.code {
                     event.uint(if ipp.status == "ipp_error" { "ipp_status" } else { "http_status" }, code.into());
@@ -263,7 +275,8 @@ impl Monitor {
                 payload.raw("capabilities", &capabilities.finish());
             }
             let mut event = fact("device.observed", &id);
-            event.str("identity_quality", quality).raw("device", &payload.finish());
+            event.str("device", &friendly).str("name", &friendly).str("ip", &ip.to_string()).opt("mac", device.mac.map(mac_text).as_deref())
+                .str("category", category).opt("model", model).str("identity_quality", quality).raw("device", &payload.finish());
             emit(event.finish());
         }
         let mut methods = Object::new();

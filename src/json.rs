@@ -18,6 +18,7 @@ pub fn text(out: &mut String, s: &str) {
 }
 
 /// Um objeto JSON montado campo a campo, numa linha só.
+#[derive(Clone)]
 pub struct Object {
     out: String,
     empty: bool,

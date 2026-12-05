@@ -103,6 +103,23 @@ mod platform {
 
 use std::time::SystemTime;
 
+/// O nome da máquina, como ela se chama; vazio quando o sistema não diz.
+pub(crate) fn hostname() -> String {
+    #[cfg(unix)]
+    {
+        let mut buffer = [0u8; 256];
+        if unsafe { libc::gethostname(buffer.as_mut_ptr().cast(), buffer.len()) } == 0 {
+            let end = buffer.iter().position(|&b| b == 0).unwrap_or(buffer.len());
+            return String::from_utf8_lossy(&buffer[..end]).trim_end_matches(".local").to_string();
+        }
+        String::new()
+    }
+    #[cfg(not(unix))]
+    {
+        std::env::var("COMPUTERNAME").unwrap_or_default()
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Monitor {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -112,6 +129,7 @@ pub(crate) struct Monitor {
 impl Monitor {
     pub(crate) fn cycle(&mut self, every: u64, at: SystemTime) -> String {
         let mut metrics = crate::json::Object::new();
+        let mut readable = crate::json::Object::new();
         metrics.str("os", std::env::consts::OS);
         if let Ok(cpus) = std::thread::available_parallelism() {
             metrics.uint("logical_cpus", cpus.get() as u64);
@@ -124,15 +142,47 @@ impl Monitor {
             if let (Some((old_total, old_idle)), Some((total, idle))) = (previous, self.ticks) {
                 if let (Some(total), Some(idle)) = (total.checked_sub(old_total), idle.checked_sub(old_idle)) {
                     if total > 0 && idle <= total {
-                        metrics.raw("cpu_percent", &format!("{:.2}", 100.0 * (total - idle) as f64 / total as f64));
+                        let percent = format!("{:.1}", 100.0 * (total - idle) as f64 / total as f64);
+                        metrics.raw("cpu_percent", &percent);
+                        readable.raw("cpu_percent", &percent);
                     }
                 }
             }
+            // Em porcentagens, que é como se lê de relance.
+            let text = metrics.clone().finish();
+            let number = |key: &str| -> Option<f64> {
+                let start = text.find(&format!("\"{key}\":"))? + key.len() + 3;
+                text[start..].split(|c: char| c == ',' || c == '}').next()?.trim().parse().ok()
+            };
+            if let (Some(total), Some(free)) = (number("root_disk_total_bytes"), number("root_disk_free_bytes")) {
+                if total > 0.0 { readable.raw("disk_used_percent", &format!("{:.1}", 100.0 * (total - free) / total)); }
+            }
+            if let (Some(total), Some(free)) = (number("memory_total_bytes"), number("memory_available_bytes").or_else(|| number("memory_free_bytes"))) {
+                if total > 0.0 { readable.raw("memory_used_percent", &format!("{:.1}", 100.0 * (total - free) / total)); }
+            }
+            if let Some(up) = number("uptime_seconds") { readable.uint("uptime_seconds", up as u64); }
         }
+        let name = hostname();
         let mut event = crate::json::Object::new();
-        event.str("type", "host.metrics").uint("schema_version", 1).str("resource_id", "local-host")
+        event.str("type", "host.metrics").uint("schema_version", 1).str("resource_id", &format!("host:{name}"))
             .str("observed_at", &crate::event::rfc3339(at)).uint("ttl_seconds", every * 3)
-            .str("method", "os").raw("metrics", &metrics.finish());
+            .str("method", "os").str("device", &name);
+        let readable = readable.finish();
+        if readable != "{}" {
+            // Os campos de relance, no fato mesmo.
+            let mut out = event.finish();
+            out.pop();
+            out.push(',');
+            out.push_str(&readable[1..]);
+            let mut rest = crate::json::Object::new();
+            rest.raw("metrics", &metrics.finish());
+            let rest = rest.finish();
+            out.pop();
+            out.push(',');
+            out.push_str(&rest[1..]);
+            return out;
+        }
+        event.raw("metrics", &metrics.finish());
         event.finish()
     }
 }

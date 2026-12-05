@@ -173,9 +173,13 @@ impl Poller {
             }
         }
         let status = if device.is_empty() { "query_failed" } else if device.len() < DEVICE.len() { "partial" } else { "ok" };
+        // O nome pelo qual uma pessoa conhece o equipamento: o que ele diz de si, ou o endereço.
+        let name = match device.get("sys_name") { Some(Value::Text(name)) if !name.is_empty() => name.clone(), _ => target.clone() };
         let mut payload = Object::new();
         fields(&mut payload, &device);
         let mut event = fact("snmp.device.status", &resource, status);
+        event.str("device", &name).str("ip", &target);
+        if let Some(Value::Uint(ticks)) = device.get("sys_uptime_ticks") { event.uint("uptime_seconds", ticks / 100); }
         event.raw("data", &payload.finish());
         emit(event.finish());
         let Some(session) = session.as_mut().filter(|_| !device.is_empty()) else {
@@ -209,11 +213,30 @@ impl Poller {
                 }
             }
             let mut event = fact("snmp.interface.observed", &format!("{resource}:if:{index}"), status);
-            event.uint("if_index", *index as u64).raw("unavailable_columns", &missing).raw("data", &data.finish());
+            event.str("device", &name).str("ip", &target).uint("if_index", *index as u64);
+            // O que se lê de relance: a interface, se está no ar, quanto passa, o que falha.
+            match row.get("name") { Some(Value::Text(text)) if !text.is_empty() => { event.str("interface", text); } _ => { event.str("interface", &format!("if{index}")); } }
+            if let Some(oper) = value_of(row, "oper_status") { event.raw("up", if oper == 1 { "true" } else { "false" }); }
+            if let Some(speed) = value_of(row, "speed_mbps") { event.uint("speed_mbps", speed); }
+            event.uint("errors", value_of(row, "in_errors").unwrap_or(0) + value_of(row, "out_errors").unwrap_or(0))
+                .uint("discards", value_of(row, "in_discards").unwrap_or(0) + value_of(row, "out_discards").unwrap_or(0));
+            if let Some((at, _, previous)) = previous {
+                if let Some(old) = previous.get(index) {
+                    let elapsed = sample.duration_since(*at).as_secs_f64();
+                    for (counter, rate) in [("in_octets", "in_bps"), ("out_octets", "out_bps")] {
+                        if let (Some(before), Some(now)) = (value_of(old, counter), value_of(row, counter)) {
+                            if old.get("name") == row.get("name") && value_of(old, "counter_discontinuity_ticks") == value_of(row, "counter_discontinuity_ticks") {
+                                if let Some(delta) = now.checked_sub(before) { event.raw(rate, &format!("{:.0}", delta as f64 * 8.0 / elapsed)); }
+                            }
+                        }
+                    }
+                }
+            }
+            event.raw("unavailable_columns", &missing).raw("data", &data.finish());
             emit(event.finish());
         }
         let mut event = fact("snmp.poll.status", &resource, status);
-        event.uint("interfaces_observed", rows.len() as u64).raw("interface_limit_reached", if limited { "true" } else { "false" })
+        event.str("device", &name).str("ip", &target).uint("interfaces_observed", rows.len() as u64).raw("interface_limit_reached", if limited { "true" } else { "false" })
             .raw("unavailable_columns", &missing);
         emit(event.finish());
         self.previous = uptime.map(|uptime| (sample, uptime, rows));
