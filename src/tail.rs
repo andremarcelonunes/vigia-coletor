@@ -112,6 +112,12 @@ pub fn matches<'a>(line: &str, words: &'a [String]) -> Option<&'a str> {
     words.iter().find(|w| lower.contains(&w.to_lowercase())).map(String::as_str)
 }
 
+/// Uma linha fica de fora se contém alguma das palavras, sem ligar para maiúsculas: o ruído
+/// que se conhece e não vale a viagem.
+pub fn excluded(line: &str, words: &[String]) -> bool {
+    !words.is_empty() && matches(line, words).is_some()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -183,5 +189,10 @@ mod tests {
         assert_eq!(matches("FATAL crash", &words), Some("fatal"));
         assert_eq!(matches("all good", &words), None);
         assert_eq!(matches("anything", &[]), Some(""));
+        let noise = vec!["kauditd_printk_skb".to_string(), "missed beacons".to_string()];
+        assert!(excluded("kauditd_printk_skb: 6657 callbacks suppressed", &noise));
+        assert!(excluded("iwlwifi: Missed Beacons exceeds threshold", &noise));
+        assert!(!excluded("ponte.service: Failed with result 'exit-code'", &noise));
+        assert!(!excluded("anything", &[]));
     }
 }

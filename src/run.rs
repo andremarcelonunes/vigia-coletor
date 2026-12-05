@@ -585,6 +585,10 @@ pub fn start(config: &Config, sink: Arc<dyn Sink>, log: Arc<dyn Fn(&str) + Send 
                             }
                             for line in &lines {
                                 shared_in.stats.received.fetch_add(1, Ordering::Relaxed);
+                                if tail::excluded(line, &files[n].excludes) {
+                                    shared_in.stats.filtered.fetch_add(1, Ordering::Relaxed);
+                                    continue;
+                                }
                                 match tail::matches(line, &files[n].matches) {
                                     Some(word) => keep(&out, &shared_in, &event::file(&shared_in.name, &files[n].path.to_string_lossy(), line, word, &files[n].severity, SystemTime::now())),
                                     None => {
@@ -669,6 +673,10 @@ pub fn start(config: &Config, sink: Arc<dyn Sink>, log: Arc<dyn Fn(&str) + Send 
                                 continue;
                             }
                             shared_in.stats.received.fetch_add(1, Ordering::Relaxed);
+                            if tail::excluded(line, &input.excludes) {
+                                shared_in.stats.filtered.fetch_add(1, Ordering::Relaxed);
+                                continue;
+                            }
                             match tail::matches(line, &input.matches) {
                                 Some(word) => keep(&out, &shared_in, &event::exec(&shared_in.name, &input.name, line, word, &input.severity, SystemTime::now())),
                                 None => {

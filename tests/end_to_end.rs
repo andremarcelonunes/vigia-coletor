@@ -290,7 +290,7 @@ fn mail_log_lines_and_the_heartbeat_reach_vigia() {
     cfg.name = "teste".into();
     cfg.email = Some(Input { udp: None, tcp: "127.0.0.1:0".parse().ok(), source: "email".into(), key: "vgk_mail".into() });
     cfg.file = Some(Input { udp: None, tcp: None, source: "arquivo".into(), key: "vgk_file".into() });
-    cfg.files = vec![vigia_coletor::config::FileInput { path: log_file.clone(), matches: vec!["ERROR".into()], severity: "crit".into() }];
+    cfg.files = vec![vigia_coletor::config::FileInput { path: log_file.clone(), matches: vec!["ERROR".into()], excludes: vec![], severity: "crit".into() }];
     cfg.heartbeat = Some(Input { udp: None, tcp: None, source: "coletor".into(), key: "vgk_beat".into() });
     cfg.heartbeat_secs = 5;
     let running = run::start(&cfg, http(&url), Arc::new(|_: &str| {})).unwrap();
@@ -484,7 +484,7 @@ fn the_output_of_a_command_becomes_events() {
     cfg.name = "teste".into();
     // Um comando que escreve três linhas e fica no ar, como um que acompanha um log.
     let command = if cfg!(windows) { r#"echo {"id": 7036, "message": "service stopped"}& echo plain failed line& echo noise& ping -n 600 127.0.0.1 > nul"# } else { r#"echo '{"id": 7036, "message": "service stopped"}'; echo 'plain failed line'; echo noise; sleep 600"# };
-    cfg.execs = vec![vigia_coletor::config::ExecInput { name: "eventos".into(), command: command.into(), matches: vec!["stopped".into(), "FAILED".into()], severity: "warning".into(), source: "comando".into(), key: "vgk_exec".into() }];
+    cfg.execs = vec![vigia_coletor::config::ExecInput { name: "eventos".into(), command: command.into(), matches: vec!["stopped".into(), "FAILED".into()], excludes: vec![], severity: "warning".into(), source: "comando".into(), key: "vgk_exec".into() }];
     let started = Instant::now();
     let running = run::start(&cfg, http(&url), Arc::new(|_: &str| {})).unwrap();
     eventually("the two lines that matter", || lines(&vigia, "/in/comando").len() == 2);
@@ -514,6 +514,7 @@ fn observations_keep_their_time_when_the_spool_is_replayed() {
         name: "sonda".into(),
         command: produce,
         matches: Vec::new(),
+        excludes: vec![],
         severity: "info".into(),
         source: "observability".into(),
         key: "lab-key".into(),

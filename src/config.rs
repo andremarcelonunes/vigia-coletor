@@ -226,6 +226,8 @@ pub struct ExecInput {
     pub name: String,
     pub command: String,
     pub matches: Vec<String>,
+    /// As linhas com alguma destas palavras ficam na máquina: o ruído conhecido.
+    pub excludes: Vec<String>,
     pub severity: String,
     pub source: String,
     pub key: String,
@@ -236,7 +238,14 @@ pub struct FileInput {
     pub path: PathBuf,
     /// Só as linhas com alguma destas palavras seguem; vazio, todas.
     pub matches: Vec<String>,
+    /// As linhas com alguma destas palavras ficam na máquina: o ruído conhecido.
+    pub excludes: Vec<String>,
     pub severity: String,
+}
+
+/// Uma lista de palavras separadas por vírgula, sem as vazias.
+fn word_list(value: Option<String>) -> Vec<String> {
+    value.map(|m| m.split(',').map(|w| w.trim().to_string()).filter(|w| !w.is_empty()).collect()).unwrap_or_default()
 }
 
 /// Lê o arquivo de nomes de traps: `OID = nome [, o que alerta [, triggered|recovered]]`.
@@ -295,10 +304,10 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
             "discovery.network", "discovery.every", "discovery.source", "discovery.key", "discovery.key_file",
         ];
         // Os arquivos são numerados: file.1.path, file.1.match, file.1.severity.
-        let numbered = key.strip_prefix("file.").and_then(|r| r.split_once('.')).is_some_and(|(n, f)| n.parse::<u32>().is_ok() && matches!(f, "path" | "match" | "severity"));
+        let numbered = key.strip_prefix("file.").and_then(|r| r.split_once('.')).is_some_and(|(n, f)| n.parse::<u32>().is_ok() && matches!(f, "path" | "match" | "exclude" | "severity"));
         // E os usuários de SNMP v3: snmp.v3.1.user, .auth, .auth_password, .priv, .priv_password (ou *_password_file).
         let user = key.strip_prefix("snmp.v3.").and_then(|r| r.split_once('.')).is_some_and(|(n, f)| n.parse::<u32>().is_ok() && matches!(f, "user" | "auth" | "auth_password" | "auth_password_file" | "priv" | "priv_password" | "priv_password_file"));
-        let exec = key.strip_prefix("exec.").and_then(|r| r.split_once('.')).is_some_and(|(n, f)| n.parse::<u32>().is_ok() && matches!(f, "command" | "name" | "match" | "severity" | "source" | "key" | "key_file"));
+        let exec = key.strip_prefix("exec.").and_then(|r| r.split_once('.')).is_some_and(|(n, f)| n.parse::<u32>().is_ok() && matches!(f, "command" | "name" | "match" | "exclude" | "severity" | "source" | "key" | "key_file"));
         // E os equipamentos consultados: snmp_poll.1.target, .community, .credentials_file, .every, .source, .key, .key_file.
         let poll = key.strip_prefix("snmp_poll.").and_then(|r| r.split_once('.')).is_some_and(|(n, f)| n.parse::<u32>().is_ok() && matches!(f, "target" | "community" | "credentials_file" | "every" | "source" | "key" | "key_file" | "names" | "wan"));
         if !KNOWN.contains(&key) && !numbered && !user && !exec && !poll {
@@ -400,7 +409,7 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
         let path = get(&format!("file.{n}.path")).ok_or_else(|| Invalid(format!("`file.{n}.path` is required: the file to follow")))?;
         let severity = get(&format!("file.{n}.severity")).unwrap_or_else(|| "err".into());
         let severity = SEVERITIES[severity_number(&severity).ok_or_else(|| Invalid(format!("`file.{n}.severity`: {severity:?} is not a severity")))? as usize].to_string();
-        files.push(FileInput { path: PathBuf::from(path), matches: get(&format!("file.{n}.match")).map(|m| m.split(',').map(|w| w.trim().to_string()).filter(|w| !w.is_empty()).collect()).unwrap_or_default(), severity });
+        files.push(FileInput { path: PathBuf::from(path), matches: word_list(get(&format!("file.{n}.match"))), excludes: word_list(get(&format!("file.{n}.exclude"))), severity });
     }
     let file = if files.is_empty() {
         None
@@ -422,7 +431,7 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
         let severity = get(&format!("{prefix}.severity")).unwrap_or_else(|| "err".into());
         let severity = SEVERITIES[severity_number(&severity).ok_or_else(|| Invalid(format!("`{prefix}.severity`: {severity:?} is not a severity")))? as usize].to_string();
         let key = key_of(&prefix)?.ok_or_else(|| Invalid(format!("`{prefix}.key` is required: the key of the source in vigia")))?;
-        execs.push(ExecInput { name, command, matches: get(&format!("{prefix}.match")).map(|m| m.split(',').map(|w| w.trim().to_string()).filter(|w| !w.is_empty()).collect()).unwrap_or_default(), severity, source: source_of(&prefix, "comando")?, key });
+        execs.push(ExecInput { name, command, matches: word_list(get(&format!("{prefix}.match"))), excludes: word_list(get(&format!("{prefix}.exclude"))), severity, source: source_of(&prefix, "comando")?, key });
     }
     let winlog_channels: Vec<String> = get("winlog.channels").map(|c| c.split(',').map(|w| w.trim().to_string()).filter(|w| !w.is_empty()).collect()).unwrap_or_default();
     if let Some(bad) = winlog_channels.iter().find(|c| c.len() > 200 || c.contains(['"', '\\', '*', '?'])) {
@@ -771,8 +780,8 @@ mod tests {
             assert_eq!(format!("{:?}", t.tls), "Some(Tls(..))");
         }
         // um comando basta como entrada
-        let e = parse("vigia = https://v\ndir = /q\nexec.2.command = journalctl -f -o json -p warning\nexec.2.name = journal\nexec.2.source = journald\nexec.2.key = kj\nexec.2.match = failed\nexec.2.severity = warning", &no_files).unwrap();
-        assert_eq!(e.execs, vec![ExecInput { name: "journal".into(), command: "journalctl -f -o json -p warning".into(), matches: vec!["failed".into()], severity: "warning".into(), source: "journald".into(), key: "kj".into() }]);
+        let e = parse("vigia = https://v\ndir = /q\nexec.2.command = journalctl -f -o json -p warning\nexec.2.name = journal\nexec.2.source = journald\nexec.2.key = kj\nexec.2.match = failed\nexec.2.exclude = kauditd_printk_skb, missed beacons\nexec.2.severity = warning", &no_files).unwrap();
+        assert_eq!(e.execs, vec![ExecInput { name: "journal".into(), command: "journalctl -f -o json -p warning".into(), matches: vec!["failed".into()], excludes: vec!["kauditd_printk_skb".into(), "missed beacons".into()], severity: "warning".into(), source: "journald".into(), key: "kj".into() }]);
         let h = c.heartbeat.unwrap();
         assert_eq!((h.source.as_str(), h.key.as_str(), c.heartbeat_secs), ("coletor", "kh", 30));
         assert_eq!(c.trap_names.len(), 3);
