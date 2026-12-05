@@ -72,17 +72,62 @@ impl Running {
 
 struct Shared {
     name: String,
+    /// O lugar onde o coletor está, carimbado em cada evento que sai.
+    site: Option<String>,
     stats: Arc<Stats>,
     stop: Arc<AtomicBool>,
     log: Arc<dyn Fn(&str) + Send + Sync>,
 }
 
+/// O evento com o site do coletor, quando ele tem um.
+fn stamped(shared: &Shared, line: &str) -> Option<String> {
+    shared.site.as_ref().map(|site| event::with(line, "site", site))
+}
+
 fn keep(spool: &Mutex<Spool>, shared: &Shared, line: &str) {
+    let with_site = stamped(shared, line);
+    let line = with_site.as_deref().unwrap_or(line);
     let mut spool = spool.lock().unwrap_or_else(|e| e.into_inner());
     if let Err(e) = spool.push(line) {
         shared.stats.lost.fetch_add(1, Ordering::Relaxed);
         (shared.log)(&format!("an event could not be written to the queue: {e}"));
     }
+}
+
+fn telemetry(
+    running: &mut Running,
+    sink: &Arc<dyn Sink>,
+    shared: &Arc<Shared>,
+    input: Input,
+    spool: Spool,
+    name: &'static str,
+    every: u64,
+    mut cycle: impl FnMut(&AtomicBool, &mut dyn FnMut(String)) + Send + 'static,
+) -> io::Result<()> {
+    let spool = Arc::new(Mutex::new(spool));
+    running.spools.push(spool.clone());
+    let (collected, worker) = (spool.clone(), shared.clone());
+    running.threads.push(thread::Builder::new().name(name.into()).spawn(move || {
+        let interval = Duration::from_secs(every);
+        let mut next = std::time::Instant::now();
+        while !worker.stop.load(Ordering::Relaxed) {
+            if let Some(left) = next.checked_duration_since(std::time::Instant::now()) {
+                thread::sleep(left.min(TICK));
+                continue;
+            }
+            next = std::time::Instant::now() + interval;
+            cycle(&worker.stop, &mut |data| {
+                if !worker.stop.load(Ordering::Relaxed) {
+                    worker.stats.received.fetch_add(1, Ordering::Relaxed);
+                    let event = event::exec(&worker.name, name, &data, "", "info", SystemTime::now());
+                    keep(&collected, &worker, &event);
+                }
+            });
+        }
+    })?);
+    let (shared, sink) = (shared.clone(), sink.clone());
+    running.threads.push(thread::Builder::new().name(format!("{name}-out")).spawn(move || deliver(input, spool, sink, shared))?);
+    Ok(())
 }
 
 /// O que o syslog deixa passar: a severidade mínima, as palavras que fazem largar, e o teto
@@ -346,7 +391,7 @@ fn engine(dir: &std::path::Path) -> io::Result<(Vec<u8>, u32)> {
 pub fn start(config: &Config, sink: Arc<dyn Sink>, log: Arc<dyn Fn(&str) + Send + Sync>) -> io::Result<Running> {
     let stats = Arc::new(Stats::default());
     let stop = Arc::new(AtomicBool::new(false));
-    let shared = Arc::new(Shared { name: config.name.clone(), stats: stats.clone(), stop: stop.clone(), log });
+    let shared = Arc::new(Shared { name: config.name.clone(), site: config.site.clone(), stats: stats.clone(), stop: stop.clone(), log });
     let mut running = Running { syslog_udp: None, syslog_tcp: None, syslog_tls: None, snmp_udp: None, email_smtp: None, stats, spools: Vec::new(), stop, threads: Vec::new() };
     let whole = Arc::new(config.clone());
     // O certificado do coletor, para o syslog sob TLS e o STARTTLS do e-mail.
@@ -695,6 +740,30 @@ pub fn start(config: &Config, sink: Arc<dyn Sink>, log: Arc<dyn Fn(&str) + Send 
         }
     }
 
+    for poll in config.snmp_polls.clone() {
+        let spool = Spool::open(&config.dir.join(&poll.name), config.queue_bytes)?;
+        let mut poller = crate::snmp_poll::Poller::default();
+        let name: &'static str = Box::leak(poll.name.clone().into_boxed_str());
+        telemetry(&mut running, &sink, &shared, poll.input.clone(), spool, name, poll.every,
+                  move |stop, emit| poller.cycle(&poll, stop, emit))?;
+    }
+
+    if let Some(host) = config.host_metrics.clone() {
+        let spool = Spool::open(&config.dir.join("host-metrics"), config.queue_bytes)?;
+        let mut monitor = crate::host_metrics::Monitor::default();
+        let every = host.every;
+        telemetry(&mut running, &sink, &shared, host.input, spool, "vigia-host-metrics", every,
+                  move |_, emit| emit(monitor.cycle(every, SystemTime::now())))?;
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let Some(discovery) = config.discovery.clone() {
+        let spool = Spool::open(&config.dir.join("discovery"), config.queue_bytes)?;
+        let mut monitor = crate::discovery::Monitor::new();
+        telemetry(&mut running, &sink, &shared, discovery.input.clone(), spool, "vigia-discovery", discovery.every,
+                  move |stop, emit| monitor.cycle(&discovery, stop, emit))?;
+    }
+
     // O sinal de vida não passa pela fila: um sinal de vida de ontem não diz nada de hoje.
     if let Some(input) = &config.heartbeat {
         let (input, sink, shared, every, spools) = (input.clone(), sink.clone(), shared.clone(), Duration::from_secs(config.heartbeat_secs), running.spools.clone());
@@ -713,6 +782,7 @@ pub fn start(config: &Config, sink: Arc<dyn Sink>, log: Arc<dyn Fn(&str) + Send 
                 });
                 let s = &shared.stats;
                 let body = event::heartbeat(&shared.name, env!("CARGO_PKG_VERSION"), s.received.load(Ordering::Relaxed), s.sent.load(Ordering::Relaxed), s.refused.load(Ordering::Relaxed), s.lost.load(Ordering::Relaxed), dropped, queued, SystemTime::now());
+                let body = stamped(&shared, &body).unwrap_or(body);
                 match sink.send(&input.source, &input.key, body.as_bytes()) {
                     Outcome::Accepted => said = false,
                     Outcome::Later(why) | Outcome::Unauthorized(why) | Outcome::Refused(why) if !said => {

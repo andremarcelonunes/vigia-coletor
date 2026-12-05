@@ -500,6 +500,42 @@ fn the_output_of_a_command_becomes_events() {
 }
 
 #[test]
+fn observations_keep_their_time_when_the_spool_is_replayed() {
+    let (url, vigia) = vigia();
+    let dir = temp("observations-replay");
+    let observation = r#"{"type":"printer.status","schema_version":1,"resource_id":"lab-printer","observed_at":"2026-12-05T00:30:00Z","ttl_seconds":90,"status":"ok"}"#;
+    let (produce, idle) = if cfg!(windows) {
+        (format!("echo {observation}& ping -n 600 127.0.0.1 > nul"), "ping -n 600 127.0.0.1 > nul")
+    } else {
+        (format!("echo '{observation}'; sleep 600"), "sleep 600")
+    };
+    let mut cfg = Config::bare(&url, &dir);
+    cfg.execs.push(vigia_coletor::config::ExecInput {
+        name: "sonda".into(),
+        command: produce,
+        matches: Vec::new(),
+        severity: "info".into(),
+        source: "observability".into(),
+        key: "lab-key".into(),
+    });
+    vigia.lock().unwrap().answers = vec![503; 200];
+    let running = run::start(&cfg, http(&url), Arc::new(|_: &str| {})).unwrap();
+    eventually("the receiver rejected delivery", || vigia.lock().unwrap().answers.len() < 200);
+    running.stop();
+    assert!(lines(&vigia, "/in/observability").is_empty());
+
+    vigia.lock().unwrap().answers.clear();
+    cfg.execs[0].command = idle.into();
+    let running = run::start(&cfg, http(&url), Arc::new(|_: &str| {})).unwrap();
+    eventually("the observation replayed after restart", || lines(&vigia, "/in/observability").len() == 1);
+    let got = lines(&vigia, "/in/observability");
+    assert!(got[0].contains(&format!("\"data\":{observation}")), "{}", got[0]);
+    assert!(got[0].contains(r#""kind":"exec""#) && got[0].contains(r#""command":"sonda""#));
+    running.stop();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn the_collector_is_told_what_to_do_from_afar() {
     use vigia_coletor::manage::Manager;
     let (url, vigia) = vigia();

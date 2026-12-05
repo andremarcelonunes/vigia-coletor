@@ -9,6 +9,10 @@ pub mod json;
 pub mod run;
 pub mod sink;
 pub mod snmp;
+mod snmp_poll;
+mod host_metrics;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod discovery;
 pub mod spool;
 pub mod syslog;
 pub mod text;

@@ -66,6 +66,15 @@ fn listening(manager: &manage::Manager) {
     for e in &manager.config().execs {
         log(&format!("running: {}", e.name));
     }
+    for poll in &manager.config().snmp_polls {
+        log(&format!("asking {} by SNMP every {} s", poll.destination, poll.every));
+    }
+    if let Some(host) = &manager.config().host_metrics {
+        log(&format!("native host metrics every {} s", host.every));
+    }
+    if let Some(discovery) = &manager.config().discovery {
+        log(&format!("native discovery: {}/{} every {} s", discovery.network, discovery.prefix, discovery.every));
+    }
 }
 
 /// Fica no ar até `stop` virar verdade. De minuto em minuto, uma linha com o que se passou;

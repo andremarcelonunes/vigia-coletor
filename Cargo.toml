@@ -22,6 +22,9 @@ des = "0.8"
 # Para pedir ao sistema um buffer de recepção maior nas portas UDP: é o que segura uma rajada.
 socket2 = "0.5"
 
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+libc = "0.2"
+
 # Só no Windows: para o coletor se apresentar ao sistema como um serviço.
 [target.'cfg(windows)'.dependencies]
 windows-service = "0.7"

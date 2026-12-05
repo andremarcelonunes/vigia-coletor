@@ -233,6 +233,64 @@ fn ber_uint(tag: u8, n: u64) -> Vec<u8> {
     ber(tag, &content)
 }
 
+pub(crate) fn poll_oid(parts: &[u32]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for mut part in std::iter::once(parts[0] * 40 + parts[1]).chain(parts[2..].iter().copied()) {
+        let mut encoded = [0; 5];
+        let mut position = 4;
+        encoded[position] = (part & 127) as u8;
+        part >>= 7;
+        while part != 0 {
+            position -= 1;
+            encoded[position] = (part & 127) as u8 | 128;
+            part >>= 7;
+        }
+        bytes.extend_from_slice(&encoded[position..]);
+    }
+    bytes
+}
+
+pub(crate) fn poll_packet(community: &str, kind: u8, id: u32, count: u8, variables: &[u8]) -> Vec<u8> {
+    let mut pdu = ber_uint(2, id as u64);
+    pdu.extend(ber_uint(2, 0));
+    pdu.extend(ber_uint(2, count as u64));
+    pdu.extend(ber(SEQUENCE, variables));
+    let mut message = ber_uint(2, 1);
+    message.extend(ber(4, community.as_bytes()));
+    message.extend(ber(kind, &pdu));
+    ber(SEQUENCE, &message)
+}
+
+pub(crate) fn poll_request(community: &str, id: u32, bulk: u8, oids: &[&[u32]]) -> Vec<u8> {
+    let mut list = Vec::new();
+    for parts in oids {
+        let mut binding = ber(6, &poll_oid(parts));
+        binding.extend([5, 0]);
+        list.extend(ber(SEQUENCE, &binding));
+    }
+    poll_packet(community, if bulk == 0 { 0xa0 } else { 0xa5 }, id, bulk, &list)
+}
+
+pub(crate) fn poll_response(packet: &[u8], community: &str, id: u32) -> Result<Vec<(String, Value)>, Malformed> {
+    let invalid = Malformed("unexpected SNMP poll response");
+    let mut outer = Reader { data: packet };
+    let mut message = Reader { data: outer.expect(SEQUENCE, invalid.0)? };
+    if !outer.done() || integer(message.expect(2, invalid.0)?)? != 1 ||
+        message.expect(4, invalid.0)? != community.as_bytes() {
+        return Err(invalid);
+    }
+    let mut pdu = Reader { data: message.expect(0xa2, invalid.0)? };
+    if !message.done() || integer(pdu.expect(2, invalid.0)?)? != id as i64 ||
+        integer(pdu.expect(2, invalid.0)?)? != 0 || integer(pdu.expect(2, invalid.0)?)? != 0 {
+        return Err(invalid);
+    }
+    let variables = varbinds(pdu.expect(SEQUENCE, invalid.0)?)?;
+    if !pdu.done() {
+        return Err(invalid);
+    }
+    Ok(variables)
+}
+
 // usmStatsNotInTimeWindows e usmStatsUnknownEngineIDs, de 1.3.6.1.6.3.15.1.1.
 const NOT_IN_TIME_WINDOW: u8 = 2;
 const UNKNOWN_ENGINE: u8 = 4;
@@ -450,6 +508,27 @@ pub fn standard(trap_oid: &str) -> Option<(&'static str, &'static str, &'static 
 #[cfg(test)]
 pub mod tests {
     use super::*;
+
+    #[test]
+    fn poll_checks_the_response_and_preserves_counter64() {
+        let counter = [0, 255, 255, 255, 255, 255, 255, 255, 255];
+        let oid = "1.3.6.1.2.1.31.1.1.1.6.1026";
+        let binding = var(oid, 0x46, &counter);
+        let answer = poll_packet("test", 0xa5, 17, 0, &binding);
+        assert!(poll_response(&answer, "test", 17).is_err());
+        let answer = poll_packet("test", 0xa2, 17, 0, &binding);
+        assert_eq!(poll_response(&answer, "test", 17).unwrap(), vec![(oid.into(), Value::Uint(u64::MAX))]);
+        assert!(poll_response(&answer, "other", 17).is_err());
+        assert!(poll_response(&answer, "test", 18).is_err());
+        assert!(poll_response(&answer[..answer.len() - 1], "test", 17).is_err());
+    }
+
+    #[test]
+    fn getbulk_request_matches_ber_fixture() {
+        let packet = poll_request("test", 7, 16, &[&[1, 3, 6, 1, 2, 1, 31, 1, 1, 1, 6]]);
+        let expected = poll_packet("test", 0xa5, 7, 16, &var("1.3.6.1.2.1.31.1.1.1.6", 5, &[]));
+        assert_eq!(packet, expected);
+    }
 
     /// Monta um elemento BER, para os testes escreverem datagramas sem contar bytes à mão.
     pub fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {

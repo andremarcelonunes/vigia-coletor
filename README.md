@@ -56,6 +56,27 @@ indústria, energia, data centers), e o que fica de fora: [docs/cobertura.md](do
 Sai por HTTPS, por um proxy HTTP (`proxy`) se preciso, e aceita o certificado de uma
 autoridade da casa (`ca_file`), além das públicas.
 
+## O que ele pergunta
+
+Além de escutar, o coletor pergunta, onde está, o que uma filial tem a dizer: tudo se liga na
+tela do coletor e vai para a fonte `observacao` do vigia, só para as regras.
+
+- `snmp_poll.1.target`, `.community` (ou `.credentials_file`, um `snmp.conf` com
+  `defCommunity`), `.every`: o roteador ou o switch por SNMP v2c, só leitura — identidade,
+  tempo no ar e cada interface com estado, tráfego, erros e descartes, com as taxas entre
+  duas leituras. Um equipamento por número: `snmp_poll.2.target`, e assim por diante.
+- `host_metrics.every`: a máquina em que roda — CPU, memória, disco, carga, tempo no ar.
+  Linux e macOS.
+- `discovery.network = 192.168.0.0/24`, `.every`: os dispositivos da rede declarada (cache de
+  vizinhos, mDNS/DNS-SD, SSDP), classificados pelo que anunciam, e o estado das impressoras
+  por IPP (`Get-Printer-Attributes`, só leitura). Só redes privadas; só a rede em que a
+  máquina está. Linux e macOS.
+- `site = loja-12`: o lugar onde o coletor está, carimbado em cada evento que sai.
+
+Cada fato diz `type`, `resource_id`, `observed_at`, `ttl_seconds` e `status`, e vai pela mesma
+fila em disco das outras entradas. Rodado num laboratório com um TP-Link ER605, dois Mercusys
+Halo, um Chromecast, um Mac e um Linux; nenhuma impressora respondeu ainda.
+
 ## Instalar
 
 - **Linux:** os pacotes `.deb` e `.rpm` de cada versão instalam o programa, a unidade do systemd (com usuário próprio e só a permissão de abrir portas baixas), os conectores e um arquivo de configuração de exemplo. A rotina de build instala o `.deb`, sobe o serviço e manda uma mensagem por ele a cada versão.

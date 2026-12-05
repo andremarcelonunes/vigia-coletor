@@ -26,6 +26,12 @@ pub struct Config {
     /// Só o que for desta severidade ou mais grave segue (0 é a mais grave).
     pub syslog_min: u8,
     pub snmp: Option<Input>,
+    /// Os equipamentos que este coletor consulta por SNMP, de tempos em tempos.
+    pub snmp_polls: Vec<SnmpPoll>,
+    pub host_metrics: Option<HostMetrics>,
+    pub discovery: Option<Discovery>,
+    /// O lugar onde o coletor está (a filial, a loja), carimbado em cada evento.
+    pub site: Option<String>,
     /// Os usuários de SNMP v3, com as chaves já derivadas das senhas.
     pub snmp_users: Vec<crate::usm::User>,
     /// Um diretório de MIBs, de onde saem os nomes das notificações.
@@ -116,6 +122,10 @@ impl Config {
             syslog: None,
             syslog_min: 4,
             snmp: None,
+            snmp_polls: Vec::new(),
+            host_metrics: None,
+            discovery: None,
+            site: None,
             snmp_users: Vec::new(),
             mibs_dir: None,
             trap_names: Vec::new(),
@@ -153,6 +163,38 @@ pub struct TrapName {
     pub name: String,
     pub object: String,
     pub state: String,
+}
+
+/// Um equipamento consultado por SNMP v2c: `snmp_poll.1.target`, `.community` (ou
+/// `.credentials_file`, um snmp.conf com `defCommunity`), `.every`, `.source`, `.key`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SnmpPoll {
+    /// O nome nos eventos e na fila em disco: `snmp-poll-1`.
+    pub name: String,
+    pub destination: SocketAddr,
+    pub community: String,
+    pub every: u64,
+    pub input: Input,
+}
+
+impl std::fmt::Debug for SnmpPoll {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("SnmpPoll").field("name", &self.name).field("destination", &self.destination).field("every", &self.every).finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostMetrics {
+    pub every: u64,
+    pub input: Input,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Discovery {
+    pub network: std::net::Ipv4Addr,
+    pub prefix: u8,
+    pub every: u64,
+    pub input: Input,
 }
 
 impl Config {
@@ -240,17 +282,22 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
             return Err(Invalid(format!("line {}: expected `name = value`", n + 1)));
         };
         let (key, value) = (key.trim(), value.trim());
-        const KNOWN: [&str; 54] = [
+        const KNOWN: &[&str] = &[
             "vigia", "name", "dir", "log", "queue.max_mb", "proxy", "ca_file", "syslog.udp", "syslog.tcp", "syslog.source", "syslog.key", "syslog.key_file", "syslog.min_severity", "snmp.udp", "snmp.source",
             "snmp.key", "snmp.key_file", "snmp.names_file", "snmp.mibs_dir", "email.smtp", "email.source", "email.key", "email.key_file", "email.max_kb", "email.recovered_words", "email.problem_words", "file.source",
             "file.key", "file.key_file", "heartbeat.source", "heartbeat.key", "heartbeat.key_file", "heartbeat.every", "heartbeat.off", "collector.key", "collector.key_file", "collector.every", "collector.allow", "tls.cert_file", "tls.key_file", "syslog.tls", "tls.client_ca_file", "allow", "syslog.allow", "snmp.allow", "email.allow", "syslog.max_per_second", "snmp.max_per_second", "syslog.drop", "winlog.channels", "winlog.max_level", "winlog.source", "winlog.key", "winlog.key_file",
+            "site",
+            "host_metrics.every", "host_metrics.source", "host_metrics.key", "host_metrics.key_file",
+            "discovery.network", "discovery.every", "discovery.source", "discovery.key", "discovery.key_file",
         ];
         // Os arquivos são numerados: file.1.path, file.1.match, file.1.severity.
         let numbered = key.strip_prefix("file.").and_then(|r| r.split_once('.')).is_some_and(|(n, f)| n.parse::<u32>().is_ok() && matches!(f, "path" | "match" | "severity"));
         // E os usuários de SNMP v3: snmp.v3.1.user, .auth, .auth_password, .priv, .priv_password (ou *_password_file).
         let user = key.strip_prefix("snmp.v3.").and_then(|r| r.split_once('.')).is_some_and(|(n, f)| n.parse::<u32>().is_ok() && matches!(f, "user" | "auth" | "auth_password" | "auth_password_file" | "priv" | "priv_password" | "priv_password_file"));
         let exec = key.strip_prefix("exec.").and_then(|r| r.split_once('.')).is_some_and(|(n, f)| n.parse::<u32>().is_ok() && matches!(f, "command" | "name" | "match" | "severity" | "source" | "key" | "key_file"));
-        if !KNOWN.contains(&key) && !numbered && !user && !exec {
+        // E os equipamentos consultados: snmp_poll.1.target, .community, .credentials_file, .every, .source, .key, .key_file.
+        let poll = key.strip_prefix("snmp_poll.").and_then(|r| r.split_once('.')).is_some_and(|(n, f)| n.parse::<u32>().is_ok() && matches!(f, "target" | "community" | "credentials_file" | "every" | "source" | "key" | "key_file"));
+        if !KNOWN.contains(&key) && !numbered && !user && !exec && !poll {
             return Err(Invalid(format!("line {}: `{key}` is not a setting of the collector", n + 1)));
         }
         if seen.insert(key.to_string(), value.to_string()).is_some() {
@@ -387,10 +434,6 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
         Some(v) => v.parse().ok().filter(|n| (1..=5).contains(n)).ok_or_else(|| Invalid(format!("`winlog.max_level`: {v:?} is not a level from 1 (critical) to 5 (verbose)")))?,
         None => 3,
     };
-    // Gerido de longe, pode começar sem entrada nenhuma: elas vêm do vigia.
-    if syslog.is_none() && snmp.is_none() && email.is_none() && file.is_none() && execs.is_empty() && winlog.is_none() && own.is_none() {
-        return Err(Invalid("nothing to listen to: set `syslog.udp`, `syslog.tcp`, `snmp.udp`, `email.smtp` or `file.1.path`".into()));
-    }
     let mut snmp_users = Vec::new();
     let mut numbers: Vec<u32> = seen.keys().filter_map(|k| k.strip_prefix("snmp.v3.")?.split_once('.')?.0.parse().ok()).collect();
     numbers.sort_unstable();
@@ -463,7 +506,7 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
         Some(v) => v.parse().ok().filter(|n| (1..=65_536).contains(n)).ok_or_else(|| Invalid(format!("`queue.max_mb`: {v:?} is not a number of megabytes")))?,
         None => 256,
     };
-    let remote = match own {
+    let remote = match own.clone() {
         Some(key) => {
             let (mut allow_file, mut allow_exec, mut allow_update) = (false, false, false);
             for what in get("collector.allow").unwrap_or_default().split(',').map(str::trim).filter(|w| !w.is_empty()) {
@@ -478,6 +521,80 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
         }
         None => None,
     };
+    // Uma entrada que não escuta nada: só diz a fonte e a chave para onde o que se mede vai.
+    let telemetry_input = |prefix: &str| -> Result<Input, Invalid> {
+        let key = key_of(prefix)?.ok_or_else(|| Invalid(format!("`{prefix}.key` is required: the key of the source in vigia")))?;
+        Ok(Input { udp: None, tcp: None, source: source_of(prefix, "observacao")?, key })
+    };
+    let site = match get("site") {
+        None => None,
+        Some(s) if s.len() <= 64 && s.chars().all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c)) => Some(s),
+        Some(s) => return Err(Invalid(format!("`site`: {s:?} is not the name of a site: letters, digits, '_', '-' or '.', up to 64"))),
+    };
+    let mut snmp_polls = Vec::new();
+    let mut numbers: Vec<u32> = seen.keys().filter_map(|k| k.strip_prefix("snmp_poll.")?.split_once('.')?.0.parse().ok()).collect();
+    numbers.sort_unstable();
+    numbers.dedup();
+    for n in numbers {
+        let prefix = format!("snmp_poll.{n}");
+        let address = need(&format!("{prefix}.target"))?;
+        let destination: SocketAddr = address.parse().or_else(|_| format!("{address}:161").parse())
+            .map_err(|_| Invalid(format!("`{prefix}.target`: {address:?} is not an IPv4 address, with or without a port")))?;
+        if !matches!(destination.ip(), std::net::IpAddr::V4(ip) if ip.is_private() || ip.is_loopback() || ip.is_link_local()) || destination.port() == 0 {
+            return Err(Invalid(format!("`{prefix}.target` must be a private IPv4 address: the collector only asks what is on its own network")));
+        }
+        let community = match (get(&format!("{prefix}.community")), get(&format!("{prefix}.credentials_file"))) {
+            (Some(_), Some(_)) => return Err(Invalid(format!("`{prefix}.community` and `{prefix}.credentials_file`: give one of them"))),
+            (Some(c), None) => c,
+            (None, Some(path)) => {
+                let text = read(&path).ok_or_else(|| Invalid(format!("`{prefix}.credentials_file`: {path} could not be read")))?;
+                let mut found = text.lines().filter_map(|line| {
+                    let (directive, value) = line.trim().split_once(char::is_whitespace)?;
+                    directive.eq_ignore_ascii_case("defCommunity").then_some(value.trim())
+                });
+                let value = found.next().map(|v| v.strip_prefix('"').and_then(|v| v.strip_suffix('"')).unwrap_or(v).to_string())
+                    .filter(|_| found.next().is_none())
+                    .ok_or_else(|| Invalid(format!("`{prefix}.credentials_file`: {path} must give one `defCommunity` line")))?;
+                value
+            }
+            (None, None) => return Err(Invalid(format!("`{prefix}.community` is required: the read-only community of the device (or `{prefix}.credentials_file`)"))),
+        };
+        if community.is_empty() || community.len() > 255 || community.chars().any(|c| c.is_control() || c == '"') {
+            return Err(Invalid(format!("`{prefix}.community` is not a community string")));
+        }
+        snmp_polls.push(SnmpPoll { name: format!("snmp-poll-{n}"), destination, community, every: number(&format!("{prefix}.every"), 60, 15, 3600)?, input: telemetry_input(&prefix)? });
+    }
+    let host_metrics = if seen.keys().any(|key| key.starts_with("host_metrics.")) {
+        if !cfg!(any(target_os = "linux", target_os = "macos")) {
+            return Err(Invalid("`host_metrics` is available on Linux and macOS".into()));
+        }
+        Some(HostMetrics { every: number("host_metrics.every", 60, 15, 3600)?, input: telemetry_input("host_metrics")? })
+    } else { None };
+    let discovery = if seen.keys().any(|key| key.starts_with("discovery.")) {
+        if !cfg!(any(target_os = "linux", target_os = "macos")) {
+            return Err(Invalid("`discovery` is available on Linux and macOS".into()));
+        }
+        let cidr = need("discovery.network")?;
+        let invalid = || Invalid("`discovery.network` must be an authorized private IPv4 CIDR".into());
+        let (address, length) = cidr.split_once('/').ok_or_else(invalid)?;
+        let network: std::net::Ipv4Addr = address.parse().map_err(|_| invalid())?;
+        let minimum = match network.octets() {
+            [10, ..] => 8,
+            [172, 16..=31, ..] => 12,
+            [192, 168, ..] => 16,
+            _ => return Err(invalid()),
+        };
+        let prefix: u8 = length.parse().ok().filter(|value| (minimum..=30).contains(value)).ok_or_else(invalid)?;
+        if u32::from(network).trailing_zeros() < 32 - u32::from(prefix) {
+            return Err(invalid());
+        }
+        Some(Discovery { network, prefix, every: number("discovery.every", 300, 120, 3600)?,
+                         input: telemetry_input("discovery")? })
+    } else { None };
+    if syslog.is_none() && snmp.is_none() && email.is_none() && file.is_none() && execs.is_empty()
+        && winlog.is_none() && remote.is_none() && snmp_polls.is_empty() && host_metrics.is_none() && discovery.is_none() {
+        return Err(Invalid("nothing to listen to: configure an input or native telemetry".into()));
+    }
     Ok(Config {
         vigia,
         name: get("name").unwrap_or_else(|| "coletor".into()),
@@ -486,6 +603,10 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
         syslog,
         syslog_min,
         snmp,
+        snmp_polls,
+        host_metrics,
+        discovery,
+        site,
         snmp_users,
         mibs_dir: get("snmp.mibs_dir").map(PathBuf::from),
         trap_names,
@@ -523,6 +644,43 @@ mod tests {
 
     fn no_files(_: &str) -> Option<String> {
         None
+    }
+
+    #[test]
+    fn devices_are_polled_one_by_one_and_only_on_the_own_network() {
+        let read = |file: &str| match file {
+            "/credentials" => Some("# lab\ndefCommunity \"example-test-value\"\n".into()),
+            "/source" => Some("source-key".into()),
+            _ => None,
+        };
+        let base = "vigia = https://v\ndir = /q\nsite = loja-12\nsnmp_poll.1.target = 192.168.1.1\nsnmp_poll.1.credentials_file = /credentials\nsnmp_poll.1.key_file = /source\n";
+        let config = parse(&format!("{base}snmp_poll.3.target = 10.0.0.2:1161\nsnmp_poll.3.community = public\nsnmp_poll.3.every = 30\nsnmp_poll.3.source = rede\nsnmp_poll.3.key = k"), &read).unwrap();
+        assert_eq!(config.site.as_deref(), Some("loja-12"));
+        let names: Vec<_> = config.snmp_polls.iter().map(|p| (p.name.as_str(), p.destination.to_string(), p.every, p.input.source.as_str())).collect();
+        assert_eq!(names, [("snmp-poll-1", "192.168.1.1:161".into(), 60, "observacao"), ("snmp-poll-3", "10.0.0.2:1161".into(), 30, "rede")]);
+        assert_eq!(config.snmp_polls[0].community, "example-test-value");
+        assert!(!format!("{:?}", config.snmp_polls[0]).contains("example-test-value"));
+        for bad in ["snmp_poll.2.target = 8.8.8.8\nsnmp_poll.2.community = c\nsnmp_poll.2.key = k", "snmp_poll.2.target = 192.168.1.1\nsnmp_poll.2.key = k",
+                    "snmp_poll.2.target = 192.168.1.1\nsnmp_poll.2.community = c", "snmp_poll.2.target = 192.168.1.1\nsnmp_poll.2.community = c\nsnmp_poll.2.every = 5\nsnmp_poll.2.key = k",
+                    "snmp_poll.2.target = 192.168.1.1\nsnmp_poll.2.community = c\nsnmp_poll.2.credentials_file = /credentials\nsnmp_poll.2.key = k", "snmp_poll.target = 192.168.1.1", "site = a b"] {
+            assert!(parse(&format!("{base}{bad}"), &read).is_err(), "{bad}");
+        }
+        // Gerido de longe, a chave do coletor serve para o que se mede.
+        let c = parse("vigia = https://v\ndir = /q\ncollector.key = own\nsnmp_poll.1.target = 192.168.1.1\nsnmp_poll.1.community = c\nhost_metrics.every = 60", &read).unwrap();
+        assert_eq!((c.snmp_polls[0].input.key.as_str(), c.host_metrics.as_ref().map(|h| h.input.key.as_str())), ("own", Some("own")));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn native_discovery_requires_an_authorized_cidr_and_a_key() {
+        let read = |_: &str| Some("source-key".into());
+        let base = "vigia = https://v\ndir = /q\ndiscovery.key_file = /source\n";
+        let config = parse(&format!("{base}discovery.network = 192.168.0.0/24"), &read).unwrap();
+        assert_eq!(config.discovery.unwrap().every, 300);
+        for network in ["192.168.0.1/24", "8.8.8.0/24", "172.16.0.0/8"] {
+            assert!(parse(&format!("{base}discovery.network = {network}"), &read).is_err());
+        }
+        assert!(parse(&format!("{base}discovery.network = 192.168.0.0/24\ndiscovery.every = 5"), &read).is_err());
     }
 
     #[test]

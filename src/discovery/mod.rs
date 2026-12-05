@@ -1,0 +1,290 @@
+mod ipp;
+mod mdns;
+mod platform;
+
+use crate::config::Discovery;
+use crate::event::rfc3339;
+use crate::json::{self, Object};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, SystemTime};
+
+const MAX_DEVICES: usize = 256;
+const MAX_IPP: usize = 8;
+
+struct Scope {
+    interface: String,
+    index: u32,
+    address: Ipv4Addr,
+    network: Ipv4Addr,
+    mask: u32,
+}
+
+impl Scope {
+    fn includes(&self, address: Ipv4Addr) -> bool {
+        let raw = u32::from(address);
+        let network = u32::from(self.network);
+        raw & self.mask == network && raw != network && raw != (network | !self.mask) && address != self.address
+    }
+
+    fn multicast_socket(&self) -> io::Result<UdpSocket> {
+        let socket = UdpSocket::bind((self.address, 0))?;
+        socket2::SockRef::from(&socket).set_multicast_if_v4(&self.address)?;
+        socket.set_multicast_ttl_v4(1)?;
+        socket.set_multicast_loop_v4(false)?;
+        Ok(socket)
+    }
+}
+
+fn receive(socket: &UdpSocket, duration: Duration, stop: &AtomicBool, mut consume: impl FnMut(&[u8], SocketAddrV4)) {
+    let end = Instant::now() + duration;
+    let mut packet = [0; 8192];
+    for _ in 0..160 {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let Some(left) = end.checked_duration_since(Instant::now()) else { break };
+        if left.is_zero() || socket.set_read_timeout(Some(left)).is_err() {
+            break;
+        }
+        match socket.recv_from(&mut packet) {
+            Ok((size, SocketAddr::V4(peer))) => consume(&packet[..size], peer),
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+}
+
+fn ssdp(scope: &Scope, stop: &AtomicBool) -> (BTreeMap<Ipv4Addr, BTreeSet<String>>, &'static str) {
+    let mut devices = BTreeMap::<_, BTreeSet<_>>::new();
+    let Ok(socket) = scope.multicast_socket() else { return (devices, "socket_error") };
+    let discovery = b"M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: ssdp:all\r\n\r\n";
+    if socket.send_to(discovery, (Ipv4Addr::new(239, 255, 255, 250), 1900)).is_err() {
+        return (devices, "socket_error");
+    }
+    receive(&socket, Duration::from_millis(1500), stop, |packet, peer| {
+        if !scope.includes(*peer.ip()) {
+            return;
+        }
+        let Ok(text) = std::str::from_utf8(packet) else { return };
+        let mut lines = text.lines();
+        if !lines.next().is_some_and(|status| status.starts_with("HTTP/1.1 200 ")) {
+            return;
+        }
+        let services = devices.entry(*peer.ip()).or_default();
+        for line in lines.take(40) {
+            let Some((key, value)) = line.split_once(':') else { continue };
+            if key.eq_ignore_ascii_case("ST") && services.len() < 16 {
+                let value = value.trim();
+                if !value.is_empty() {
+                    services.insert(value.chars().take(160).collect());
+                }
+            }
+        }
+    });
+    (devices, "ok")
+}
+
+#[derive(Default)]
+struct Device {
+    mac: Option<[u8; 6]>,
+    hostname: Option<String>,
+    name: Option<String>,
+    model: Option<String>,
+    services: BTreeSet<String>,
+    ssdp: BTreeSet<String>,
+    gateway: bool,
+    ssdp_seen: bool,
+    ipp_path: Option<String>,
+}
+
+impl Device {
+    fn add_service(&mut self, service: mdns::Service) {
+        let preferred = matches!(service.kind.as_str(), "_ipp._tcp" | "_ipps._tcp" | "_googlecast._tcp");
+        self.services.insert(service.kind.clone());
+        self.hostname.get_or_insert(service.hostname);
+        if preferred || self.name.is_none() {
+            self.name = Some(service.name);
+        }
+        if preferred || self.model.is_none() {
+            self.model = service.model.or_else(|| self.model.take());
+        }
+        if service.kind == "_ipp._tcp" && service.port == 631 && self.ipp_path.is_none() {
+            self.ipp_path = service.resource.as_deref().and_then(ipp::resource_path);
+        }
+    }
+
+    fn identity(&self, address: Ipv4Addr) -> (String, &'static str) {
+        if let Some(mac) = self.mac {
+            (format!("mac:{}", mac_text(mac)), "mac_hint")
+        } else if let Some(host) = &self.hostname {
+            (format!("mdns:{host}"), "advertised_hostname")
+        } else {
+            (format!("ip:{address}"), "provisional_ip")
+        }
+    }
+
+    fn classification(&self) -> (&'static str, &'static str, &'static str) {
+        let has = |names: &[&str]| names.iter().any(|name| self.services.contains(*name));
+        if self.gateway {
+            ("gateway", "confirmed", "default_route")
+        } else if has(&["_ipp._tcp", "_ipps._tcp", "_printer._tcp", "_pdl-datastream._tcp"]) {
+            ("printer", "inferred", "advertised_service")
+        } else if has(&["_uscan._tcp", "_uscans._tcp", "_scanner._tcp", "_sane-port._tcp"]) {
+            ("scanner_service", "inferred", "advertised_service")
+        } else if has(&["_airplay._tcp", "_raop._tcp", "_googlecast._tcp"]) || self.ssdp.iter().any(|item| item.to_ascii_lowercase().contains("mediarenderer")) {
+            ("media_device", "inferred", "advertised_service")
+        } else if has(&["_ssh._tcp", "_smb._tcp", "_workstation._tcp"]) {
+            ("computer_or_server", "inferred", "advertised_service")
+        } else {
+            ("unknown", "unknown", "insufficient_evidence")
+        }
+    }
+}
+
+fn mac_text(mac: [u8; 6]) -> String {
+    mac.iter().map(|byte| format!("{byte:02x}")).collect::<Vec<_>>().join(":")
+}
+
+fn array<'a>(values: impl IntoIterator<Item = &'a str>) -> String {
+    let mut result = String::from("[");
+    for (index, value) in values.into_iter().enumerate() {
+        if index != 0 { result.push(',') }
+        json::text(&mut result, value);
+    }
+    result.push(']');
+    result
+}
+
+pub(crate) struct Monitor {
+    ipp: ureq::Agent,
+}
+
+impl Monitor {
+    pub(crate) fn new() -> Self {
+        Self { ipp: ipp::agent() }
+    }
+
+    pub(crate) fn cycle(&mut self, config: &Discovery, stop: &AtomicBool, mut emit: impl FnMut(String)) {
+        let at = rfc3339(SystemTime::now());
+        let fact = |kind: &str, id: &str| {
+            let mut event = Object::new();
+            event.str("type", kind).uint("schema_version", 1).str("resource_id", id)
+                .str("observed_at", &at).uint("ttl_seconds", config.every * 3);
+            event
+        };
+        let mut status = fact("discovery.status", "lan-discovery");
+        let scope = match platform::scope(config) {
+            Ok(scope) => scope,
+            Err(reason) => {
+                status.str("status", reason).str("coverage", "unknown");
+                emit(status.finish());
+                return;
+            }
+        };
+        let tables = platform::tables(&scope);
+        let mut network = fact("network.scope", "default-network");
+        network.str("interface", &scope.interface).uint("interface_index", scope.index.into())
+            .str("address", &scope.address.to_string()).str("network", &format!("{}/{}", config.network, config.prefix))
+            .str("wan_visibility", "default_path_only");
+        let mut devices = BTreeMap::<Ipv4Addr, Device>::new();
+        if let Some(gateway) = tables.gateway.filter(|&ip| scope.includes(ip)) {
+            network.str("gateway", &gateway.to_string());
+            devices.entry(gateway).or_default().gateway = true;
+        }
+        emit(network.finish());
+        let arp_status = if tables.neighbors.is_ok() { "ok" } else { "unavailable" };
+        for (ip, mac) in tables.neighbors.unwrap_or_default() {
+            if scope.includes(ip) && mac != [0; 6] && mac[0] & 1 == 0
+                && (devices.len() < MAX_DEVICES || devices.contains_key(&ip)) {
+                devices.entry(ip).or_default().mac = Some(mac);
+            }
+        }
+        let (services, mdns_status) = mdns::browse(&scope, stop);
+        for service in services {
+            if devices.len() < MAX_DEVICES || devices.contains_key(&service.ip) {
+                devices.entry(service.ip).or_default().add_service(service);
+            }
+        }
+        if stop.load(Ordering::Relaxed) { return }
+        let (ssdp, ssdp_status) = ssdp(&scope, stop);
+        for (ip, types) in ssdp {
+            if devices.len() < MAX_DEVICES || devices.contains_key(&ip) {
+                let device = devices.entry(ip).or_default();
+                device.ssdp = types;
+                device.ssdp_seen = true;
+            }
+        }
+        let mut ipp_count = 0;
+        for (ip, device) in &devices {
+            if stop.load(Ordering::Relaxed) { return }
+            let (id, quality) = device.identity(*ip);
+            let (category, mut confidence, mut basis) = device.classification();
+            let mut model = device.model.as_deref();
+            let mut evidence = Vec::new();
+            if device.gateway { evidence.push("gateway") }
+            if device.mac.is_some() { evidence.push("neighbor_cache") }
+            if !device.services.is_empty() { evidence.push("mdns") }
+            if device.ssdp_seen { evidence.push("ssdp") }
+            let printer = device.ipp_path.as_deref().filter(|_| ipp_count < MAX_IPP).map(|path| {
+                ipp_count += 1;
+                ipp::query(&self.ipp, *ip, path)
+            });
+            if let Some(ipp) = &printer {
+                let mut event = fact("printer.status", &id);
+                event.str("method", "ipp").str("status", ipp.status);
+                if let Some(attributes) = &ipp.attributes { event.raw("attributes", attributes); }
+                if let Some(code) = ipp.code {
+                    event.uint(if ipp.status == "ipp_error" { "ipp_status" } else { "http_status" }, code.into());
+                }
+                if ipp.status == "ok" {
+                    evidence.push("ipp");
+                    confidence = "confirmed";
+                    basis = "ipp_response";
+                    model = ipp.model.as_deref().or(model);
+                }
+                emit(event.finish());
+            }
+            let mut payload = Object::new();
+            payload.str("ip", &ip.to_string()).opt("mac", device.mac.map(mac_text).as_deref())
+                .opt("hostname", device.hostname.as_deref()).opt("name", device.name.as_deref())
+                .opt("model_hint", model).str("category", category).str("classification_basis", basis)
+                .str("classification_confidence", confidence)
+                .raw("services", &array(device.services.iter().map(String::as_str)))
+                .raw("ssdp", &array(device.ssdp.iter().map(String::as_str))).raw("evidence", &array(evidence));
+            if category == "printer" {
+                let mut capabilities = Object::new();
+                capabilities.raw("ipp", if printer.as_ref().is_some_and(|status| status.status == "ok") { "true" } else { "null" })
+                    .raw("printer_status", if printer.as_ref().is_some_and(|status| status.state_supported) { "true" } else { "null" })
+                    .raw("snmp", "null").raw("ink_level", "null");
+                payload.raw("capabilities", &capabilities.finish());
+            }
+            let mut event = fact("device.observed", &id);
+            event.str("identity_quality", quality).raw("device", &payload.finish());
+            emit(event.finish());
+        }
+        let mut methods = Object::new();
+        methods.str("neighbors", arp_status).str("mdns", mdns_status).str("ssdp", ssdp_status);
+        status.str("status", "completed").str("coverage", "partial_observed_lan").uint("devices", devices.len() as u64)
+            .uint("ipp_probes", ipp_count as u64).uint("limit", MAX_DEVICES as u64).raw("methods", &methods.finish());
+        emit(status.finish());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_only_other_hosts_on_the_configured_network() {
+        let scope = Scope { interface: "eth0".into(), index: 1, address: Ipv4Addr::new(192, 168, 5, 7),
+                            network: Ipv4Addr::new(192, 168, 5, 0), mask: 0xffffff00 };
+        assert!(scope.includes(Ipv4Addr::new(192, 168, 5, 8)));
+        for address in ["192.168.5.0", "192.168.5.7", "192.168.5.255", "192.168.6.8", "8.8.8.8"] {
+            assert!(!scope.includes(address.parse().unwrap()), "{address}");
+        }
+    }
+}

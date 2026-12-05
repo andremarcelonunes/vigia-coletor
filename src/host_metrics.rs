@@ -1,0 +1,138 @@
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod platform {
+    use crate::json::Object;
+    use std::ffi::CStr;
+    use std::mem::MaybeUninit;
+
+    pub(super) fn disk(metrics: &mut Object, path: &CStr) {
+        let mut result = MaybeUninit::<libc::statvfs>::uninit();
+        if unsafe { libc::statvfs(path.as_ptr(), result.as_mut_ptr()) } == 0 {
+            let result = unsafe { result.assume_init() };
+            let bytes = |blocks: libc::fsblkcnt_t| (u128::from(blocks) * u128::from(result.f_frsize)).min(u64::MAX as u128) as u64;
+            metrics.uint("root_disk_total_bytes", bytes(result.f_blocks))
+                .uint("root_disk_free_bytes", bytes(result.f_bavail));
+        }
+    }
+
+    pub(super) fn load(metrics: &mut Object) {
+        let mut load = [0.0; 3];
+        if unsafe { libc::getloadavg(load.as_mut_ptr(), 3) } == 3 && load.iter().all(|value| value.is_finite()) {
+            for (name, value) in ["load_1m", "load_5m", "load_15m"].into_iter().zip(load) {
+                metrics.raw(name, &format!("{value:.3}"));
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn sample(metrics: &mut Object) -> Option<(u64, u64)> {
+        fn kilobytes(contents: &str, key: &str) -> Option<u64> {
+            let value = contents.lines().find_map(|line| line.strip_prefix(key))?.split_whitespace().next()?;
+            value.parse::<u64>().ok()?.checked_mul(1024)
+        }
+        if let Ok(memory) = std::fs::read_to_string("/proc/meminfo") {
+            for (key, field) in [("MemTotal:", "memory_total_bytes"), ("MemAvailable:", "memory_available_bytes")] {
+                if let Some(value) = kilobytes(&memory, key) {
+                    metrics.uint(field, value);
+                }
+            }
+        }
+        if let Some(uptime) = std::fs::read_to_string("/proc/uptime").ok()
+            .and_then(|line| line.split('.').next()?.parse::<u64>().ok()) {
+            metrics.uint("uptime_seconds", uptime);
+        }
+        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+            if let Some(rss) = kilobytes(&status, "VmRSS:") {
+                metrics.uint("collector_rss_bytes", rss);
+            }
+        }
+        disk(metrics, c"/");
+        let stat = std::fs::read_to_string("/proc/stat").ok()?;
+        let values: Vec<_> = stat.lines().next()?.split_whitespace().skip(1).take(8)
+            .map(str::parse::<u64>).collect::<Result<_, _>>().ok()?;
+        Some((values.iter().sum(), values.get(3)? + values.get(4).unwrap_or(&0)))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn sample(metrics: &mut Object) -> Option<(u64, u64)> {
+        use std::mem::size_of;
+        use std::sync::OnceLock;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        fn read_sysctl<Value>(name: &CStr) -> Option<Value> {
+            let mut value = MaybeUninit::<Value>::uninit();
+            let mut len = size_of::<Value>();
+            let status = unsafe { libc::sysctlbyname(name.as_ptr(), value.as_mut_ptr().cast(), &mut len, std::ptr::null_mut(), 0) };
+            (status == 0 && len == size_of::<Value>()).then(|| unsafe { value.assume_init() })
+        }
+
+        if let Some(total) = read_sysctl::<u64>(c"hw.memsize") {
+            metrics.uint("memory_total_bytes", total);
+        }
+        if let Some(boot) = read_sysctl::<libc::timeval>(c"kern.boottime") {
+            if let (Ok(now), Ok(boot)) = (SystemTime::now().duration_since(UNIX_EPOCH), u64::try_from(boot.tv_sec)) {
+                metrics.uint("uptime_seconds", now.as_secs().saturating_sub(boot));
+            }
+        }
+        let mut task = MaybeUninit::<libc::proc_taskinfo>::uninit();
+        let size = size_of::<libc::proc_taskinfo>() as libc::c_int;
+        let length = unsafe { libc::proc_pidinfo(libc::getpid(), libc::PROC_PIDTASKINFO, 0, task.as_mut_ptr().cast(), size) };
+        if length == size {
+            metrics.uint("collector_rss_bytes", unsafe { task.assume_init() }.pti_resident_size);
+        }
+        disk(metrics, c"/System/Volumes/Data");
+        static HOST: OnceLock<libc::mach_port_t> = OnceLock::new();
+        #[allow(deprecated)]
+        let host = *HOST.get_or_init(|| unsafe { libc::mach_host_self() });
+        let mut vm = MaybeUninit::<libc::vm_statistics64>::zeroed();
+        let mut vm_count = libc::HOST_VM_INFO64_COUNT;
+        if unsafe { libc::host_statistics64(host, libc::HOST_VM_INFO64, vm.as_mut_ptr().cast(), &mut vm_count) } == 0 {
+            let vm = unsafe { vm.assume_init() };
+            let page_size = unsafe { libc::vm_page_size } as u64;
+            metrics.uint("memory_free_bytes", u64::from(vm.free_count) * page_size)
+                .uint("memory_compressed_bytes", u64::from(vm.compressor_page_count) * page_size);
+        }
+        let mut ticks = [0u32; libc::CPU_STATE_MAX as usize];
+        let mut count = libc::HOST_CPU_LOAD_INFO_COUNT;
+        if unsafe { libc::host_statistics(host, libc::HOST_CPU_LOAD_INFO, ticks.as_mut_ptr().cast(), &mut count) } != 0
+            || count != libc::HOST_CPU_LOAD_INFO_COUNT {
+            return None;
+        }
+        Some((ticks.iter().copied().map(u64::from).sum(), u64::from(ticks[libc::CPU_STATE_IDLE as usize])))
+    }
+}
+
+use std::time::SystemTime;
+
+#[derive(Default)]
+pub(crate) struct Monitor {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    ticks: Option<(u64, u64)>,
+}
+
+impl Monitor {
+    pub(crate) fn cycle(&mut self, every: u64, at: SystemTime) -> String {
+        let mut metrics = crate::json::Object::new();
+        metrics.str("os", std::env::consts::OS);
+        if let Ok(cpus) = std::thread::available_parallelism() {
+            metrics.uint("logical_cpus", cpus.get() as u64);
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            platform::load(&mut metrics);
+            let previous = self.ticks.take();
+            self.ticks = platform::sample(&mut metrics);
+            if let (Some((old_total, old_idle)), Some((total, idle))) = (previous, self.ticks) {
+                if let (Some(total), Some(idle)) = (total.checked_sub(old_total), idle.checked_sub(old_idle)) {
+                    if total > 0 && idle <= total {
+                        metrics.raw("cpu_percent", &format!("{:.2}", 100.0 * (total - idle) as f64 / total as f64));
+                    }
+                }
+            }
+        }
+        let mut event = crate::json::Object::new();
+        event.str("type", "host.metrics").uint("schema_version", 1).str("resource_id", "local-host")
+            .str("observed_at", &crate::event::rfc3339(at)).uint("ttl_seconds", every * 3)
+            .str("method", "os").raw("metrics", &metrics.finish());
+        event.finish()
+    }
+}
