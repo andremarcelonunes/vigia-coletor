@@ -135,8 +135,8 @@ pub fn effective(local: &str, told: &str) -> String {
     let mut out = String::new();
     for line in local.lines() {
         if let Some(key) = setting(line) {
-            // Os nomes das traps e o certificado são arquivos da máquina: ficam, se de longe não veio outro.
-            if of_the_machine(key) || (matches!(key, "snmp.names_file" | "snmp.mibs_dir" | "tls.cert_file" | "tls.key_file" | "tls.client_ca_file") && !said.contains(&key)) {
+            // Os nomes das traps, o certificado e o token do Kubernetes são arquivos da máquina: ficam, se de longe não veio outro.
+            if of_the_machine(key) || (matches!(key, "snmp.names_file" | "snmp.mibs_dir" | "tls.cert_file" | "tls.key_file" | "tls.client_ca_file" | "kubernetes.token_file" | "kubernetes.ca_file") && !said.contains(&key)) {
                 out.push_str(line.trim());
                 out.push('\n');
             }
@@ -502,11 +502,15 @@ mod tests {
         // comandos e arquivos, só onde a máquina deixou
         assert!(refusal("exec.1.command = id", &remote(true, false)).unwrap().contains("collector.allow = exec"));
         assert_eq!(refusal("exec.1.command = id", &remote(false, true)), None);
-        for key in ["file.1.path", "file.key", "snmp.names_file", "snmp.mibs_dir", "syslog.key_file", "snmp.v3.1.auth_password_file", "winlog.channels"] {
+        for key in ["file.1.path", "file.key", "snmp.names_file", "snmp.mibs_dir", "syslog.key_file", "snmp.v3.1.auth_password_file", "winlog.channels", "kubernetes.token_file", "kubernetes.ca_file", "kubernetes.logs.1.key_file"] {
             assert!(refusal(&format!("{key} = /etc/x"), &remote(false, true)).unwrap().contains("collector.allow = file"), "{key}");
             assert_eq!(refusal(&format!("{key} = /etc/x"), &remote(true, false)), None, "{key}");
         }
         assert_eq!(refusal("# vigia = x\n\nsyslog.udp = 0.0.0.0:514\nsnmp.v3.1.auth_password = s\nnamed = x", &remote(false, false)), None);
+        // o Kubernetes se liga de longe, menos os arquivos de token e de autoridades
+        assert_eq!(refusal("kubernetes.every = 60\nkubernetes.api = https://k8s:6443\nkubernetes.namespaces = shop\nkubernetes.logs.1.namespace = shop\nkubernetes.logs.1.selector = app=web", &remote(false, false)), None);
+        let local = "vigia = https://v\ndir = /q\ncollector.key = k\nkubernetes.token_file = /t\n";
+        assert_eq!(effective(local, "kubernetes.every = 60\n"), "vigia = https://v\ndir = /q\ncollector.key = k\nkubernetes.token_file = /t\nkubernetes.every = 60\n");
     }
 
     #[test]

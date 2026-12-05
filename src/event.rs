@@ -97,6 +97,27 @@ pub fn exec(collector: &str, name: &str, line: &str, matched: &str, severity: &s
     o.finish()
 }
 
+/// Uma linha do log de um contêiner de um pod, como vai para a fonte `kubernetes` do vigia:
+/// o pod, quem o criou (`owner`, o Deployment no lugar do ReplicaSet), o contêiner, a linha
+/// sem o carimbo de tempo, a palavra achada, e o instante que a linha tem (`ts`).
+#[allow(clippy::too_many_arguments)]
+pub fn kubernetes(collector: &str, cluster: &str, namespace: &str, pod: &str, owner: Option<(&str, &str)>, container: &str, line: &str, matched: &str, severity: &str, at: &str) -> String {
+    let mut o = Object::new();
+    o.str("kind", "kubernetes").str("collector", collector).str("cluster", cluster).str("namespace", namespace).str("pod", pod);
+    if let Some((kind, name)) = owner {
+        let mut who = Object::new();
+        who.str("kind", kind).str("name", name);
+        o.raw("owner", &who.finish());
+    }
+    o.str("container", container).str("severity", severity);
+    if !matched.is_empty() {
+        o.str("match", matched);
+    }
+    // Sempre como texto, também a linha em JSON: é o título do alerta no vigia.
+    o.str("line", line).str("ts", at);
+    o.finish()
+}
+
 /// O sinal de vida do coletor: que está no ar, e como vai.
 #[allow(clippy::too_many_arguments)]
 pub fn heartbeat(collector: &str, version: &str, received: u64, sent: u64, refused: u64, lost: u64, dropped: u64, queued_bytes: u64, at: SystemTime) -> String {

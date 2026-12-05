@@ -48,6 +48,7 @@ em minuto o coletor escreve uma linha com o que recebeu, enviou, filtrou e tem n
 | Saída de um comando | Roda um comando e transforma cada linha que ele escreve num evento: é como entram o **journal do systemd** (`journalctl -f -o json --cursor-file=...`), os **conectores prontos** e um script seu |
 | Conectores prontos | Em `conectores/`: **VMware vCenter**, **Microsoft SCOM**, **SolarWinds Orion** e **Nagios**. Cada um pergunta o que está disparado e diz só o que mudou |
 | Syslog e e-mail sob TLS | Com o certificado do coletor: syslog em `syslog.tls` e `STARTTLS` no e-mail |
+| Kubernetes | De dentro do cluster: os nós, os pods, as cargas e os avisos como fatos, e as linhas de log dos pods pedidos (ver [Kubernetes](#kubernetes)) |
 | Sinal de vida | A cada minuto diz ao vigia que está no ar, com os contadores; se faltar, o vigia avisa |
 
 O que isso dá para capturar na prática, em cada setor (bancos, telecom, varejo, saúde,
@@ -205,6 +206,83 @@ tela do coletor e vai para a fonte `observacao` do vigia, só para as regras.
 Cada fato diz `type`, `resource_id`, `observed_at`, `ttl_seconds` e `status`, e vai pela mesma
 fila em disco das outras entradas. Rodado num laboratório com um TP-Link ER605, dois Mercusys
 Halo, um Chromecast, um Mac e um Linux; nenhuma impressora respondeu ainda.
+
+## Kubernetes
+
+Rodando dentro de um cluster, o coletor o lê pela API (só leitura, com o token da conta de
+serviço do pod) e envia, a cada ciclo (`kubernetes.every`, 60 s; 0 desliga), um fato por
+objeto para a fonte `observacao`, com `resource_id` `k8s:<cluster>:...`:
+
+- `k8s.node`: `name`, `ready`, `conditions` (`MemoryPressure`, `DiskPressure`, `PIDPressure`,
+  `NetworkUnavailable`), `kubelet_version`, `cpu_capacity`, `memory_capacity_mb`,
+  `cpu_used_millicores` e `memory_used_mb` (do metrics-server, quando há), `pods`.
+- `k8s.pod`: `namespace`, `name`, `owner` (o Deployment, no lugar do ReplicaSet), `node`,
+  `phase`, `ready`, `restarts`, `waiting_reason` (`CrashLoopBackOff`, `ImagePullBackOff`...),
+  `last_terminated_reason` (`OOMKilled`, `Error`, `Completed`) e `last_terminated_at`, o uso e
+  os limites de CPU e memória, `memory_used_percent_of_limit`, `age_seconds`. Um pod que
+  terminou bem há mais de uma hora não é mais dito.
+- `k8s.workload`: cada Deployment, StatefulSet e DaemonSet, com `desired`, `ready`,
+  `available`, `updated`, `unavailable` e `paused`.
+- `k8s.event`: os avisos (`Warning`) novos desde o ciclo anterior, com `involved`, `reason`,
+  `message` (até 500 caracteres) e `count`.
+
+```
+kubernetes.every = 60
+kubernetes.namespaces = loja, pagamentos      # vazio, todos
+kubernetes.cluster = prd                      # o nome no resource_id; "kubernetes" por omissão
+kubernetes.api = https://10.0.0.5:6443        # só de fora do cluster, com
+kubernetes.token_file = /etc/vigia/k8s-token  #   o token e
+kubernetes.ca_file = /etc/vigia/k8s-ca.crt    #   as autoridades da API
+```
+
+Cada pedido à API tem 10 s de prazo, e o ciclo inteiro também tem. Sem uma permissão, o
+coletor diz uma vez no log qual falta e segue com o resto; sem o metrics-server, os fatos
+saem sem o uso.
+
+**Os logs dos pods.** Com `kubernetes.logs.N.*`, o coletor acompanha o log dos contêineres dos
+pods de um namespace, e cada linha com uma das palavras vira um evento na fonte `kubernetes`
+(`namespace`, `pod`, `owner`, `container`, `line`, `match`, e o instante da linha em `ts`):
+
+```
+kubernetes.logs.1.namespace = pagamentos
+kubernetes.logs.1.selector = app=checkout     # um seletor de rótulos, como o do kubectl
+kubernetes.logs.1.container = app             # sem ele, cada contêiner do pod
+kubernetes.logs.1.match = error, fatal, panic
+kubernetes.logs.1.exclude = healthz
+```
+
+Um fio por contêiner, até 20 ao mesmo tempo, cada um numa conexão aberta (`follow=true`). A
+lista de pods é refeita a cada ciclo: os fios começam com os pods novos e param com os que se
+foram. Quando a conexão cai, o fio retoma do instante da última linha lida e descarta o que
+já tinha lido; esse instante fica em disco (`kubernetes-logs.marks`), e um coletor que
+reinicia retoma de onde parou.
+
+**Instalar.** [`packaging/kubernetes/vigia-coletor.yaml`](packaging/kubernetes/vigia-coletor.yaml)
+traz tudo: o namespace `vigia`, a conta de serviço, o papel de só leitura e a ligação dele, o
+Secret da chave do coletor, o arquivo da máquina num ConfigMap e o Deployment (uma réplica,
+sem root, com a raiz só de leitura, 20m/32Mi pedidos e 200m/128Mi de teto). Troque o endereço
+do vigia e a chave, e:
+
+```sh
+kubectl apply -f packaging/kubernetes/vigia-coletor.yaml
+kubectl -n vigia logs deploy/vigia-coletor
+```
+
+O que cada permissão do papel é para (o `watch` não é usado hoje: o coletor lista a cada ciclo):
+
+| Recurso | Verbos | Para |
+|---|---|---|
+| `nodes` | get, list, watch | `k8s.node` |
+| `pods` | get, list, watch | `k8s.pod`, e achar os pods cujo log se acompanha |
+| `pods/log` | get | acompanhar o log dos pods pedidos |
+| `events` | get, list, watch | `k8s.event` |
+| `namespaces` | get, list, watch | ainda não usada: pedida para ver os namespaces sem mudar o papel depois |
+| `deployments`, `statefulsets`, `daemonsets` (apps) | get, list, watch | `k8s.workload` |
+| `replicasets` (apps) | get, list, watch | o Deployment dono de cada pod |
+| `nodes`, `pods` (metrics.k8s.io) | get, list | o uso de CPU e memória |
+
+A fila fica num `emptyDir`: some com o pod. Para não perder o que está na fila quando o pod é
+recriado, troque-o por um volume persistente.
 
 ## Instalar
 

@@ -1,0 +1,144 @@
+# O vigia-coletor dentro de um cluster Kubernetes: lê o cluster (só leitura) e envia ao vigia
+# os fatos dos nós, pods, cargas e avisos, e as linhas de log dos pods pedidos.
+#
+#   1. troque o endereço do vigia e o nome do coletor no ConfigMap;
+#   2. ponha a chave do coletor no Secret (a da tela do coletor, no vigia);
+#   3. kubectl apply -f vigia-coletor.yaml
+#
+# A imagem: troque `latest` pela versão em uso (a primeira com `kubernetes.*` vem depois da 0.8.1).
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: vigia
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: vigia-coletor
+  namespace: vigia
+---
+# Só leitura. Cada permissão, para quê:
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: vigia-coletor
+rules:
+  # nós (k8s.node), pods (k8s.pod e a lista dos pods cujo log se acompanha), avisos (k8s.event)
+  # e namespaces (ainda não usada); pods/log, para acompanhar o log dos pods pedidos. O `watch`
+  # não é usado hoje: o coletor lista a cada ciclo.
+  - apiGroups: [""]
+    resources: ["nodes", "pods", "pods/log", "events", "namespaces"]
+    verbs: ["get", "list", "watch"]
+  # as cargas (k8s.workload); os ReplicaSets, para dizer o Deployment dono de cada pod.
+  - apiGroups: ["apps"]
+    resources: ["deployments", "statefulsets", "daemonsets", "replicasets"]
+    verbs: ["get", "list", "watch"]
+  # o uso de CPU e memória, do metrics-server; sem ele, os fatos saem sem o uso.
+  - apiGroups: ["metrics.k8s.io"]
+    resources: ["nodes", "pods"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: vigia-coletor
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: vigia-coletor
+subjects:
+  - kind: ServiceAccount
+    name: vigia-coletor
+    namespace: vigia
+---
+# A chave do coletor no vigia. Troque o valor, ou crie o Secret à parte:
+#   kubectl -n vigia create secret generic vigia-coletor-key --from-literal=key=<chave>
+apiVersion: v1
+kind: Secret
+metadata:
+  name: vigia-coletor-key
+  namespace: vigia
+type: Opaque
+stringData:
+  key: TROQUE-PELA-CHAVE-DO-COLETOR
+---
+# O arquivo da máquina: o resto (os namespaces, os logs a acompanhar) vem da tela do coletor.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: vigia-coletor
+  namespace: vigia
+data:
+  vigia-coletor.conf: |
+    vigia = https://vigia.example.com/api
+    name = k8s-prd
+    dir = /var/lib/vigia-coletor
+    collector.key_file = /etc/vigia/key
+    kubernetes.every = 60
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vigia-coletor
+  namespace: vigia
+  labels:
+    app: vigia-coletor
+spec:
+  replicas: 1
+  # Um só de cada vez: dois coletores mandariam cada fato duas vezes.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: vigia-coletor
+  template:
+    metadata:
+      labels:
+        app: vigia-coletor
+    spec:
+      serviceAccountName: vigia-coletor
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: vigia-coletor
+          image: ghcr.io/andremarcelonunes/vigia-coletor:latest
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 20m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          volumeMounts:
+            - name: config
+              mountPath: /etc/vigia-coletor.conf
+              subPath: vigia-coletor.conf
+              readOnly: true
+            - name: key
+              mountPath: /etc/vigia
+              readOnly: true
+            - name: state
+              mountPath: /var/lib/vigia-coletor
+      volumes:
+        - name: config
+          configMap:
+            name: vigia-coletor
+        - name: key
+          secret:
+            secretName: vigia-coletor-key
+            defaultMode: 0440
+        # A fila em disco e as marcas dos logs. Num emptyDir, somem com o pod: troque por um
+        # PersistentVolumeClaim para não perder o que estava na fila quando o pod é recriado.
+        - name: state
+          emptyDir:
+            sizeLimit: 512Mi

@@ -816,6 +816,42 @@ pub fn start(config: &Config, sink: Arc<dyn Sink>, log: Arc<dyn Fn(&str) + Send 
                   move |stop, emit| monitor.cycle(&discovery, stop, emit))?;
     }
 
+    // Um cluster Kubernetes, visto de dentro: os fatos dele a cada ciclo, e as linhas de log
+    // dos pods pedidos, cada log com a sua fila e a sua fonte.
+    if let Some(k) = config.kubernetes.clone() {
+        if k.every > 0 {
+            let spool = Spool::open(&config.dir.join("kubernetes"), config.queue_bytes)?;
+            let mut monitor = crate::kubernetes::Monitor::new(k.every, shared.log.clone());
+            let (input, every, cluster) = (k.input.clone(), k.every, k.clone());
+            telemetry(&mut running, &sink, &shared, input, spool, "vigia-kubernetes", every,
+                      move |stop, emit| monitor.cycle(&cluster, stop, emit))?;
+        }
+        if !k.logs.is_empty() {
+            let mut spools = Vec::new();
+            for logs in &k.logs {
+                let spool = Arc::new(Mutex::new(Spool::open(&config.dir.join(&logs.name), config.queue_bytes)?));
+                running.spools.push(spool.clone());
+                let (input, sink, shared) = (logs.input.clone(), sink.clone(), shared.clone());
+                let out = spool.clone();
+                running.threads.push(named("kubernetes-logs-out").spawn(move || deliver(input, out, sink, shared))?);
+                spools.push(spool);
+            }
+            let into = shared.clone();
+            let emit: crate::kubernetes::logs::Emit = Arc::new(move |n: usize, event: Option<String>| {
+                into.stats.received.fetch_add(1, Ordering::Relaxed);
+                match event {
+                    Some(event) => keep(&spools[n], &into, &event),
+                    None => {
+                        into.stats.filtered.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            });
+            let (name, state, stop, log) = (shared.name.clone(), config.dir.join("kubernetes-logs.marks"), shared.stop.clone(), shared.log.clone());
+            std::fs::create_dir_all(&config.dir)?;
+            running.threads.push(named("kubernetes-logs").spawn(move || crate::kubernetes::logs::run(k, name, state, stop, emit, log))?);
+        }
+    }
+
     // O sinal de vida não passa pela fila: um sinal de vida de ontem não diz nada de hoje.
     if let Some(input) = &config.heartbeat {
         let (input, sink, shared, every, spools) = (input.clone(), sink.clone(), shared.clone(), Duration::from_secs(config.heartbeat_secs), running.spools.clone());

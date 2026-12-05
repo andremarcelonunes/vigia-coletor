@@ -1141,3 +1141,87 @@ fn the_installed_program_hands_over_to_a_newer_signed_one_and_comes_back_from_on
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// Uma API do Kubernetes de mentira: as listas de um cluster pequeno, e o log de um contêiner,
+/// que devolve as mesmas linhas a cada conexão (o coletor tem de descartar as repetidas).
+fn kubernetes_api() -> (String, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+    let asked = seen.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let asked = asked.clone();
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stream);
+                let mut first = String::new();
+                let _ = reader.read_line(&mut first);
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                let target = first.split(' ').nth(1).unwrap_or("").to_string();
+                asked.lock().unwrap().push(target.clone());
+                let mut out: TcpStream = reader.into_inner();
+                let body = match target.split('?').next().unwrap_or("") {
+                    "/api/v1/nodes" => r#"{"items":[{"metadata":{"name":"worker-1"},"status":{"capacity":{"cpu":"2","memory":"4Gi"},"conditions":[{"type":"MemoryPressure","status":"True"},{"type":"DiskPressure","status":"False"},{"type":"Ready","status":"True"}],"nodeInfo":{"kubeletVersion":"v1.31.0"}}}]}"#,
+                    "/api/v1/pods" | "/api/v1/namespaces/shop/pods" => r#"{"items":[{"metadata":{"name":"web-5f6-abcde","namespace":"shop","creationTimestamp":"2026-12-05T09:00:00Z","labels":{"app":"web"},"ownerReferences":[{"kind":"ReplicaSet","name":"web-5f6","controller":true}]},
+                        "spec":{"nodeName":"worker-1","containers":[{"name":"web","resources":{"limits":{"memory":"64Mi"}}}]},
+                        "status":{"phase":"Running","conditions":[{"type":"Ready","status":"False"}],"containerStatuses":[{"name":"web","restartCount":4,"state":{"waiting":{"reason":"CrashLoopBackOff"}},"lastState":{"terminated":{"reason":"OOMKilled","finishedAt":"2026-12-05T09:58:00Z"}}}]}}]}"#,
+                    "/apis/apps/v1/replicasets" | "/apis/apps/v1/namespaces/shop/replicasets" => r#"{"items":[{"metadata":{"name":"web-5f6","namespace":"shop","ownerReferences":[{"kind":"Deployment","name":"web","controller":true}]}}]}"#,
+                    "/apis/apps/v1/deployments" => r#"{"items":[{"metadata":{"name":"web","namespace":"shop"},"spec":{"replicas":2},"status":{"replicas":2,"updatedReplicas":2,"readyReplicas":1,"availableReplicas":1}}]}"#,
+                    "/apis/apps/v1/statefulsets" | "/apis/apps/v1/daemonsets" => r#"{"items":[]}"#,
+                    "/api/v1/events" => r#"{"items":[{"metadata":{"uid":"e1","namespace":"shop"},"involvedObject":{"kind":"Pod","namespace":"shop","name":"web-5f6-abcde"},"reason":"BackOff","message":"Back-off restarting failed container","count":5,"type":"Warning","lastTimestamp":"2099-01-01T00:00:00Z"}]}"#,
+                    "/api/v1/namespaces/shop/pods/web-5f6-abcde/log" => {
+                        let lines = "2026-12-05T10:00:00.5Z ERROR payment refused\n2026-12-05T10:00:01Z GET /healthz error\n2026-12-05T10:00:02Z all good\n";
+                        let _ = write!(out, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{lines}\r\n0\r\n\r\n", lines.len());
+                        return;
+                    }
+                    _ => {
+                        let _ = write!(out, "HTTP/1.1 404 X\r\nContent-Length: 2\r\nConnection: close\r\n\r\nno");
+                        return;
+                    }
+                };
+                let _ = write!(out, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            });
+        }
+    });
+    (url, seen)
+}
+
+#[test]
+fn a_kubernetes_cluster_becomes_facts_and_its_pods_logs_become_events() {
+    use vigia_coletor::config::{Kubernetes, PodLogs};
+    let (url, vigia) = vigia();
+    let (api, asked) = kubernetes_api();
+    let dir = temp("kubernetes");
+    let mut cfg = Config::bare(&url, &dir);
+    cfg.name = "k8s-prd".into();
+    let input = |source: &str, key: &str| Input { udp: None, tcp: None, source: source.into(), key: key.into() };
+    cfg.kubernetes = Some(Kubernetes { every: 60, api, token_file: None, ca_file: None, namespaces: vec![], cluster: "prd".into(), input: input("observacao", "vgk_obs"),
+        logs: vec![PodLogs { name: "kubernetes-logs-1".into(), namespace: "shop".into(), selector: "app=web".into(), container: None, matches: vec!["error".into()], excludes: vec!["healthz".into()], severity: "err".into(), input: input("kubernetes", "vgk_k8s") }] });
+    let running = run::start(&cfg, http(&url), Arc::new(|_: &str| {})).unwrap();
+    eventually("the facts of the cluster", || lines(&vigia, "/in/observacao").len() == 4);
+    let facts = lines(&vigia, "/in/observacao");
+    let fact = |kind: &str| facts.iter().find(|f| f.contains(&format!(r#""type":"{kind}""#))).unwrap_or_else(|| panic!("no {kind} in {facts:?}")).clone();
+    assert!(fact("k8s.node").contains(r#""resource_id":"k8s:prd:node:worker-1""#) && fact("k8s.node").contains(r#""cluster":"prd","status":"warning","name":"worker-1","ready":true,"conditions":{"MemoryPressure":true,"DiskPressure":false}"#), "{}", fact("k8s.node"));
+    let pod = fact("k8s.pod");
+    assert!(pod.contains(r#""kind":"exec","collector":"k8s-prd","command":"vigia-kubernetes""#) && pod.contains(r#""data":{"type":"k8s.pod","#), "{pod}");
+    assert!(pod.contains(r#""owner":"Deployment/web","node":"worker-1","phase":"Running","ready":false,"restarts":4,"waiting_reason":"CrashLoopBackOff","last_terminated_reason":"OOMKilled","last_terminated_at":"2026-12-05T09:58:00Z""#), "{pod}");
+    assert!(fact("k8s.workload").contains(r#""desired":2,"ready":1,"available":1,"updated":2,"unavailable":1,"paused":false"#));
+    assert!(fact("k8s.event").contains(r#""involved":"Pod/web-5f6-abcde","reason":"BackOff""#));
+    assert_eq!(vigia.lock().unwrap().got.iter().find(|(p, _, _)| p == "/in/observacao").unwrap().1, "Bearer vgk_obs");
+    // O log: a linha com a palavra vai, a de /healthz e a que não diz nada ficam; e o log que
+    // cai e volta com as mesmas linhas não as repete.
+    eventually("the log was asked again from where it stopped", || asked.lock().unwrap().iter().any(|p| p.contains("/log?") && p.contains("sinceTime=2026-12-05T10%3A00%3A02Z")));
+    eventually("the log line", || lines(&vigia, "/in/kubernetes").len() == 1);
+    std::thread::sleep(Duration::from_millis(1500));
+    let got = lines(&vigia, "/in/kubernetes");
+    assert_eq!(got, [r#"{"kind":"kubernetes","collector":"k8s-prd","cluster":"prd","namespace":"shop","pod":"web-5f6-abcde","owner":{"kind":"Deployment","name":"web"},"container":"web","severity":"err","match":"error","line":"ERROR payment refused","ts":"2026-12-05T10:00:00.5Z"}"#]);
+    assert_eq!(vigia.lock().unwrap().got.iter().find(|(p, _, _)| p == "/in/kubernetes").unwrap().1, "Bearer vgk_k8s");
+    assert!(asked.lock().unwrap().iter().any(|p| p == "/api/v1/namespaces/shop/pods?labelSelector=app%3Dweb&limit=250"));
+    running.stop();
+    std::fs::remove_dir_all(dir).unwrap();
+}

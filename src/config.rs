@@ -89,7 +89,48 @@ pub struct Config {
     /// A chave pública que confere um programa novo, quando a máquina põe outra no lugar da
     /// compilada (`collector.update_key_file`): para um laboratório, ou quem lança o próprio coletor.
     pub update_key: Option<[u8; 32]>,
+    /// Um cluster Kubernetes visto de dentro (`kubernetes.*`): os nós, os pods, as cargas e os
+    /// avisos, e as linhas de log dos pods pedidos.
+    pub kubernetes: Option<Kubernetes>,
 }
+
+/// O cluster Kubernetes que o coletor observa, e como chega à API dele.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Kubernetes {
+    /// De quantos em quantos segundos saem os fatos; 0 os desliga (as linhas de log seguem).
+    pub every: u64,
+    /// A API: `https://kubernetes.default.svc` de dentro do cluster, ou a dada.
+    pub api: String,
+    /// O token da conta de serviço, relido a cada pedido (o kubelet o troca), e as
+    /// autoridades que assinam o certificado da API.
+    pub token_file: Option<PathBuf>,
+    pub ca_file: Option<PathBuf>,
+    /// Os namespaces observados; vazio, todos.
+    pub namespaces: Vec<String>,
+    /// O nome do cluster no `resource_id` (`k8s:<cluster>:...`).
+    pub cluster: String,
+    pub input: Input,
+    pub logs: Vec<PodLogs>,
+}
+
+/// As linhas de log de pods (`kubernetes.logs.N.*`): de um namespace, pelos rótulos.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PodLogs {
+    /// O nome na fila em disco: `kubernetes-logs-1`.
+    pub name: String,
+    pub namespace: String,
+    /// Um seletor de rótulos, como o do kubectl (`app=web,tier!=cache`); vazio, todos os pods.
+    pub selector: String,
+    /// Só este contêiner de cada pod; sem ele, cada contêiner do pod.
+    pub container: Option<String>,
+    pub matches: Vec<String>,
+    pub excludes: Vec<String>,
+    pub severity: String,
+    pub input: Input,
+}
+
+/// Onde a conta de serviço de um pod encontra o token e as autoridades da API.
+pub const SERVICE_ACCOUNT: &str = "/var/run/secrets/kubernetes.io/serviceaccount";
 
 /// O certificado e a chave do coletor, como estão nos arquivos PEM.
 #[derive(Clone, PartialEq, Eq)]
@@ -170,6 +211,7 @@ impl Config {
             tls: None,
             remote: None,
             update_key: None,
+            kubernetes: None,
         }
     }
 }
@@ -336,6 +378,7 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
             "host_inventory.every", "host_inventory.source", "host_inventory.key", "host_inventory.key_file",
             "discovery.network", "discovery.every", "discovery.source", "discovery.key", "discovery.key_file", "discovery.snmp", "discovery.snmp_community", "discovery.ports",
             "discovery.printers", "host_printers", "host_usb",
+            "kubernetes.every", "kubernetes.api", "kubernetes.token_file", "kubernetes.ca_file", "kubernetes.namespaces", "kubernetes.cluster", "kubernetes.source", "kubernetes.key", "kubernetes.key_file",
         ];
         // Os arquivos são numerados: file.1.path, file.1.match, file.1.severity.
         let numbered = key.strip_prefix("file.").and_then(|r| r.split_once('.')).is_some_and(|(n, f)| n.parse::<u32>().is_ok() && matches!(f, "path" | "match" | "exclude" | "severity"));
@@ -346,7 +389,9 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
         let poll = key.strip_prefix("snmp_poll.").and_then(|r| r.split_once('.')).is_some_and(|(n, f)| n.parse::<u32>().is_ok() && matches!(f, "target" | "community" | "credentials_file" | "every" | "source" | "key" | "key_file" | "names" | "wan"));
         // E as impressoras: printer_poll.1.target, .community, .every, .source, .key, .key_file.
         let printer = key.strip_prefix("printer_poll.").and_then(|r| r.split_once('.')).is_some_and(|(n, f)| n.parse::<u32>().is_ok() && matches!(f, "target" | "community" | "every" | "source" | "key" | "key_file"));
-        if !KNOWN.contains(&key) && !numbered && !user && !exec && !poll && !printer {
+        // E as linhas de log de pods: kubernetes.logs.1.namespace, .selector, .container, .match, .exclude, .severity, .source, .key, .key_file.
+        let pod_logs = key.strip_prefix("kubernetes.logs.").and_then(|r| r.split_once('.')).is_some_and(|(n, f)| n.parse::<u32>().is_ok() && matches!(f, "namespace" | "selector" | "container" | "match" | "exclude" | "severity" | "source" | "key" | "key_file"));
+        if !KNOWN.contains(&key) && !numbered && !user && !exec && !poll && !printer && !pod_logs {
             return Err(Invalid(format!("line {}: `{key}` is not a setting of the collector", n + 1)));
         }
         if seen.insert(key.to_string(), value.to_string()).is_some() {
@@ -721,7 +766,72 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
         Some(Discovery { network, prefix, every: number("discovery.every", 300, 120, 3600)?,
                          input: telemetry_input("discovery")?, snmp, ports, printers: yes("discovery.printers")? })
     } else { None };
-    if syslog.is_none() && snmp.is_none() && email.is_none() && file.is_none() && execs.is_empty()
+    let kubernetes = if seen.keys().any(|key| key.starts_with("kubernetes.")) {
+        // Um nome do Kubernetes: letras minúsculas, dígitos e '-', até 63 (o de um namespace).
+        let dns_label = |s: &str| !s.is_empty() && s.len() <= 63 && s.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+        let every = number("kubernetes.every", 60, 0, 3600)?;
+        if every != 0 && every < 15 {
+            return Err(Invalid(format!("`kubernetes.every`: {every} is not 0 (off) or a number between 15 and 3600")));
+        }
+        let told = get("kubernetes.api");
+        let api = told.clone().unwrap_or_else(|| "https://kubernetes.default.svc".into()).trim_end_matches('/').to_string();
+        if !(api.starts_with("https://") || api.starts_with("http://")) || api.contains(' ') {
+            return Err(Invalid(format!("`kubernetes.api`: {api:?} is an address starting with https://")));
+        }
+        // De dentro do cluster, o token e as autoridades são os da conta de serviço do pod; de
+        // fora, os arquivos dados (um `kubectl proxy` em http://127.0.0.1:8001 não pede nenhum).
+        let inside = |file: &str| told.is_none().then(|| PathBuf::from(format!("{SERVICE_ACCOUNT}/{file}")));
+        let token_file = get("kubernetes.token_file").map(PathBuf::from).or_else(|| inside("token"));
+        let ca_file = get("kubernetes.ca_file").map(PathBuf::from).or_else(|| inside("ca.crt"));
+        // Os arquivos ditos são conferidos já; os da conta de serviço só existem dentro do pod.
+        if let Some(path) = get("kubernetes.token_file") {
+            read(&path).filter(|t| !t.trim().is_empty()).ok_or_else(|| Invalid(format!("`kubernetes.token_file`: {path} could not be read, or is empty")))?;
+        }
+        if let Some(path) = get("kubernetes.ca_file") {
+            let pem = read(&path).ok_or_else(|| Invalid(format!("`kubernetes.ca_file`: {path} could not be read")))?;
+            crate::sink::certificates(&pem).map_err(|e| Invalid(format!("`kubernetes.ca_file`: {e}")))?;
+        }
+        let namespaces = word_list(get("kubernetes.namespaces"));
+        if let Some(bad) = namespaces.iter().find(|n| !dns_label(n)) {
+            return Err(Invalid(format!("`kubernetes.namespaces`: {bad:?} is not the name of a namespace")));
+        }
+        let cluster = get("kubernetes.cluster").unwrap_or_else(|| "kubernetes".into());
+        if cluster.len() > 64 || !cluster.chars().all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c)) {
+            return Err(Invalid(format!("`kubernetes.cluster`: {cluster:?} is not a name: letters, digits, '_', '-' or '.', up to 64")));
+        }
+        let mut logs = Vec::new();
+        let mut numbers: Vec<u32> = seen.keys().filter_map(|k| k.strip_prefix("kubernetes.logs.")?.split_once('.')?.0.parse().ok()).collect();
+        numbers.sort_unstable();
+        numbers.dedup();
+        for n in numbers {
+            let prefix = format!("kubernetes.logs.{n}");
+            let namespace = need(&format!("{prefix}.namespace"))?;
+            if !dns_label(&namespace) {
+                return Err(Invalid(format!("`{prefix}.namespace`: {namespace:?} is not the name of a namespace")));
+            }
+            let selector = get(&format!("{prefix}.selector")).unwrap_or_default();
+            if selector.len() > 1024 || selector.chars().any(char::is_control) {
+                return Err(Invalid(format!("`{prefix}.selector` is not a label selector")));
+            }
+            let container = get(&format!("{prefix}.container"));
+            if container.as_deref().is_some_and(|c| !dns_label(c)) {
+                return Err(Invalid(format!("`{prefix}.container` is not the name of a container")));
+            }
+            let severity = get(&format!("{prefix}.severity")).unwrap_or_else(|| "err".into());
+            let severity = SEVERITIES[severity_number(&severity).ok_or_else(|| Invalid(format!("`{prefix}.severity`: {severity:?} is not a severity")))? as usize].to_string();
+            let key = key_of(&prefix)?.ok_or_else(|| Invalid(format!("`{prefix}.key` is required: the key of the source in vigia")))?;
+            logs.push(PodLogs { name: format!("kubernetes-logs-{n}"), namespace, selector, container, matches: word_list(get(&format!("{prefix}.match"))),
+                                excludes: word_list(get(&format!("{prefix}.exclude"))), severity, input: Input { udp: None, tcp: None, source: source_of(&prefix, "kubernetes")?, key } });
+        }
+        if every == 0 && logs.is_empty() {
+            None
+        } else {
+            // Sem fatos, a fonte deles não precisa de chave: cada log tem a sua.
+            let input = if every == 0 { Input { udp: None, tcp: None, source: source_of("kubernetes", "observacao")?, key: key_of("kubernetes")?.unwrap_or_default() } } else { telemetry_input("kubernetes")? };
+            Some(Kubernetes { every, api, token_file, ca_file, namespaces, cluster, input, logs })
+        }
+    } else { None };
+    if syslog.is_none() && snmp.is_none() && email.is_none() && file.is_none() && execs.is_empty() && kubernetes.is_none()
         && winlog.is_none() && remote.is_none() && snmp_polls.is_empty() && printer_polls.is_empty() && host_metrics.is_none() && host_inventory.is_none() && discovery.is_none() {
         return Err(Invalid("nothing to listen to: configure an input or native telemetry".into()));
     }
@@ -770,6 +880,7 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
         tls,
         remote,
         update_key,
+        kubernetes,
     })
 }
 
@@ -814,6 +925,48 @@ mod tests {
         } else {
             assert!(with_host.is_err());
         }
+    }
+
+    #[test]
+    fn a_kubernetes_cluster_from_inside_or_from_outside() {
+        let read = |path: &str| match path {
+            "/token" => Some("eyJhbGciOi\n".to_string()),
+            "/ca.crt" => Some(include_str!("../tests/tls/cert.pem").to_string()),
+            "/empty" => Some(" ".to_string()),
+            _ => None,
+        };
+        let base = "vigia = https://v\ndir = /q\ncollector.key = own\n";
+        // De dentro: a API, o token e as autoridades da conta de serviço, a cada minuto.
+        let k = parse(&format!("{base}kubernetes.every = 60"), &read).unwrap().kubernetes.unwrap();
+        assert_eq!((k.every, k.api.as_str(), k.cluster.as_str(), k.input.source.as_str(), k.input.key.as_str()), (60, "https://kubernetes.default.svc", "kubernetes", "observacao", "own"));
+        assert_eq!(k.token_file, Some(PathBuf::from("/var/run/secrets/kubernetes.io/serviceaccount/token")));
+        assert_eq!(k.ca_file, Some(PathBuf::from("/var/run/secrets/kubernetes.io/serviceaccount/ca.crt")));
+        assert!(k.namespaces.is_empty() && k.logs.is_empty());
+        // De fora: a API dada e os arquivos dados; um kubectl proxy não pede nenhum.
+        let k = parse(&format!("{base}kubernetes.api = https://10.0.0.5:6443/\nkubernetes.token_file = /token\nkubernetes.ca_file = /ca.crt\nkubernetes.namespaces = shop, ops\nkubernetes.cluster = prd-sp\nkubernetes.source = k8s\nkubernetes.key = facts"), &read).unwrap().kubernetes.unwrap();
+        assert_eq!((k.api.as_str(), k.token_file, k.ca_file, k.namespaces.clone(), k.cluster.as_str(), k.input.source.as_str(), k.input.key.as_str()),
+                   ("https://10.0.0.5:6443", Some(PathBuf::from("/token")), Some(PathBuf::from("/ca.crt")), vec!["shop".to_string(), "ops".to_string()], "prd-sp", "k8s", "facts"));
+        let k = parse(&format!("{base}kubernetes.api = http://127.0.0.1:8001"), &read).unwrap().kubernetes.unwrap();
+        assert_eq!((k.token_file, k.ca_file), (None, None));
+        // Os logs: um namespace, os rótulos, as palavras; a fonte é kubernetes.
+        let k = parse(&format!("{base}kubernetes.logs.2.namespace = shop\nkubernetes.logs.2.selector = app=web,tier!=cache\nkubernetes.logs.2.container = web\nkubernetes.logs.2.match = error, fatal\nkubernetes.logs.2.exclude = healthz\nkubernetes.logs.1.namespace = ops\nkubernetes.logs.1.severity = warning\nkubernetes.logs.1.key = logs"), &read).unwrap().kubernetes.unwrap();
+        assert_eq!(k.every, 60, "the facts come with the logs");
+        let logs: Vec<_> = k.logs.iter().map(|l| (l.name.as_str(), l.namespace.as_str(), l.selector.as_str(), l.container.as_deref(), l.matches.clone(), l.excludes.clone(), l.severity.as_str(), l.input.source.as_str(), l.input.key.as_str())).collect();
+        assert_eq!(logs, [("kubernetes-logs-1", "ops", "", None, vec![], vec![], "warning", "kubernetes", "logs"),
+                          ("kubernetes-logs-2", "shop", "app=web,tier!=cache", Some("web"), vec!["error".to_string(), "fatal".to_string()], vec!["healthz".to_string()], "err", "kubernetes", "own")]);
+        // Sem fatos, os logs seguem; sem fatos nem logs, nada.
+        let k = parse(&format!("{base}kubernetes.every = 0\nkubernetes.logs.1.namespace = shop"), &read).unwrap().kubernetes.unwrap();
+        assert_eq!((k.every, k.logs.len()), (0, 1));
+        assert_eq!(parse(&format!("{base}kubernetes.every = 0"), &read).unwrap().kubernetes, None);
+        let alone = parse("vigia = https://v\ndir = /q\nkubernetes.every = 0\nkubernetes.logs.1.namespace = shop\nkubernetes.logs.1.key = l", &read).unwrap();
+        assert_eq!(alone.kubernetes.unwrap().logs[0].input.key, "l");
+        for bad in ["kubernetes.every = 5", "kubernetes.every = x", "kubernetes.api = k8s:6443", "kubernetes.token_file = /missing", "kubernetes.token_file = /empty", "kubernetes.ca_file = /token",
+                    "kubernetes.namespaces = Shop", "kubernetes.cluster = a b", "kubernetes.logs.1.selector = app=web", "kubernetes.logs.1.namespace = shop\nkubernetes.logs.1.severity = loud",
+                    "kubernetes.logs.1.namespace = shop\nkubernetes.logs.1.container = Web", "kubernetes.logs.x.namespace = shop", "kubernetes.color = red"] {
+            assert!(parse(&format!("{base}{bad}"), &read).is_err(), "{bad}");
+        }
+        // Sem a chave do coletor, a dos fatos é pedida.
+        assert!(parse("vigia = https://v\ndir = /q\nkubernetes.every = 60", &read).unwrap_err().0.contains("kubernetes.key"));
     }
 
     #[test]

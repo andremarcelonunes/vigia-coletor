@@ -30,3 +30,4 @@ pub mod chave_de_lancamento;
 pub mod tls;
 pub mod guard;
 pub mod winlog;
+mod kubernetes;

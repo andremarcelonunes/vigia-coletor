@@ -58,8 +58,9 @@ pub fn certificates(pem: &str) -> Result<Vec<Vec<u8>>, String> {
     Ok(out)
 }
 
+/// O cliente HTTP com as autoridades de `pem` além das públicas: também o da API do Kubernetes.
 #[cfg(feature = "tls")]
-fn with_authorities(builder: ureq::AgentBuilder, pem: &str) -> Result<ureq::AgentBuilder, String> {
+pub(crate) fn with_authorities(builder: ureq::AgentBuilder, pem: &str) -> Result<ureq::AgentBuilder, String> {
     use std::sync::Arc;
     // As públicas continuam valendo: o arquivo acrescenta, não substitui.
     let mut roots = rustls::RootCertStore::empty();
@@ -80,7 +81,7 @@ fn with_authorities(builder: ureq::AgentBuilder, pem: &str) -> Result<ureq::Agen
 }
 
 #[cfg(not(feature = "tls"))]
-fn with_authorities(_: ureq::AgentBuilder, pem: &str) -> Result<ureq::AgentBuilder, String> {
+pub(crate) fn with_authorities(_: ureq::AgentBuilder, pem: &str) -> Result<ureq::AgentBuilder, String> {
     certificates(pem)?;
     Err("this build has no TLS, so a file of certificate authorities has no use".into())
 }
