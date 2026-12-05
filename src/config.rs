@@ -203,6 +203,9 @@ pub struct Discovery {
     pub prefix: u8,
     pub every: u64,
     pub input: Input,
+    /// A comunidade do GET de SNMP feito a cada dispositivo achado (`discovery.snmp_community`,
+    /// `public` por omissão); nenhuma com `discovery.snmp = no`.
+    pub snmp: Option<String>,
 }
 
 impl Config {
@@ -305,7 +308,7 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
             "file.key", "file.key_file", "heartbeat.source", "heartbeat.key", "heartbeat.key_file", "heartbeat.every", "heartbeat.off", "collector.key", "collector.key_file", "collector.every", "collector.allow", "collector.update_key_file", "tls.cert_file", "tls.key_file", "syslog.tls", "tls.client_ca_file", "allow", "syslog.allow", "snmp.allow", "email.allow", "syslog.max_per_second", "snmp.max_per_second", "syslog.drop", "winlog.channels", "winlog.max_level", "winlog.source", "winlog.key", "winlog.key_file",
             "site",
             "host_metrics.every", "host_metrics.source", "host_metrics.key", "host_metrics.key_file",
-            "discovery.network", "discovery.every", "discovery.source", "discovery.key", "discovery.key_file",
+            "discovery.network", "discovery.every", "discovery.source", "discovery.key", "discovery.key_file", "discovery.snmp", "discovery.snmp_community",
         ];
         // Os arquivos são numerados: file.1.path, file.1.match, file.1.severity.
         let numbered = key.strip_prefix("file.").and_then(|r| r.split_once('.')).is_some_and(|(n, f)| n.parse::<u32>().is_ok() && matches!(f, "path" | "match" | "exclude" | "severity"));
@@ -618,8 +621,17 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
         if u32::from(network).trailing_zeros() < 32 - u32::from(prefix) {
             return Err(invalid());
         }
+        let community = get("discovery.snmp_community").unwrap_or_else(|| "public".into());
+        if community.len() > 255 || community.chars().any(|c| c.is_control() || c == '"') {
+            return Err(Invalid("`discovery.snmp_community` is not a community string".into()));
+        }
+        let snmp = match get("discovery.snmp").as_deref() {
+            None | Some("yes") => Some(community),
+            Some("no") => None,
+            Some(other) => return Err(Invalid(format!("`discovery.snmp`: {other:?} is not yes or no"))),
+        };
         Some(Discovery { network, prefix, every: number("discovery.every", 300, 120, 3600)?,
-                         input: telemetry_input("discovery")? })
+                         input: telemetry_input("discovery")?, snmp })
     } else { None };
     if syslog.is_none() && snmp.is_none() && email.is_none() && file.is_none() && execs.is_empty()
         && winlog.is_none() && remote.is_none() && snmp_polls.is_empty() && host_metrics.is_none() && discovery.is_none() {
@@ -723,6 +735,28 @@ mod tests {
             assert!(parse(&format!("{base}discovery.network = {network}"), &read).is_err());
         }
         assert!(parse(&format!("{base}discovery.network = 192.168.0.0/24\ndiscovery.every = 5"), &read).is_err());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn discovery_asks_by_snmp_with_public_unless_told_otherwise() {
+        let read = |_: &str| Some("source-key".into());
+        let base = "vigia = https://v\ndir = /q\ndiscovery.key_file = /source\ndiscovery.network = 192.168.0.0/24\n";
+        let snmp = |more: &str| parse(&format!("{base}{more}"), &read).map(|c| c.discovery.unwrap().snmp);
+        assert_eq!(snmp("").unwrap().as_deref(), Some("public"));
+        assert_eq!(snmp("discovery.snmp = yes").unwrap().as_deref(), Some("public"));
+        assert_eq!(snmp("discovery.snmp_community = filial").unwrap().as_deref(), Some("filial"));
+        assert_eq!(snmp("discovery.snmp = no\ndiscovery.snmp_community = filial").unwrap(), None);
+        for bad in ["discovery.snmp = talvez", "discovery.snmp_community = a\"b"] {
+            assert!(snmp(bad).is_err(), "{bad}");
+        }
+        // Dito de longe, como as outras chaves de discovery.*, sem pedir nada à máquina.
+        let remote = Remote { key: "k".into(), every: 30, allow_file: false, allow_exec: false, allow_update: false };
+        assert_eq!(crate::manage::refusal("discovery.snmp = no\ndiscovery.snmp_community = filial", &remote), None);
+        let local = "vigia = https://v\ndir = /q\ncollector.key = own\n";
+        let told = "discovery.network = 192.168.0.0/24\ndiscovery.snmp = yes\ndiscovery.snmp_community = filial\n";
+        let config = parse(&crate::manage::effective(local, told), &read).unwrap();
+        assert_eq!(config.discovery.unwrap().snmp.as_deref(), Some("filial"));
     }
 
     #[test]

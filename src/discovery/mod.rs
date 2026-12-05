@@ -1,6 +1,7 @@
 mod ipp;
 mod mdns;
 mod platform;
+mod snmp;
 
 use crate::config::Discovery;
 use crate::event::rfc3339;
@@ -105,6 +106,8 @@ struct Device {
     gateway: bool,
     ssdp_seen: bool,
     ipp_path: Option<String>,
+    /// O que respondeu ao GET de SNMP, se respondeu.
+    snmp: Option<snmp::Answer>,
 }
 
 impl Device {
@@ -121,6 +124,13 @@ impl Device {
         if service.kind == "_ipp._tcp" && service.port == 631 && self.ipp_path.is_none() {
             self.ipp_path = service.resource.as_deref().and_then(ipp::resource_path);
         }
+    }
+
+    /// O nome pelo qual uma pessoa conhece o dispositivo: o que ele anuncia, o sysName que
+    /// diz por SNMP, ou o endereço.
+    fn friendly(&self, address: Ipv4Addr) -> String {
+        self.name.clone().or_else(|| self.hostname.as_ref().map(|h| h.trim_end_matches(".local").to_string()))
+            .or_else(|| self.snmp.as_ref().and_then(|answer| answer.sysname.clone())).unwrap_or_else(|| address.to_string())
     }
 
     fn identity(&self, address: Ipv4Addr) -> (String, &'static str) {
@@ -224,6 +234,25 @@ impl Monitor {
                 device.ssdp_seen = true;
             }
         }
+        // Depois de ARP, mDNS e SSDP, um GET de SNMP a cada um: o gateway primeiro, os demais
+        // na ordem dos endereços, com poucas perguntas no ar e um prazo para o todo.
+        let mut snmp_probes = 0;
+        let snmp_status = match &config.snmp {
+            Some(community) => {
+                let targets: Vec<_> = devices.iter().filter(|(_, d)| d.gateway).chain(devices.iter().filter(|(_, d)| !d.gateway))
+                    .map(|(ip, _)| SocketAddrV4::new(*ip, 161)).collect();
+                snmp_probes = targets.len();
+                for (target, answer) in snmp::probe(&targets, community, snmp::TIMEOUT, snmp::BUDGET, stop) {
+                    if let Some(device) = devices.get_mut(target.ip()) {
+                        device.snmp = Some(answer);
+                    }
+                }
+                "ok"
+            }
+            None => "off",
+        };
+        if stop.load(Ordering::Relaxed) { return }
+        let snmp_answers = devices.values().filter(|d| d.snmp.is_some()).count();
         let mut ipp_count = 0;
         for (ip, device) in &devices {
             if stop.load(Ordering::Relaxed) { return }
@@ -235,8 +264,8 @@ impl Monitor {
             if device.mac.is_some() { evidence.push("neighbor_cache") }
             if !device.services.is_empty() { evidence.push("mdns") }
             if device.ssdp_seen { evidence.push("ssdp") }
-            // O nome pelo qual uma pessoa conhece o dispositivo: o que ele anuncia, ou o endereço.
-            let friendly = device.name.clone().or_else(|| device.hostname.as_ref().map(|h| h.trim_end_matches(".local").to_string())).unwrap_or_else(|| ip.to_string());
+            let friendly = device.friendly(*ip);
+            if device.snmp.is_some() { evidence.push("snmp") }
             let printer = device.ipp_path.as_deref().filter(|_| ipp_count < MAX_IPP).map(|path| {
                 ipp_count += 1;
                 ipp::query(&self.ipp, *ip, path)
@@ -266,6 +295,9 @@ impl Monitor {
                 }
                 emit(event.finish());
             }
+            // O modelo dito por SNMP só vale para quem não tinha outro, nem pelo mDNS nem pelo IPP.
+            let snmp_model = device.snmp.as_ref().and_then(snmp::Answer::model);
+            let model = model.or(snmp_model.as_deref());
             let mut payload = Object::new();
             payload.str("ip", &ip.to_string()).opt("mac", device.mac.map(mac_text).as_deref())
                 .opt("hostname", device.hostname.as_deref()).opt("name", device.name.as_deref())
@@ -273,11 +305,14 @@ impl Monitor {
                 .str("classification_confidence", confidence)
                 .raw("services", &array(device.services.iter().map(String::as_str)))
                 .raw("ssdp", &array(device.ssdp.iter().map(String::as_str))).raw("evidence", &array(evidence));
+            if let (Some(answer), Some(community)) = (&device.snmp, &config.snmp) {
+                payload.raw("snmp", &answer.details(community));
+            }
             if category == "printer" {
                 let mut capabilities = Object::new();
                 capabilities.raw("ipp", if printer.as_ref().is_some_and(|status| status.status == "ok") { "true" } else { "null" })
                     .raw("printer_status", if printer.as_ref().is_some_and(|status| status.state_supported) { "true" } else { "null" })
-                    .raw("snmp", "null").raw("ink_level", "null");
+                    .raw("snmp", if device.snmp.is_some() { "true" } else { "null" }).raw("ink_level", "null");
                 payload.raw("capabilities", &capabilities.finish());
             }
             let mut event = fact("device.observed", &id);
@@ -286,9 +321,10 @@ impl Monitor {
             emit(event.finish());
         }
         let mut methods = Object::new();
-        methods.str("neighbors", arp_status).str("mdns", mdns_status).str("ssdp", ssdp_status);
+        methods.str("neighbors", arp_status).str("mdns", mdns_status).str("ssdp", ssdp_status).str("snmp", snmp_status);
         status.str("status", "completed").str("coverage", "partial_observed_lan").uint("devices", devices.len() as u64)
-            .uint("ipp_probes", ipp_count as u64).uint("limit", MAX_DEVICES as u64).raw("methods", &methods.finish());
+            .uint("ipp_probes", ipp_count as u64)
+            .uint("snmp_probes", snmp_probes as u64).uint("snmp_answers", snmp_answers as u64).uint("limit", MAX_DEVICES as u64).raw("methods", &methods.finish());
         emit(status.finish());
     }
 }
@@ -305,5 +341,22 @@ mod tests {
         for address in ["192.168.5.0", "192.168.5.7", "192.168.5.255", "192.168.6.8", "8.8.8.8"] {
             assert!(!scope.includes(address.parse().unwrap()), "{address}");
         }
+    }
+
+    #[test]
+    fn what_a_device_says_by_snmp_names_it_only_when_nothing_better_did() {
+        let (address, agent) = snmp::tests::agent("Cisco IOS Software, C1111\nTechnical Support", "borda-matriz");
+        let mut answers = snmp::probe(&[address], "public", snmp::TIMEOUT, snmp::BUDGET, &AtomicBool::new(false));
+        agent.join().unwrap();
+        let answer = answers.remove(&address).unwrap();
+        let ip = Ipv4Addr::new(192, 168, 0, 1);
+        let mut silent = Device::default();
+        assert_eq!(silent.friendly(ip), "192.168.0.1");
+        silent.snmp = Some(answer.clone());
+        assert_eq!(silent.friendly(ip), "borda-matriz");
+        assert_eq!(answer.model().as_deref(), Some("Cisco IOS Software, C1111"));
+        assert_eq!(answer.details("public"), r#"{"community":"public","sysdescr":"Cisco IOS Software, C1111\nTechnical Support","sysname":"borda-matriz"}"#);
+        let announced = Device { hostname: Some("roteador.local".into()), snmp: Some(answer), ..Device::default() };
+        assert_eq!(announced.friendly(ip), "roteador");
     }
 }

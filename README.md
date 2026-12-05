@@ -74,6 +74,14 @@ tela do coletor e vai para a fonte `observacao` do vigia, só para as regras.
   vizinhos, mDNS/DNS-SD, SSDP), classificados pelo que anunciam, e o estado das impressoras
   por IPP (`Get-Printer-Attributes`, só leitura). Só redes privadas; só a rede em que a
   máquina está. Linux e macOS.
+  A cada ciclo, depois de vizinhos, mDNS e SSDP, cada dispositivo achado (e o gateway da rota
+  padrão) recebe um único GET SNMP v2c de `sysDescr.0` e `sysName.0` na porta 161, com 1 s de
+  espera, sem repetir, 16 no ar e no máximo 5 s no todo. Quem responde ganha
+  `details.snmp = {"community", "sysdescr", "sysname"}` (textos até 200 caracteres), o nome
+  pelo sysName quando não anunciava outro e o modelo pela primeira linha do sysDescr quando
+  não tinha; quem não responde não ganha nada. `discovery.snmp = no` desliga a pergunta;
+  `discovery.snmp_community` troca a comunidade (`public` por omissão). Ambas se dizem de longe,
+  como as outras `discovery.*`.
 - `site = loja-12`: o lugar onde o coletor está, carimbado em cada evento que sai.
 
 Cada fato diz `type`, `resource_id`, `observed_at`, `ttl_seconds` e `status`, e vai pela mesma
