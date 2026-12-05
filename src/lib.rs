@@ -13,7 +13,7 @@ pub mod snmp;
 mod snmp_poll;
 mod host_metrics;
 mod host_inventory;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod discovery;
 pub mod spool;
 pub mod syslog;

@@ -634,8 +634,8 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
         (every != 0).then_some(HostInventory { every, input: Input { udp: None, tcp: None, source, key } })
     } else { None };
     let discovery = if seen.keys().any(|key| key.starts_with("discovery.")) {
-        if !cfg!(any(target_os = "linux", target_os = "macos")) {
-            return Err(Invalid("`discovery` is available on Linux and macOS".into()));
+        if !cfg!(any(target_os = "linux", target_os = "macos", windows)) {
+            return Err(Invalid("`discovery` is available on Linux, macOS and Windows".into()));
         }
         let cidr = need("discovery.network")?;
         let invalid = || Invalid("`discovery.network` must be an authorized private IPv4 CIDR".into());
@@ -792,7 +792,18 @@ mod tests {
         assert!(parse("vigia = https://v\ndir = /q\nhost_inventory.every = 3600", &read).is_err(), "a key is required");
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn discovery_is_accepted_on_windows_as_on_linux_and_macos() {
+        let read = |_: &str| Some("source-key".into());
+        let parsed = parse("vigia = https://v\ndir = /q\ndiscovery.key_file = /source\ndiscovery.network = 192.168.0.0/24\n", &read);
+        let native = cfg!(any(target_os = "linux", target_os = "macos", windows));
+        assert_eq!(parsed.is_ok(), native, "{:?}", parsed.err());
+        if cfg!(windows) {
+            assert_eq!(parsed.unwrap().discovery.unwrap().prefix, 24);
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[test]
     fn native_discovery_requires_an_authorized_cidr_and_a_key() {
         let read = |_: &str| Some("source-key".into());
@@ -805,7 +816,7 @@ mod tests {
         assert!(parse(&format!("{base}discovery.network = 192.168.0.0/24\ndiscovery.every = 5"), &read).is_err());
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[test]
     fn discovery_asks_by_snmp_with_public_unless_told_otherwise() {
         let read = |_: &str| Some("source-key".into());
@@ -827,7 +838,7 @@ mod tests {
         assert_eq!(config.discovery.unwrap().snmp.as_deref(), Some("filial"));
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[test]
     fn discovery_knocks_on_the_ports_unless_told_not_to() {
         let read = |_: &str| Some("source-key".into());

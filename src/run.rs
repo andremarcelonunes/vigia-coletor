@@ -774,7 +774,7 @@ pub fn start(config: &Config, sink: Arc<dyn Sink>, log: Arc<dyn Fn(&str) + Send 
                   move |_, emit| emit(crate::host_inventory::inventory(every, &saved, SystemTime::now())))?;
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     if let Some(discovery) = config.discovery.clone() {
         let spool = Spool::open(&config.dir.join("discovery"), config.queue_bytes)?;
         let mut monitor = crate::discovery::Monitor::new();

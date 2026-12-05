@@ -1,10 +1,15 @@
+#[cfg(unix)]
 use super::Scope;
+#[cfg(unix)]
 use crate::config::Discovery;
+#[cfg(unix)]
 use std::ffi::CStr;
 use std::io;
 use std::net::Ipv4Addr;
+#[cfg(unix)]
 use std::ptr;
 
+#[cfg(unix)]
 pub(super) fn scope(config: &Discovery) -> Result<Scope, &'static str> {
     let mut head = ptr::null_mut();
     if unsafe { libc::getifaddrs(&mut head) } != 0 {
@@ -46,6 +51,7 @@ pub(super) fn scope(config: &Discovery) -> Result<Scope, &'static str> {
 }
 
 /// As interfaces IPv4 de pé, sem a de loopback: nome, endereço e máscara.
+#[cfg(unix)]
 fn interfaces() -> Vec<(String, Ipv4Addr, u32)> {
     let mut head = ptr::null_mut();
     if unsafe { libc::getifaddrs(&mut head) } != 0 {
@@ -110,9 +116,14 @@ fn default_interface() -> Option<String> {
 }
 
 /// A rede local que se descobre sem ninguém dizer qual: a da interface da rota padrão.
+#[cfg(unix)]
 pub(super) fn default_network() -> Option<(Ipv4Addr, u8)> {
     network_of(&interfaces(), &default_interface()?)
 }
+
+// No Windows, pelo PowerShell e por `arp -a`: os mesmos dados, a mesma inferência.
+#[cfg(windows)]
+pub(super) use super::windows::{default_network, scope, tables};
 
 pub(super) struct Tables {
     pub gateway: Option<Ipv4Addr>,

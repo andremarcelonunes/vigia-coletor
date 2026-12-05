@@ -3,6 +3,7 @@ mod mdns;
 mod platform;
 mod ports;
 mod snmp;
+mod windows;
 
 use crate::config::Discovery;
 use crate::event::rfc3339;
@@ -61,6 +62,9 @@ fn receive(socket: &UdpSocket, duration: Duration, stop: &AtomicBool, mut consum
             Ok((size, SocketAddr::V4(peer))) => consume(&packet[..size], peer),
             Ok(_) => {}
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            // No Windows, o ICMP de porta fechada de um envio anterior volta como erro no
+            // próximo recv_from (WSAECONNRESET): não é o fim da espera.
+            Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {}
             Err(_) => break,
         }
     }

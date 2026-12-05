@@ -91,7 +91,9 @@ tela do coletor e vai para a fonte `observacao` do vigia, só para as regras.
 - `discovery.network = 192.168.0.0/24`, `.every`: os dispositivos da rede declarada (cache de
   vizinhos, mDNS/DNS-SD, SSDP), classificados pelo que anunciam, e o estado das impressoras
   por IPP (`Get-Printer-Attributes`, só leitura). Só redes privadas; só a rede em que a
-  máquina está. Linux e macOS.
+  máquina está. Linux, macOS e Windows. No Windows, as interfaces, a rota padrão e os vizinhos
+  vêm do PowerShell (`Get-NetIPAddress`, `Get-NetRoute`, `Get-NetNeighbor`, 5 s de prazo) e,
+  quando ele não diz os vizinhos, de `arp -a` (qualquer língua do Windows).
   A cada ciclo, depois de vizinhos, mDNS e SSDP, cada dispositivo achado (e o gateway da rota
   padrão) recebe um único GET SNMP v2c de `sysDescr.0` e `sysName.0` na porta 161, com 1 s de
   espera, sem repetir, 16 no ar e no máximo 5 s no todo. Quem responde ganha
@@ -180,7 +182,8 @@ host metrics and discovery of 192.168.0.0/24`; se a rede não se infere (sem rot
 uma rede que não é privada), roda sem a descoberta e diz isso. Assim que uma versão chega de
 longe, só ela vale, a não ser que não traga entrada nenhuma (texto vazio, ou só `site`
 e `heartbeat.*`): uma versão de longe sem nada dentro ainda significa o padrão. Quem não quer o padrão diz qualquer entrada no arquivo da máquina (até
-`heartbeat.off = yes`). No Windows, por ora, o padrão é só o sinal de vida.
+`heartbeat.off = yes`). No Windows, por ora, o padrão é o sinal de vida e a descoberta da
+rede inferida (`the heartbeat and discovery of 192.168.0.0/24`).
 
 ## Limites
 

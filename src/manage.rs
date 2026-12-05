@@ -156,9 +156,12 @@ pub fn defaults(local: &str, network: Option<&str>) -> Option<String> {
         return None;
     }
     let mut out = String::from("heartbeat.every = 30\n");
-    // As medidas e a descoberta só existem no Linux e no macOS.
+    // As medidas só existem no Linux e no macOS.
     if cfg!(any(target_os = "linux", target_os = "macos")) {
         out.push_str("host_metrics.every = 60\nhost_metrics.source = observacao\n");
+    }
+    // A descoberta, no Linux, no macOS e no Windows, quando a rede se inferiu.
+    if cfg!(any(target_os = "linux", target_os = "macos", windows)) {
         if let Some(network) = network {
             out.push_str(&format!("discovery.network = {network}\ndiscovery.every = 300\ndiscovery.source = observacao\n"));
         }
@@ -168,19 +171,20 @@ pub fn defaults(local: &str, network: Option<&str>) -> Option<String> {
 
 /// A frase do log que diz o que o padrão roda.
 fn defaults_said(network: Option<&str>) -> String {
+    let host = if cfg!(any(target_os = "linux", target_os = "macos")) { "host metrics" } else { "the heartbeat" };
     let what = match network {
-        _ if !cfg!(any(target_os = "linux", target_os = "macos")) => "the heartbeat".to_string(),
-        Some(network) => format!("host metrics and discovery of {network}"),
-        None => "host metrics; no discovery, as the network of the default route could not be inferred".to_string(),
+        _ if !cfg!(any(target_os = "linux", target_os = "macos", windows)) => host.to_string(),
+        Some(network) => format!("{host} and discovery of {network}"),
+        None => format!("{host}; no discovery, as the network of the default route could not be inferred"),
     };
     format!("running the defaults until told otherwise: {what}")
 }
 
 /// A rede da rota padrão, onde se sabe descobrir.
 fn default_network() -> Option<String> {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     return crate::discovery::default_network();
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     None
 }
 
@@ -514,7 +518,7 @@ mod tests {
         assert_eq!(effective(local, ""), "vigia = https://v\nname = dc-sp\ndir = /q\ncollector.key = k\nsnmp.names_file = /etc/names\n");
     }
 
-    /// Onde há medidas da máquina e descoberta (no Windows o padrão é só o sinal de vida).
+    /// Onde há medidas da máquina (no Windows o padrão é o sinal de vida e a descoberta).
     const FULL: bool = cfg!(any(target_os = "linux", target_os = "macos"));
 
     #[test]
@@ -528,17 +532,18 @@ mod tests {
         if FULL {
             let host = c.host_metrics.unwrap();
             assert_eq!((host.every, host.input.source.as_str(), host.input.key.as_str()), (60, "observacao", "vgk_col"));
-            let discovery = c.discovery.unwrap();
-            assert_eq!((discovery.network, discovery.prefix, discovery.every, discovery.input.source.as_str()), (std::net::Ipv4Addr::new(192, 168, 0, 0), 24, 300, "observacao"));
             assert_eq!(defaults_said(Some("192.168.0.0/24")), "running the defaults until told otherwise: host metrics and discovery of 192.168.0.0/24");
         } else {
-            assert!(c.host_metrics.is_none() && c.discovery.is_none());
-            assert_eq!(defaults_said(Some("192.168.0.0/24")), "running the defaults until told otherwise: the heartbeat");
+            assert!(c.host_metrics.is_none());
+            assert_eq!(defaults_said(Some("192.168.0.0/24")), "running the defaults until told otherwise: the heartbeat and discovery of 192.168.0.0/24");
         }
+        // a descoberta da rede inferida, também no Windows
+        let discovery = c.discovery.unwrap();
+        assert_eq!((discovery.network, discovery.prefix, discovery.every, discovery.input.source.as_str()), (std::net::Ipv4Addr::new(192, 168, 0, 0), 24, 300, "observacao"));
         // sem a rede, sem descoberta, e o log diz por quê
         let c = config::parse(&effective(minimal, &defaults(minimal, None).unwrap()), &read).unwrap();
         assert!(c.host_metrics.is_some() == FULL && c.discovery.is_none());
-        assert!(defaults_said(None).contains("no discovery") == FULL);
+        assert!(defaults_said(None).contains("no discovery"));
         // uma entrada no arquivo da máquina, ou um coletor que não é gerido: sem padrão
         assert_eq!(defaults(&format!("{minimal}file.1.path = /var/log/a.log\n"), Some("192.168.0.0/24")), None);
         assert_eq!(defaults(&format!("{minimal}syslog.udp = 0.0.0.0:514\n"), Some("192.168.0.0/24")), None);
@@ -595,7 +600,7 @@ mod tests {
         let told = "syslog.udp = 127.0.0.1:0\n";
         let mut m = Manager::begin(&local, Box::new(|_: &str| None), Arc::new(Quiet), Arc::new(Says(told.into())), log, &|| None).unwrap();
         assert!(m.config().heartbeat.is_some() && m.config().host_metrics.is_some() == FULL, "the defaults run");
-        let line = if FULL { "running the defaults until told otherwise: host metrics; no discovery" } else { "running the defaults until told otherwise: the heartbeat" };
+        let line = if FULL { "running the defaults until told otherwise: host metrics; no discovery" } else { "running the defaults until told otherwise: the heartbeat; no discovery" };
         assert!(said.lock().unwrap().iter().any(|l| l.starts_with(line)), "{:?}", said.lock().unwrap());
         assert_eq!((m.applied(), m.error()), (0, ""));
         m.sync();
