@@ -1,4 +1,6 @@
-mod ipp;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) mod cups;
+pub(crate) mod ipp;
 mod mdns;
 mod platform;
 mod ports;
@@ -22,6 +24,9 @@ pub fn default_network() -> Option<String> {
     platform::default_network().map(|(network, prefix)| format!("{network}/{prefix}"))
 }
 const MAX_IPP: usize = 8;
+/// Impressoras lidas pelo Printer-MIB a cada ciclo, no máximo, e o prazo para todas.
+const MAX_PRINTERS: usize = 16;
+const PRINTER_BUDGET: Duration = Duration::from_secs(60);
 
 struct Scope {
     interface: String,
@@ -291,6 +296,7 @@ impl Monitor {
         if stop.load(Ordering::Relaxed) { return }
         let snmp_answers = devices.values().filter(|d| d.snmp.is_some()).count();
         let mut ipp_count = 0;
+        let mut printers = Vec::new();
         for (ip, device) in &devices {
             if stop.load(Ordering::Relaxed) { return }
             let (id, quality) = device.identity(*ip);
@@ -350,6 +356,9 @@ impl Monitor {
                 payload.raw("snmp", &answer.details(community));
             }
             device.port_details(&mut payload);
+            if category == "printer" && (device.snmp.is_some() || device.ports.contains_key("jetdirect")) {
+                printers.push((*ip, friendly.clone()));
+            }
             if category == "printer" {
                 let mut capabilities = Object::new();
                 capabilities.raw("ipp", if printer.as_ref().is_some_and(|status| status.status == "ok") { "true" } else { "null" })
@@ -362,12 +371,32 @@ impl Monitor {
                 .str("category", category).opt("model", model).str("identity_quality", quality).raw("details", &payload.finish());
             emit(event.finish());
         }
+        // Por fim, cada impressora que fala SNMP (ou jetdirect) lida pelo Printer-MIB, com a
+        // comunidade da descoberta, poucas por ciclo e com um prazo para o todo.
+        let mut printer_polls = 0;
+        let printers_status = match (&config.snmp, config.printers) {
+            (Some(community), true) => {
+                let end = Instant::now() + PRINTER_BUDGET;
+                for (ip, name) in printers.iter().take(MAX_PRINTERS) {
+                    let Some(left) = end.checked_duration_since(Instant::now()) else { break };
+                    if stop.load(Ordering::Relaxed) { return }
+                    printer_polls += 1;
+                    let budget = left.min(crate::snmp_poll::printer::BUDGET);
+                    if let Some(fact) = crate::snmp_poll::printer::observe(SocketAddr::from((*ip, 161)), community, Some(name), config.every * 3, budget, stop) {
+                        emit(fact);
+                    }
+                }
+                "ok"
+            }
+            _ => "off",
+        };
         let mut methods = Object::new();
-        methods.str("neighbors", arp_status).str("mdns", mdns_status).str("ssdp", ssdp_status).str("snmp", snmp_status).str("ports", ports_status);
+        methods.str("neighbors", arp_status).str("mdns", mdns_status).str("ssdp", ssdp_status).str("snmp", snmp_status).str("ports", ports_status)
+            .str("printers", printers_status);
         status.str("status", "completed").str("coverage", "partial_observed_lan").uint("devices", devices.len() as u64)
             .uint("ipp_probes", ipp_count as u64)
             .uint("snmp_probes", snmp_probes as u64).uint("snmp_answers", snmp_answers as u64)
-            .uint("port_probes", port_probes as u64).uint("port_answers", port_answers as u64).uint("limit", MAX_DEVICES as u64).raw("methods", &methods.finish());
+            .uint("port_probes", port_probes as u64).uint("port_answers", port_answers as u64).uint("printer_polls", printer_polls).uint("limit", MAX_DEVICES as u64).raw("methods", &methods.finish());
         emit(status.finish());
     }
 }

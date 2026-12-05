@@ -756,6 +756,23 @@ pub fn start(config: &Config, sink: Arc<dyn Sink>, log: Arc<dyn Fn(&str) + Send 
                   move |stop, emit| poller.cycle(&poll, stop, emit))?;
     }
 
+    // As impressoras ditas uma a uma, pelo Printer-MIB.
+    for poll in config.printer_polls.clone() {
+        let spool = Spool::open(&config.dir.join(&poll.name), config.queue_bytes)?;
+        let name: &'static str = Box::leak(poll.name.clone().into_boxed_str());
+        telemetry(&mut running, &sink, &shared, poll.input.clone(), spool, name, poll.every,
+                  move |stop, emit| crate::snmp_poll::printer::cycle(&poll, stop, emit))?;
+    }
+
+    // As filas do CUPS desta máquina, no ritmo das medidas dela.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let Some(printers) = config.host_printers.clone() {
+        let spool = Spool::open(&config.dir.join("host-printers"), config.queue_bytes)?;
+        let every = printers.every;
+        telemetry(&mut running, &sink, &shared, printers.input, spool, "vigia-host-printers", every,
+                  move |_, emit| crate::discovery::cups::cycle(every, emit))?;
+    }
+
     if let Some(host) = config.host_metrics.clone() {
         let spool = Spool::open(&config.dir.join("host-metrics"), config.queue_bytes)?;
         let mut monitor = crate::host_metrics::Monitor::default();

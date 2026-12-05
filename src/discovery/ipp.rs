@@ -37,7 +37,7 @@ pub(super) fn resource_path(advertised: &str) -> Option<String> {
     Some(format!("/{path}"))
 }
 
-fn attribute(packet: &mut Vec<u8>, tag: u8, name: &str, value: &[u8]) {
+pub(crate) fn attribute(packet: &mut Vec<u8>, tag: u8, name: &str, value: &[u8]) {
     packet.push(tag);
     packet.extend((name.len() as u16).to_be_bytes());
     packet.extend(name.as_bytes());
@@ -134,7 +134,7 @@ fn parse(packet: &[u8]) -> Option<Status> {
     None
 }
 
-pub(super) fn agent() -> ureq::Agent {
+pub(crate) fn agent() -> ureq::Agent {
     ureq::AgentBuilder::new().try_proxy_from_env(false).redirects(0)
         .timeout(Duration::from_secs(2)).timeout_connect(Duration::from_millis(800)).build()
 }
@@ -167,6 +167,90 @@ fn query_at(agent: &ureq::Agent, ip: Ipv4Addr, port: u16, path: &str) -> Status 
         return Status::new("response_limit");
     }
     parse(&packet).unwrap_or_else(|| Status::new("invalid_ipp_response"))
+}
+
+/// Um valor de atributo IPP, do jeito que as filas do CUPS os dão.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Value {
+    Int(i32),
+    Bool(bool),
+    Text(String),
+}
+
+/// Os atributos de uma impressora, cada um com todos os seus valores (os `1setOf` inteiros).
+pub(crate) type Attributes = BTreeMap<String, Vec<Value>>;
+
+/// Um pedido IPP qualquer: a operação, o printer-uri (nenhum quando vazio) e os atributos que se quer de volta.
+pub(crate) fn operation(code: u16, uri: &str, requested: &[&str]) -> Vec<u8> {
+    let mut packet = vec![1, 1];
+    packet.extend(code.to_be_bytes());
+    packet.extend([0, 0, 0, 1, 1]);
+    attribute(&mut packet, 0x47, "attributes-charset", b"utf-8");
+    attribute(&mut packet, 0x48, "attributes-natural-language", b"en");
+    if !uri.is_empty() {
+        attribute(&mut packet, 0x45, "printer-uri", uri.as_bytes());
+    }
+    for (index, field) in requested.iter().enumerate() {
+        attribute(&mut packet, 0x44, if index == 0 { "requested-attributes" } else { "" }, field.as_bytes());
+    }
+    packet.push(3);
+    packet
+}
+
+/// Os grupos de impressora (etiqueta 4) de uma resposta de sucesso, na ordem: um por fila
+/// quando é CUPS-Get-Printers. Até 64 grupos, 64 valores por atributo, textos até 160.
+pub(crate) fn printers(packet: &[u8]) -> Option<Vec<Attributes>> {
+    if !matches!(*packet.first()?, 1 | 2) || u16::from_be_bytes(packet.get(2..4)?.try_into().ok()?) > 0xff {
+        return None;
+    }
+    let mut tail = packet.get(8..)?;
+    let mut groups = Vec::new();
+    let mut group = 0;
+    let mut current = String::new();
+    while let Some((&tag, rest)) = tail.split_first() {
+        tail = rest;
+        if tag == 3 {
+            return Some(groups);
+        }
+        if tag <= 0x0f {
+            group = tag;
+            current.clear();
+            if tag == 4 {
+                if groups.len() == 64 { return Some(groups) }
+                groups.push(Attributes::new());
+            }
+            continue;
+        }
+        let name = sized(&mut tail)?;
+        let value = sized(&mut tail)?;
+        if !name.is_empty() {
+            current = String::from_utf8_lossy(name).into_owned();
+        }
+        let Some(attributes) = groups.last_mut().filter(|_| group == 4) else { continue };
+        let decoded = match tag {
+            0x21 | 0x23 if value.len() == 4 => Value::Int(i32::from_be_bytes(value.try_into().ok()?)),
+            0x22 if value.len() == 1 => Value::Bool(value[0] != 0),
+            0x30..=0x4f => Value::Text(String::from_utf8_lossy(value).chars().take(160).collect()),
+            _ => continue,
+        };
+        let values = attributes.entry(current.clone()).or_default();
+        if values.len() < 64 {
+            values.push(decoded);
+        }
+    }
+    None
+}
+
+/// Manda um pedido IPP por HTTP e devolve a resposta, quando ela é IPP e cabe no limite.
+pub(crate) fn post(agent: &ureq::Agent, url: &str, body: &[u8]) -> Option<Vec<u8>> {
+    let response = agent.post(url).set("Content-Type", "application/ipp").set("Connection", "close").send_bytes(body).ok()?;
+    if response.status() != 200 || !response.header("Content-Type").is_some_and(|value| value.split(';').next()
+        .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("application/ipp"))) {
+        return None;
+    }
+    let mut packet = Vec::new();
+    response.into_reader().take((RESPONSE_LIMIT + 1) as u64).read_to_end(&mut packet).ok()?;
+    (packet.len() <= RESPONSE_LIMIT).then_some(packet)
 }
 
 #[cfg(test)]

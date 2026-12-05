@@ -1,3 +1,5 @@
+pub(crate) mod printer;
+
 use crate::config::SnmpPoll;
 use crate::event::rfc3339;
 use crate::json::Object;

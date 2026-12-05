@@ -69,6 +69,12 @@ fn listening(manager: &manage::Manager) {
     for poll in &manager.config().snmp_polls {
         log(&format!("asking {} by SNMP every {} s", poll.destination, poll.every));
     }
+    for poll in &manager.config().printer_polls {
+        log(&format!("asking the printer {} by SNMP every {} s", poll.destination, poll.every));
+    }
+    if let Some(printers) = &manager.config().host_printers {
+        log(&format!("native CUPS queues every {} s", printers.every));
+    }
     if let Some(host) = &manager.config().host_metrics {
         log(&format!("native host metrics every {} s", host.every));
     }

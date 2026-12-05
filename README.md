@@ -110,6 +110,36 @@ tela do coletor e vai para a fonte `observacao` do vigia, só para as regras.
   `ssh`, vira `computer_or_server`; quem fala `jetdirect` vira `printer` (menos o gateway);
   nada mais muda. `discovery.status` conta `port_probes` (conexões tentadas) e `port_answers`
   (portas abertas). `discovery.ports = no` desliga as conexões; diz-se de longe também.
+  Por fim, cada dispositivo de categoria `printer` que respondeu ao SNMP (ou fala `jetdirect`)
+  é lido pelo Printer-MIB (RFC 3805) e pelo Host-Resources-MIB, com a comunidade da descoberta:
+  até 16 por ciclo, 10 s cada e 60 s no todo; quem não responde não ganha nada.
+  `discovery.status` conta `printer_polls`; `discovery.printers = no` desliga essa leitura.
+- `printer_poll.1.target`, `.community` (`public` por omissão), `.every` (300 s por omissão):
+  uma impressora dita uma a uma, lida do mesmo jeito; diz-se de longe como `snmp_poll.*`.
+  Quando ela não responde a nada, o fato sai com `status = unreachable`.
+  O fato é `printer.status`, com `resource_id = printer:<ip>`, `device`, `ip`, `method = snmp`,
+  `connection = network`, `host` vazio, `model` (hrDeviceDescr), `serial`
+  (prtGeneralSerialNumber), `status` (hrPrinterStatus: `other`, `unknown`, `idle`, `printing`,
+  `warmup`), `errors` (os bits de hrPrinterDetectedErrorState: `low_paper`, `no_paper`,
+  `low_toner`, `no_toner`, `door_open`, `jammed`, `offline`, `service_requested`,
+  `input_tray_missing`, `output_tray_missing`, `marker_supply_missing`, `output_near_full`,
+  `output_full`, `input_tray_empty`, `overdue_prevent_maint`), `supplies` (`{name, type, color,
+  level_percent, state}`: `type` entre `toner`, `ink`, `drum`, `waste_toner`, `fuser` e `other`;
+  `color` pela tabela de corantes ou pelo nome; `state` `ok`, `low` até 15%, `empty` ou
+  `unknown`; sem `level_percent` quando a impressora só diz "resta algum" ou não sabe),
+  `trays` (`{name, level_percent, state, media}`), `pages_total` (prtMarkerLifeCount), `alerts`
+  (`{severity, text, code}`, só os críticos e os avisos de prtAlertTable), `uptime_seconds` e
+  `console_text` (as linhas do painel, juntas por ` | `). Tudo o que der: sem Printer-MIB, o
+  estado e os erros ainda vêm pelo Host-Resources.
+- `host_printers = yes` (por omissão): as filas do CUPS da própria máquina (USB ou de rede),
+  perguntadas ao cupsd local por IPP (CUPS-Get-Printers e Get-Printer-Attributes), no mesmo
+  ritmo e para a mesma fonte de `host_metrics` (ou a cada minuto com só `host_inventory`).
+  Um `printer.status` por fila, com `resource_id = printer:<máquina>:<fila>`, `device` (a fila),
+  `host`, `method = ipp`, `connection` (`usb`, `network` ou `other`, pelo device-uri),
+  `model`, `status` (`idle`, `printing`, `stopped`), `errors` (os mesmos nomes, tirados de
+  printer-state-reasons), `reasons`, `supplies` (de marker-names, -colors, -levels e -types;
+  níveis negativos ficam `unknown`), `jobs_queued` e `accepting_jobs`. Sem CUPS, nada. Linux e
+  macOS; no Windows, o agente da máquina cobre as impressoras locais.
 - `site = loja-12`: o lugar onde o coletor está, carimbado em cada evento que sai.
 
 Cada fato diz `type`, `resource_id`, `observed_at`, `ttl_seconds` e `status`, e vai pela mesma

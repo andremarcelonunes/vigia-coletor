@@ -28,10 +28,14 @@ pub struct Config {
     pub snmp: Option<Input>,
     /// Os equipamentos que este coletor consulta por SNMP, de tempos em tempos.
     pub snmp_polls: Vec<SnmpPoll>,
+    /// As impressoras ditas uma a uma (`printer_poll.N.*`), lidas pelo Printer-MIB.
+    pub printer_polls: Vec<SnmpPoll>,
     pub host_metrics: Option<HostMetrics>,
     /// A ficha da máquina (`host.inventory`), ao subir e de tanto em tanto tempo.
     pub host_inventory: Option<HostInventory>,
     pub discovery: Option<Discovery>,
+    /// As filas do CUPS da própria máquina (`host_printers`), no ritmo das medidas dela.
+    pub host_printers: Option<HostMetrics>,
     /// O lugar onde o coletor está (a filial, a loja), carimbado em cada evento.
     pub site: Option<String>,
     /// Os usuários de SNMP v3, com as chaves já derivadas das senhas.
@@ -131,6 +135,8 @@ impl Config {
             host_metrics: None,
             host_inventory: None,
             discovery: None,
+            printer_polls: Vec::new(),
+            host_printers: None,
             site: None,
             snmp_users: Vec::new(),
             mibs_dir: None,
@@ -219,6 +225,9 @@ pub struct Discovery {
     /// Se a cada dispositivo achado se tenta abrir as portas TCP conhecidas
     /// (`discovery.ports`, `yes` por omissão).
     pub ports: bool,
+    /// Se cada impressora achada que fala SNMP (ou jetdirect) é lida pelo Printer-MIB com a
+    /// comunidade da descoberta (`discovery.printers`, `yes` por omissão).
+    pub printers: bool,
 }
 
 impl Config {
@@ -323,6 +332,7 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
             "host_metrics.every", "host_metrics.source", "host_metrics.key", "host_metrics.key_file",
             "host_inventory.every", "host_inventory.source", "host_inventory.key", "host_inventory.key_file",
             "discovery.network", "discovery.every", "discovery.source", "discovery.key", "discovery.key_file", "discovery.snmp", "discovery.snmp_community", "discovery.ports",
+            "discovery.printers", "host_printers",
         ];
         // Os arquivos são numerados: file.1.path, file.1.match, file.1.severity.
         let numbered = key.strip_prefix("file.").and_then(|r| r.split_once('.')).is_some_and(|(n, f)| n.parse::<u32>().is_ok() && matches!(f, "path" | "match" | "exclude" | "severity"));
@@ -331,7 +341,9 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
         let exec = key.strip_prefix("exec.").and_then(|r| r.split_once('.')).is_some_and(|(n, f)| n.parse::<u32>().is_ok() && matches!(f, "command" | "name" | "match" | "exclude" | "severity" | "source" | "key" | "key_file"));
         // E os equipamentos consultados: snmp_poll.1.target, .community, .credentials_file, .every, .source, .key, .key_file.
         let poll = key.strip_prefix("snmp_poll.").and_then(|r| r.split_once('.')).is_some_and(|(n, f)| n.parse::<u32>().is_ok() && matches!(f, "target" | "community" | "credentials_file" | "every" | "source" | "key" | "key_file" | "names" | "wan"));
-        if !KNOWN.contains(&key) && !numbered && !user && !exec && !poll {
+        // E as impressoras: printer_poll.1.target, .community, .every, .source, .key, .key_file.
+        let printer = key.strip_prefix("printer_poll.").and_then(|r| r.split_once('.')).is_some_and(|(n, f)| n.parse::<u32>().is_ok() && matches!(f, "target" | "community" | "every" | "source" | "key" | "key_file"));
+        if !KNOWN.contains(&key) && !numbered && !user && !exec && !poll && !printer {
             return Err(Invalid(format!("line {}: `{key}` is not a setting of the collector", n + 1)));
         }
         if seen.insert(key.to_string(), value.to_string()).is_some() {
@@ -611,6 +623,34 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
         }
         snmp_polls.push(SnmpPoll { name: format!("snmp-poll-{n}"), destination, community, every: number(&format!("{prefix}.every"), 60, 15, 3600)?, input: telemetry_input(&prefix)?, names, wan: list("wan") });
     }
+    // Um sim ou não, com o sim por omissão.
+    let yes = |key: &str| -> Result<bool, Invalid> {
+        match get(key).as_deref() {
+            None | Some("yes") => Ok(true),
+            Some("no") => Ok(false),
+            Some(other) => Err(Invalid(format!("`{key}`: {other:?} is not yes or no"))),
+        }
+    };
+    // As impressoras ditas uma a uma, lidas pelo Printer-MIB a cada 5 minutos por omissão.
+    let mut printer_polls = Vec::new();
+    let mut numbers: Vec<u32> = seen.keys().filter_map(|k| k.strip_prefix("printer_poll.")?.split_once('.')?.0.parse().ok()).collect();
+    numbers.sort_unstable();
+    numbers.dedup();
+    for n in numbers {
+        let prefix = format!("printer_poll.{n}");
+        let address = need(&format!("{prefix}.target"))?;
+        let destination: SocketAddr = address.parse().or_else(|_| format!("{address}:161").parse())
+            .map_err(|_| Invalid(format!("`{prefix}.target`: {address:?} is not an IPv4 address, with or without a port")))?;
+        if !matches!(destination.ip(), std::net::IpAddr::V4(ip) if ip.is_private() || ip.is_loopback() || ip.is_link_local()) || destination.port() == 0 {
+            return Err(Invalid(format!("`{prefix}.target` must be a private IPv4 address: the collector only asks what is on its own network")));
+        }
+        let community = get(&format!("{prefix}.community")).unwrap_or_else(|| "public".into());
+        if community.len() > 255 || community.chars().any(|c| c.is_control() || c == '"') {
+            return Err(Invalid(format!("`{prefix}.community` is not a community string")));
+        }
+        printer_polls.push(SnmpPoll { name: format!("printer-poll-{n}"), destination, community, every: number(&format!("{prefix}.every"), 300, 60, 3600)?,
+                                      input: telemetry_input(&prefix)?, names: Vec::new(), wan: Vec::new() });
+    }
     let host_metrics = if seen.keys().any(|key| key.starts_with("host_metrics.")) {
         if !cfg!(any(target_os = "linux", target_os = "macos")) {
             return Err(Invalid("`host_metrics` is available on Linux and macOS".into()));
@@ -632,6 +672,11 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
             .ok_or_else(|| Invalid("`host_inventory.key` is required: the key of the source in vigia".into()))?;
         let source = source_of("host_inventory", &source_of("host_metrics", "observacao")?)?;
         (every != 0).then_some(HostInventory { every, input: Input { udp: None, tcp: None, source, key } })
+    } else { None };
+    // As impressoras da própria máquina (as filas do CUPS) vão com as medidas dela, no mesmo
+    // ritmo e para a mesma fonte; com só a ficha, a cada minuto, para a fonte da ficha.
+    let host_printers = if yes("host_printers")? && cfg!(any(target_os = "linux", target_os = "macos")) {
+        host_metrics.clone().or_else(|| host_inventory.as_ref().map(|i| HostMetrics { every: 60, input: i.input.clone() }))
     } else { None };
     let discovery = if seen.keys().any(|key| key.starts_with("discovery.")) {
         if !cfg!(any(target_os = "linux", target_os = "macos", windows)) {
@@ -666,10 +711,10 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
             Some(other) => return Err(Invalid(format!("`discovery.ports`: {other:?} is not yes or no"))),
         };
         Some(Discovery { network, prefix, every: number("discovery.every", 300, 120, 3600)?,
-                         input: telemetry_input("discovery")?, snmp, ports })
+                         input: telemetry_input("discovery")?, snmp, ports, printers: yes("discovery.printers")? })
     } else { None };
     if syslog.is_none() && snmp.is_none() && email.is_none() && file.is_none() && execs.is_empty()
-        && winlog.is_none() && remote.is_none() && snmp_polls.is_empty() && host_metrics.is_none() && host_inventory.is_none() && discovery.is_none() {
+        && winlog.is_none() && remote.is_none() && snmp_polls.is_empty() && printer_polls.is_empty() && host_metrics.is_none() && host_inventory.is_none() && discovery.is_none() {
         return Err(Invalid("nothing to listen to: configure an input or native telemetry".into()));
     }
     Ok(Config {
@@ -684,6 +729,8 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
         host_metrics,
         host_inventory,
         discovery,
+        printer_polls,
+        host_printers,
         site,
         snmp_users,
         mibs_dir: get("snmp.mibs_dir").map(PathBuf::from),
@@ -854,6 +901,47 @@ mod tests {
         let local = "vigia = https://v\ndir = /q\ncollector.key = own\n";
         let told = "discovery.network = 192.168.0.0/24\ndiscovery.ports = no\n";
         assert!(!parse(&crate::manage::effective(local, told), &read).unwrap().discovery.unwrap().ports);
+    }
+
+    #[test]
+    fn printers_are_read_by_discovery_and_one_by_one() {
+        let read = |_: &str| Some("source-key".into());
+        let base = "vigia = https://v\ndir = /q\ndiscovery.key_file = /source\ndiscovery.network = 192.168.0.0/24\n";
+        let printers = |more: &str| parse(&format!("{base}{more}"), &read).map(|c| c.discovery.unwrap().printers);
+        assert!(printers("").unwrap());
+        assert!(!printers("discovery.printers = no").unwrap());
+        assert!(printers("discovery.printers = talvez").is_err());
+        let base = "vigia = https://v\ndir = /q\ncollector.key = own\n";
+        let config = parse(&format!("{base}printer_poll.2.target = 192.168.0.40\nprinter_poll.7.target = 10.0.0.9:1161\nprinter_poll.7.community = filial\nprinter_poll.7.every = 120\nprinter_poll.7.source = impressoras\nprinter_poll.7.key = k"), &read).unwrap();
+        let polls: Vec<_> = config.printer_polls.iter().map(|p| (p.name.as_str(), p.destination.to_string(), p.community.as_str(), p.every, p.input.source.as_str(), p.input.key.as_str())).collect();
+        assert_eq!(polls, [("printer-poll-2", "192.168.0.40:161".into(), "public", 300, "observacao", "own"), ("printer-poll-7", "10.0.0.9:1161".into(), "filial", 120, "impressoras", "k")]);
+        assert!(config.snmp_polls.is_empty());
+        for bad in ["printer_poll.1.target = 8.8.8.8", "printer_poll.1.community = c", "printer_poll.1.target = 10.0.0.9\nprinter_poll.1.every = 30",
+                    "printer_poll.1.target = 10.0.0.9\nprinter_poll.1.community = a\"b", "printer_poll.1.target = 10.0.0.9\nprinter_poll.1.names = a=b"] {
+            assert!(parse(&format!("{base}{bad}"), &read).is_err(), "{bad}");
+        }
+        // Só uma impressora basta para o coletor ter o que fazer; e diz-se de longe.
+        let lone = "vigia = https://v\ndir = /q\nprinter_poll.1.target = 10.0.0.9\nprinter_poll.1.key = k";
+        assert_eq!(parse(lone, &read).unwrap().printer_polls.len(), 1);
+        let remote = Remote { key: "k".into(), every: 30, allow_file: false, allow_exec: false, allow_update: false };
+        assert_eq!(crate::manage::refusal("printer_poll.1.target = 10.0.0.9\nprinter_poll.1.community = c\ndiscovery.printers = no\nhost_printers = no", &remote), None);
+        let told = "printer_poll.1.target = 10.0.0.9\nprinter_poll.1.every = 600\n";
+        assert_eq!(parse(&crate::manage::effective(base, told), &read).unwrap().printer_polls[0].every, 600);
+    }
+
+    #[test]
+    fn the_cups_queues_go_with_the_host_measures() {
+        let read = |_: &str| Some("source-key".into());
+        let base = "vigia = https://v\ndir = /q\ncollector.key = own\n";
+        let host = |more: &str| parse(&format!("{base}{more}"), &read).map(|c| c.host_printers.map(|p| (p.every, p.input.source)));
+        if cfg!(any(target_os = "linux", target_os = "macos")) {
+            assert_eq!(host("host_metrics.every = 30").unwrap(), Some((30, "observacao".into())));
+            assert_eq!(host("host_metrics.every = 30\nhost_printers = yes").unwrap(), Some((30, "observacao".into())));
+            assert_eq!(host("host_metrics.every = 30\nhost_printers = no").unwrap(), None);
+            assert_eq!(host("host_inventory.every = 900\nhost_inventory.source = ficha").unwrap(), Some((60, "ficha".into())));
+            assert!(host("host_metrics.every = 30\nhost_printers = talvez").is_err());
+        }
+        assert_eq!(host("syslog.udp = 0.0.0.0:514").unwrap(), None);
     }
 
     #[test]
