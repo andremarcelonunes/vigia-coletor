@@ -29,6 +29,8 @@ pub struct Config {
     /// Os equipamentos que este coletor consulta por SNMP, de tempos em tempos.
     pub snmp_polls: Vec<SnmpPoll>,
     pub host_metrics: Option<HostMetrics>,
+    /// A ficha da máquina (`host.inventory`), ao subir e de tanto em tanto tempo.
+    pub host_inventory: Option<HostInventory>,
     pub discovery: Option<Discovery>,
     /// O lugar onde o coletor está (a filial, a loja), carimbado em cada evento.
     pub site: Option<String>,
@@ -127,6 +129,7 @@ impl Config {
             snmp: None,
             snmp_polls: Vec::new(),
             host_metrics: None,
+            host_inventory: None,
             discovery: None,
             site: None,
             snmp_users: Vec::new(),
@@ -193,6 +196,13 @@ impl std::fmt::Debug for SnmpPoll {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostMetrics {
+    pub every: u64,
+    pub input: Input,
+}
+
+/// A ficha da máquina: de quanto em quanto tempo, e para onde vai.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostInventory {
     pub every: u64,
     pub input: Input,
 }
@@ -308,6 +318,7 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
             "file.key", "file.key_file", "heartbeat.source", "heartbeat.key", "heartbeat.key_file", "heartbeat.every", "heartbeat.off", "collector.key", "collector.key_file", "collector.every", "collector.allow", "collector.update_key_file", "tls.cert_file", "tls.key_file", "syslog.tls", "tls.client_ca_file", "allow", "syslog.allow", "snmp.allow", "email.allow", "syslog.max_per_second", "snmp.max_per_second", "syslog.drop", "winlog.channels", "winlog.max_level", "winlog.source", "winlog.key", "winlog.key_file",
             "site",
             "host_metrics.every", "host_metrics.source", "host_metrics.key", "host_metrics.key_file",
+            "host_inventory.every", "host_inventory.source", "host_inventory.key", "host_inventory.key_file",
             "discovery.network", "discovery.every", "discovery.source", "discovery.key", "discovery.key_file", "discovery.snmp", "discovery.snmp_community",
         ];
         // Os arquivos são numerados: file.1.path, file.1.match, file.1.severity.
@@ -603,6 +614,22 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
         }
         Some(HostMetrics { every: number("host_metrics.every", 60, 15, 3600)?, input: telemetry_input("host_metrics")? })
     } else { None };
+    // A ficha da máquina vem com as medidas dela (de hora em hora, por omissão), ou sozinha;
+    // `host_inventory.every = 0` a desliga. A fonte e a chave, se não ditas, são as das medidas.
+    let host_inventory = if seen.keys().any(|key| key.starts_with("host_inventory.") || key.starts_with("host_metrics.")) {
+        if !cfg!(any(target_os = "linux", target_os = "macos")) {
+            return Err(Invalid("`host_inventory` is available on Linux and macOS".into()));
+        }
+        let every = number("host_inventory.every", 3600, 0, 86_400)?;
+        if every != 0 && every < 300 {
+            return Err(Invalid(format!("`host_inventory.every`: {every} is not 0 (off) or a number between 300 and 86400")));
+        }
+        let told = ["host_inventory.key", "host_inventory.key_file"].iter().any(|k| get(k).is_some());
+        let key = key_of(if told { "host_inventory" } else { "host_metrics" })?
+            .ok_or_else(|| Invalid("`host_inventory.key` is required: the key of the source in vigia".into()))?;
+        let source = source_of("host_inventory", &source_of("host_metrics", "observacao")?)?;
+        (every != 0).then_some(HostInventory { every, input: Input { udp: None, tcp: None, source, key } })
+    } else { None };
     let discovery = if seen.keys().any(|key| key.starts_with("discovery.")) {
         if !cfg!(any(target_os = "linux", target_os = "macos")) {
             return Err(Invalid("`discovery` is available on Linux and macOS".into()));
@@ -634,7 +661,7 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
                          input: telemetry_input("discovery")?, snmp })
     } else { None };
     if syslog.is_none() && snmp.is_none() && email.is_none() && file.is_none() && execs.is_empty()
-        && winlog.is_none() && remote.is_none() && snmp_polls.is_empty() && host_metrics.is_none() && discovery.is_none() {
+        && winlog.is_none() && remote.is_none() && snmp_polls.is_empty() && host_metrics.is_none() && host_inventory.is_none() && discovery.is_none() {
         return Err(Invalid("nothing to listen to: configure an input or native telemetry".into()));
     }
     Ok(Config {
@@ -647,6 +674,7 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
         snmp,
         snmp_polls,
         host_metrics,
+        host_inventory,
         discovery,
         site,
         snmp_users,
@@ -722,6 +750,38 @@ mod tests {
         } else {
             assert!(with_host.is_err());
         }
+    }
+
+    #[test]
+    fn the_inventory_comes_with_the_host_metrics() {
+        let read = |path: &str| (path == "/k").then(|| "from-file\n".to_string());
+        let base = "vigia = https://v\ndir = /q\ncollector.key = own\n";
+        let parsed = parse(&format!("{base}host_metrics.every = 60\nhost_metrics.source = maquinas"), &read);
+        if !cfg!(any(target_os = "linux", target_os = "macos")) {
+            assert!(parsed.is_err());
+            assert!(parse(&format!("{base}host_inventory.every = 3600"), &read).is_err());
+            return;
+        }
+        // De hora em hora, para a fonte e com a chave das medidas.
+        let inventory = parsed.unwrap().host_inventory.unwrap();
+        assert_eq!((inventory.every, inventory.input.source.as_str(), inventory.input.key.as_str()), (3600, "maquinas", "own"));
+        let c = parse(&format!("{base}host_metrics.every = 60\nhost_metrics.key = metrics"), &read).unwrap();
+        let inventory = c.host_inventory.unwrap();
+        assert_eq!((inventory.input.source.as_str(), inventory.input.key.as_str()), ("observacao", "metrics"));
+        // Dita por si: o intervalo, a fonte e a chave dela.
+        let c = parse(&format!("{base}host_metrics.every = 60\nhost_inventory.every = 900\nhost_inventory.source = ficha\nhost_inventory.key_file = /k"), &read).unwrap();
+        let inventory = c.host_inventory.unwrap();
+        assert_eq!((inventory.every, inventory.input.source.as_str(), inventory.input.key.as_str()), (900, "ficha", "from-file"));
+        // Zero desliga; sozinha, vale sem as medidas.
+        let c = parse(&format!("{base}host_metrics.every = 60\nhost_inventory.every = 0"), &read).unwrap();
+        assert!(c.host_metrics.is_some() && c.host_inventory.is_none());
+        let c = parse(&format!("{base}host_inventory.every = 3600"), &read).unwrap();
+        assert!(c.host_metrics.is_none() && c.host_inventory.is_some());
+        assert!(parse("vigia = https://v\ndir = /q\nhost_inventory.every = 0\nhost_inventory.key = k", &read).is_err(), "nothing to listen to");
+        for bad in ["host_inventory.every = 60", "host_inventory.every = 90000", "host_inventory.every = x", "host_inventory.source = a b", "host_inventory.color = red"] {
+            assert!(parse(&format!("{base}host_metrics.every = 60\n{bad}"), &read).is_err(), "{bad}");
+        }
+        assert!(parse("vigia = https://v\ndir = /q\nhost_inventory.every = 3600", &read).is_err(), "a key is required");
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

@@ -764,6 +764,16 @@ pub fn start(config: &Config, sink: Arc<dyn Sink>, log: Arc<dyn Fn(&str) + Send 
                   move |_, emit| emit(monitor.cycle(every, SystemTime::now())))?;
     }
 
+    // A ficha da máquina: ao subir e de tanto em tanto tempo. Quando ela ligou fica guardado,
+    // para a próxima ficha dizer se religou.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let Some(inventory) = config.host_inventory.clone() {
+        let spool = Spool::open(&config.dir.join("host-inventory"), config.queue_bytes)?;
+        let (every, saved) = (inventory.every, config.dir.join("host-inventory.json"));
+        telemetry(&mut running, &sink, &shared, inventory.input, spool, "vigia-host-inventory", every,
+                  move |_, emit| emit(crate::host_inventory::inventory(every, &saved, SystemTime::now())))?;
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if let Some(discovery) = config.discovery.clone() {
         let spool = Spool::open(&config.dir.join("discovery"), config.queue_bytes)?;

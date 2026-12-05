@@ -136,6 +136,7 @@ impl Monitor {
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
+            use crate::host_inventory as inventory;
             platform::load(&mut metrics);
             let previous = self.ticks.take();
             self.ticks = platform::sample(&mut metrics);
@@ -161,6 +162,17 @@ impl Monitor {
                 if total > 0.0 { readable.raw("memory_used_percent", &format!("{:.1}", 100.0 * (total - free) / total)); }
             }
             if let Some(up) = number("uptime_seconds") { readable.uint("uptime_seconds", up as u64); }
+            // A carga de 1 e 5 minutos: de /proc/loadavg no Linux; no macOS, do getloadavg (o vm.loadavg).
+            let load = std::fs::read_to_string("/proc/loadavg").ok().and_then(|text| inventory::loadavg(&text))
+                .or_else(|| number("load_1m").zip(number("load_5m")));
+            if let Some((one, five)) = load {
+                readable.raw("load_1m", &format!("{one:.2}")).raw("load_5m", &format!("{five:.2}"));
+            }
+            if let Some(celsius) = inventory::temperature_c() { readable.raw("temperature_c", &celsius); }
+            if let Some(top) = inventory::top() { readable.raw("top_processes", &top); }
+            if let Some(free) = number("root_disk_free_bytes") { readable.raw("disk_free_gb", &inventory::gb(free as u64)); }
+            if let Some(swap) = inventory::swap_used_percent() { readable.raw("swap_used_percent", &swap); }
+            if let Some(failed) = inventory::failed_services() { readable.uint("failed_services_count", failed.len() as u64); }
         }
         let name = hostname();
         let mut event = crate::json::Object::new();

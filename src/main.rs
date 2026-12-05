@@ -72,6 +72,9 @@ fn listening(manager: &manage::Manager) {
     if let Some(host) = &manager.config().host_metrics {
         log(&format!("native host metrics every {} s", host.every));
     }
+    if let Some(inventory) = &manager.config().host_inventory {
+        log(&format!("native host inventory every {} s", inventory.every));
+    }
     if let Some(discovery) = &manager.config().discovery {
         log(&format!("native discovery: {}/{} every {} s", discovery.network, discovery.prefix, discovery.every));
     }

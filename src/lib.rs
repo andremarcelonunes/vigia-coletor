@@ -12,6 +12,7 @@ pub mod sink;
 pub mod snmp;
 mod snmp_poll;
 mod host_metrics;
+mod host_inventory;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod discovery;
 pub mod spool;

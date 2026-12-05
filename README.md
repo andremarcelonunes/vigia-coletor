@@ -68,8 +68,26 @@ tela do coletor e vai para a fonte `observacao` do vigia, só para as regras.
   `snmp_poll.1.wan = inf.4094, inf.4093` marca as interfaces que são links de internet
   (`role = wan` no fato) e `snmp_poll.1.names = inf.4094=WAN1 Vivo, inf.4093=WAN2 Claro` dá a
   elas o nome pelo qual as pessoas as conhecem (`interface`; o do equipamento fica em `ifname`).
-- `host_metrics.every`: a máquina em que roda — CPU, memória, disco, carga, tempo no ar.
-  Linux e macOS.
+- `host_metrics.every`: a máquina em que roda, no fato `host.metrics` — `cpu_percent`,
+  `memory_used_percent`, `disk_used_percent`, `uptime_seconds`, `load_1m` e `load_5m`
+  (`/proc/loadavg`; no macOS o `vm.loadavg`), `temperature_c` (a primeira zona térmica do
+  Linux; no macOS fica de fora), `top_processes` (até 5 `{name, cpu_percent, memory_mb}`, pelo
+  `ps`), `disk_free_gb` (da raiz), `swap_used_percent` (quando há troca) e
+  `failed_services_count`. Linux e macOS.
+- `host_inventory.every`: a ficha da máquina, no fato `host.inventory`, ao subir e de hora em
+  hora (por omissão; `0` desliga). Vem com `host_metrics.*`, para a mesma fonte e com a mesma
+  chave, a menos que `host_inventory.source` e `.key` digam outras; diz-se de longe como elas.
+  Leva `os` (`PRETTY_NAME` de `/etc/os-release`; `sw_vers` no macOS), `kernel`, `arch`,
+  `hostname`, `cpu_model`, `cpu_cores`, `memory_total_mb`, `disks` (`{mount, device, fs,
+  total_gb, used_percent, smart_health}`, com `smart_health` `ok`, `failing` ou `unknown` pelo
+  `smartctl -H` quando ele existe e roda sem pedir privilégio), `interfaces` (`{name, ips,
+  mac}`), `boot_time` e `rebooted` (verdade quando ligou depois do que a ficha anterior viu,
+  guardado em `<dir>/host-inventory.json`; um minuto de folga para o relógio), `printers`
+  (`{name, state, default}` do `lpstat -p -d`), `failed_services` (`systemctl --failed` no
+  Linux; no macOS, o que o `launchctl list` mostra parado com erro, fora os da Apple),
+  `logged_users` (do `who`) e `battery` (`{percent, charging}`, quando há uma). O que não se
+  lê fica de fora, sem derrubar o fato; cada comando tem 5 s. GB são de 2^30 bytes, como o
+  `df -h`. Linux e macOS.
 - `discovery.network = 192.168.0.0/24`, `.every`: os dispositivos da rede declarada (cache de
   vizinhos, mDNS/DNS-SD, SSDP), classificados pelo que anunciam, e o estado das impressoras
   por IPP (`Get-Printer-Attributes`, só leitura). Só redes privadas; só a rede em que a
