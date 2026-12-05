@@ -26,7 +26,8 @@ PrivateTmp=true
 PrivateDevices=true
 ProtectKernelTunables=true
 ProtectControlGroups=true
-RestrictAddressFamilies=AF_INET AF_INET6
+# AF_NETLINK é o que o Linux usa para listar as interfaces: a descoberta precisa dele.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK
 ReadWritePaths=/var/lib/vigia-coletor
 # Para acompanhar arquivos de log de outros serviços, dê leitura ao grupo certo:
 # SupplementaryGroups=adm
