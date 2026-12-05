@@ -124,6 +124,9 @@ pub(crate) fn hostname() -> String {
 pub(crate) struct Monitor {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     ticks: Option<(u64, u64)>,
+    /// No Windows: os tempos de processador da leitura anterior.
+    #[cfg(windows)]
+    windows: crate::host_windows::Sampler,
 }
 
 impl Monitor {
@@ -174,6 +177,9 @@ impl Monitor {
             if let Some(swap) = inventory::swap_used_percent() { readable.raw("swap_used_percent", &swap); }
             if let Some(failed) = inventory::failed_services() { readable.uint("failed_services_count", failed.len() as u64); }
         }
+        // No Windows, tudo numa chamada só do PowerShell; a carga não existe lá.
+        #[cfg(windows)]
+        self.windows.sample(at, &mut metrics, &mut readable);
         let name = hostname();
         let mut event = crate::json::Object::new();
         event.str("type", "host.metrics").uint("schema_version", 1).str("resource_id", &format!("host:{name}"))

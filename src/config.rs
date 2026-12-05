@@ -652,16 +652,16 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
                                       input: telemetry_input(&prefix)?, names: Vec::new(), wan: Vec::new() });
     }
     let host_metrics = if seen.keys().any(|key| key.starts_with("host_metrics.")) {
-        if !cfg!(any(target_os = "linux", target_os = "macos")) {
-            return Err(Invalid("`host_metrics` is available on Linux and macOS".into()));
+        if !cfg!(any(target_os = "linux", target_os = "macos", windows)) {
+            return Err(Invalid("`host_metrics` is available on Linux, macOS and Windows".into()));
         }
         Some(HostMetrics { every: number("host_metrics.every", 60, 15, 3600)?, input: telemetry_input("host_metrics")? })
     } else { None };
     // A ficha da máquina vem com as medidas dela (de hora em hora, por omissão), ou sozinha;
     // `host_inventory.every = 0` a desliga. A fonte e a chave, se não ditas, são as das medidas.
     let host_inventory = if seen.keys().any(|key| key.starts_with("host_inventory.") || key.starts_with("host_metrics.")) {
-        if !cfg!(any(target_os = "linux", target_os = "macos")) {
-            return Err(Invalid("`host_inventory` is available on Linux and macOS".into()));
+        if !cfg!(any(target_os = "linux", target_os = "macos", windows)) {
+            return Err(Invalid("`host_inventory` is available on Linux, macOS and Windows".into()));
         }
         let every = number("host_inventory.every", 3600, 0, 86_400)?;
         if every != 0 && every < 300 {
@@ -673,9 +673,10 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
         let source = source_of("host_inventory", &source_of("host_metrics", "observacao")?)?;
         (every != 0).then_some(HostInventory { every, input: Input { udp: None, tcp: None, source, key } })
     } else { None };
-    // As impressoras da própria máquina (as filas do CUPS) vão com as medidas dela, no mesmo
-    // ritmo e para a mesma fonte; com só a ficha, a cada minuto, para a fonte da ficha.
-    let host_printers = if yes("host_printers")? && cfg!(any(target_os = "linux", target_os = "macos")) {
+    // As impressoras da própria máquina (as filas do CUPS; no Windows, as do spooler) vão com
+    // as medidas dela, no mesmo ritmo e para a mesma fonte; com só a ficha, a cada minuto, para
+    // a fonte da ficha.
+    let host_printers = if yes("host_printers")? && cfg!(any(target_os = "linux", target_os = "macos", windows)) {
         host_metrics.clone().or_else(|| host_inventory.as_ref().map(|i| HostMetrics { every: 60, input: i.input.clone() }))
     } else { None };
     let discovery = if seen.keys().any(|key| key.starts_with("discovery.")) {
@@ -797,9 +798,9 @@ mod tests {
         // Gerido de longe, a chave do coletor serve para o que se mede.
         let own = "vigia = https://v\ndir = /q\ncollector.key = own\nsnmp_poll.1.target = 192.168.1.1\nsnmp_poll.1.community = c";
         assert_eq!(parse(own, &read).unwrap().snmp_polls[0].input.key, "own");
-        // As medidas do equipamento existem so onde ha o que medir: Linux e macOS.
+        // As medidas do equipamento existem so onde ha o que medir: Linux, macOS e Windows.
         let with_host = parse(&format!("{own}\nhost_metrics.every = 60"), &read);
-        if cfg!(any(target_os = "linux", target_os = "macos")) {
+        if cfg!(any(target_os = "linux", target_os = "macos", windows)) {
             let c = with_host.unwrap();
             assert_eq!(c.host_metrics.as_ref().map(|h| h.input.key.as_str()), Some("own"));
         } else {
@@ -812,7 +813,7 @@ mod tests {
         let read = |path: &str| (path == "/k").then(|| "from-file\n".to_string());
         let base = "vigia = https://v\ndir = /q\ncollector.key = own\n";
         let parsed = parse(&format!("{base}host_metrics.every = 60\nhost_metrics.source = maquinas"), &read);
-        if !cfg!(any(target_os = "linux", target_os = "macos")) {
+        if !cfg!(any(target_os = "linux", target_os = "macos", windows)) {
             assert!(parsed.is_err());
             assert!(parse(&format!("{base}host_inventory.every = 3600"), &read).is_err());
             return;
@@ -934,7 +935,7 @@ mod tests {
         let read = |_: &str| Some("source-key".into());
         let base = "vigia = https://v\ndir = /q\ncollector.key = own\n";
         let host = |more: &str| parse(&format!("{base}{more}"), &read).map(|c| c.host_printers.map(|p| (p.every, p.input.source)));
-        if cfg!(any(target_os = "linux", target_os = "macos")) {
+        if cfg!(any(target_os = "linux", target_os = "macos", windows)) {
             assert_eq!(host("host_metrics.every = 30").unwrap(), Some((30, "observacao".into())));
             assert_eq!(host("host_metrics.every = 30\nhost_printers = yes").unwrap(), Some((30, "observacao".into())));
             assert_eq!(host("host_metrics.every = 30\nhost_printers = no").unwrap(), None);

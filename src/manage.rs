@@ -156,8 +156,8 @@ pub fn defaults(local: &str, network: Option<&str>) -> Option<String> {
         return None;
     }
     let mut out = String::from("heartbeat.every = 30\n");
-    // As medidas só existem no Linux e no macOS.
-    if cfg!(any(target_os = "linux", target_os = "macos")) {
+    // As medidas (e a ficha, que vem com elas) existem no Linux, no macOS e no Windows.
+    if cfg!(any(target_os = "linux", target_os = "macos", windows)) {
         out.push_str("host_metrics.every = 60\nhost_metrics.source = observacao\n");
     }
     // A descoberta, no Linux, no macOS e no Windows, quando a rede se inferiu.
@@ -171,7 +171,7 @@ pub fn defaults(local: &str, network: Option<&str>) -> Option<String> {
 
 /// A frase do log que diz o que o padrão roda.
 fn defaults_said(network: Option<&str>) -> String {
-    let host = if cfg!(any(target_os = "linux", target_os = "macos")) { "host metrics" } else { "the heartbeat" };
+    let host = if cfg!(any(target_os = "linux", target_os = "macos", windows)) { "host metrics" } else { "the heartbeat" };
     let what = match network {
         _ if !cfg!(any(target_os = "linux", target_os = "macos", windows)) => host.to_string(),
         Some(network) => format!("{host} and discovery of {network}"),
@@ -518,8 +518,8 @@ mod tests {
         assert_eq!(effective(local, ""), "vigia = https://v\nname = dc-sp\ndir = /q\ncollector.key = k\nsnmp.names_file = /etc/names\n");
     }
 
-    /// Onde há medidas da máquina (no Windows o padrão é o sinal de vida e a descoberta).
-    const FULL: bool = cfg!(any(target_os = "linux", target_os = "macos"));
+    /// Onde há medidas da máquina: Linux, macOS e Windows.
+    const FULL: bool = cfg!(any(target_os = "linux", target_os = "macos", windows));
 
     #[test]
     fn a_new_collector_runs_the_defaults_until_told_otherwise() {
@@ -532,6 +532,8 @@ mod tests {
         if FULL {
             let host = c.host_metrics.unwrap();
             assert_eq!((host.every, host.input.source.as_str(), host.input.key.as_str()), (60, "observacao", "vgk_col"));
+            // a ficha da máquina vem com as medidas, de hora em hora
+            assert_eq!(c.host_inventory.as_ref().map(|i| i.every), Some(3600));
             assert_eq!(defaults_said(Some("192.168.0.0/24")), "running the defaults until told otherwise: host metrics and discovery of 192.168.0.0/24");
         } else {
             assert!(c.host_metrics.is_none());

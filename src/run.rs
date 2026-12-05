@@ -772,6 +772,14 @@ pub fn start(config: &Config, sink: Arc<dyn Sink>, log: Arc<dyn Fn(&str) + Send 
         telemetry(&mut running, &sink, &shared, printers.input, spool, "vigia-host-printers", every,
                   move |_, emit| crate::discovery::cups::cycle(every, emit))?;
     }
+    // No Windows, as do spooler (as USB também), no mesmo ritmo.
+    #[cfg(windows)]
+    if let Some(printers) = config.host_printers.clone() {
+        let spool = Spool::open(&config.dir.join("host-printers"), config.queue_bytes)?;
+        let every = printers.every;
+        telemetry(&mut running, &sink, &shared, printers.input, spool, "vigia-host-printers", every,
+                  move |_, emit| crate::host_windows::printers_cycle(every, emit))?;
+    }
 
     if let Some(host) = config.host_metrics.clone() {
         let spool = Spool::open(&config.dir.join("host-metrics"), config.queue_bytes)?;
@@ -783,7 +791,7 @@ pub fn start(config: &Config, sink: Arc<dyn Sink>, log: Arc<dyn Fn(&str) + Send 
 
     // A ficha da máquina: ao subir e de tanto em tanto tempo. Quando ela ligou fica guardado,
     // para a próxima ficha dizer se religou.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     if let Some(inventory) = config.host_inventory.clone() {
         let spool = Spool::open(&config.dir.join("host-inventory"), config.queue_bytes)?;
         let (every, saved) = (inventory.every, config.dir.join("host-inventory.json"));

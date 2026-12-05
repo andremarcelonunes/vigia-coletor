@@ -73,7 +73,7 @@ tela do coletor e vai para a fonte `observacao` do vigia, só para as regras.
   (`/proc/loadavg`; no macOS o `vm.loadavg`), `temperature_c` (a primeira zona térmica do
   Linux; no macOS fica de fora), `top_processes` (até 5 `{name, cpu_percent, memory_mb}`, pelo
   `ps`), `disk_free_gb` (da raiz), `swap_used_percent` (quando há troca) e
-  `failed_services_count`. Linux e macOS.
+  `failed_services_count`. Linux, macOS e Windows (abaixo).
 - `host_inventory.every`: a ficha da máquina, no fato `host.inventory`, ao subir e de hora em
   hora (por omissão; `0` desliga). Vem com `host_metrics.*`, para a mesma fonte e com a mesma
   chave, a menos que `host_inventory.source` e `.key` digam outras; diz-se de longe como elas.
@@ -87,7 +87,29 @@ tela do coletor e vai para a fonte `observacao` do vigia, só para as regras.
   Linux; no macOS, o que o `launchctl list` mostra parado com erro, fora os da Apple),
   `logged_users` (do `who`) e `battery` (`{percent, charging}`, quando há uma). O que não se
   lê fica de fora, sem derrubar o fato; cada comando tem 5 s. GB são de 2^30 bytes, como o
-  `df -h`. Linux e macOS.
+  `df -h`. Linux, macOS e Windows.
+- **No Windows**, as medidas e a ficha vêm do CIM, numa chamada só do PowerShell por ciclo
+  (`-EncodedCommand`, a saída em JSON), com 20 s de prazo: passado ele, o PowerShell é morto e
+  o fato sai sem o que ele diria. Nas medidas: `cpu_percent` (o `LoadPercentage` dos
+  processadores, na média), `memory_used_percent`, `disk_used_percent` e `disk_free_gb` (do
+  disco do sistema), `uptime_seconds`, `top_processes` (pela diferença do tempo de processador
+  entre dois ciclos, em % de um núcleo como o `ps`; o primeiro ciclo não tem),
+  `swap_used_percent` (o arquivo de paginação) e `failed_services_count`; a carga não existe
+  no Windows e fica de fora. Um serviço falhou quando é automático, não está rodando e não
+  parou bem (código de saída diferente de 0; os de início atrasado que ainda não subiram, 1077,
+  ficam de fora). Na ficha, os mesmos campos: `os` (o nome e a versão, `23H2`), `kernel`
+  (`Windows NT 10.0.22631.4602`), `arch`, `disks` por letra (`mount` `C:`, `device`
+  `\\.\PhysicalDrive0`, `smart_health` pelo `HealthStatus` do disco físico), `interfaces`
+  (o nome que a pessoa vê, `Wi-Fi`), `printers` (`{name, state, default, shared, port, driver,
+  connection, jobs}`, com `state` `idle`, `printing`, `warmup`, `offline`, `paused`,
+  `paper_out`, `jammed`, `error`, `other` ou `unknown`), `logged_users` (`query user` e o
+  usuário do console) e `battery`; e o que só o Windows tem: `antivirus` (`[{name, enabled,
+  up_to_date}]`, da Central de Segurança; não existe no Windows Server), `defender`
+  (`{enabled, realtime, signatures_age_days}`), `firewall` (`{domain, private, public}`),
+  `updates_pending` (do Windows Update, no que ele já sabe, sem ir à rede; uma busca à parte
+  com 30 s de prazo, que fica de fora se passa dele), `last_update` (o hotfix mais novo),
+  `bitlocker` (o disco do sistema, quando se lê: pede administrador) e `domain` (`{name,
+  joined}`).
 - `discovery.network = 192.168.0.0/24`, `.every`: os dispositivos da rede declarada (cache de
   vizinhos, mDNS/DNS-SD, SSDP), classificados pelo que anunciam, e o estado das impressoras
   por IPP (`Get-Printer-Attributes`, só leitura). Só redes privadas; só a rede em que a
@@ -138,8 +160,13 @@ tela do coletor e vai para a fonte `observacao` do vigia, só para as regras.
   `host`, `method = ipp`, `connection` (`usb`, `network` ou `other`, pelo device-uri),
   `model`, `status` (`idle`, `printing`, `stopped`), `errors` (os mesmos nomes, tirados de
   printer-state-reasons), `reasons`, `supplies` (de marker-names, -colors, -levels e -types;
-  níveis negativos ficam `unknown`), `jobs` e `accepting_jobs`. Sem CUPS, nada. Linux e
-  macOS; no Windows, o agente da máquina cobre as impressoras locais.
+  níveis negativos ficam `unknown`), `jobs` e `accepting_jobs`. Sem CUPS, nada. No
+  Windows, as impressoras do spooler (Win32_Printer, numa chamada do PowerShell com 20 s de
+  prazo): USB, de rede ou compartilhadas, sem as virtuais (PDF, XPS, OneNote, fax), com
+  `method = spooler`, `connection` pela porta (USB/DOT4, TCP/IP, WSD, `\\servidor\fila`),
+  `model` (o driver), `status` (`idle`, `printing`, `warmup`, `other` ou `unknown`), `errors`
+  (do `DetectedErrorState`, mais `offline` quando fora de linha), `supplies` vazio (o spooler
+  não os diz), `jobs` (Win32_PrintJob), `port`, `default` e `shared`.
 - `site = loja-12`: o lugar onde o coletor está, carimbado em cada evento que sai.
 
 Cada fato diz `type`, `resource_id`, `observed_at`, `ttl_seconds` e `status`, e vai pela mesma
@@ -212,8 +239,8 @@ host metrics and discovery of 192.168.0.0/24`; se a rede não se infere (sem rot
 uma rede que não é privada), roda sem a descoberta e diz isso. Assim que uma versão chega de
 longe, só ela vale, a não ser que não traga entrada nenhuma (texto vazio, ou só `site`
 e `heartbeat.*`): uma versão de longe sem nada dentro ainda significa o padrão. Quem não quer o padrão diz qualquer entrada no arquivo da máquina (até
-`heartbeat.off = yes`). No Windows, por ora, o padrão é o sinal de vida e a descoberta da
-rede inferida (`the heartbeat and discovery of 192.168.0.0/24`).
+`heartbeat.off = yes`). No Windows o padrão é o mesmo: o sinal de vida, as medidas e a ficha
+da máquina, e a descoberta da rede inferida.
 
 ## Limites
 

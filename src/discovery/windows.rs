@@ -169,7 +169,7 @@ fn system_program(relative: &str, name: &str) -> String {
     std::env::var("SystemRoot").map(|root| format!("{root}\\{relative}")).unwrap_or_else(|_| name.to_string())
 }
 
-/// Pergunta ao PowerShell, com o prazo dos outros comandos do sistema (5 s).
+/// Pergunta ao PowerShell, com o prazo dele (`host_inventory::POWERSHELL_WAIT`, 20 s).
 #[cfg(windows)]
 fn ask() -> Option<Snapshot> {
     let program = system_program("System32\\WindowsPowerShell\\v1.0\\powershell.exe", "powershell");

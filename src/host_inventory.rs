@@ -3,7 +3,7 @@
 //! quem está logado e a bateria. Tudo pelo que o sistema diz, sem privilégio: o que não se lê
 //! fica de fora, e nunca derruba o fato. Os leitores de texto são separados de quem pergunta,
 //! para serem testados com saídas capturadas; `host.metrics` usa alguns deles também.
-// Os leitores de um sistema ficam sem uso no outro (e todos no Windows), mas são testados em todos.
+// Os leitores de um sistema ficam sem uso no outro (e no Windows, que lê pelo `host_windows`), mas são testados em todos.
 #![allow(dead_code)]
 
 use crate::json;
@@ -11,6 +11,8 @@ use std::time::Duration;
 
 /// Até onde se espera um comando do sistema.
 const WAIT: Duration = Duration::from_secs(5);
+/// Até onde se espera o PowerShell, que só para subir pode passar de 5 s num computador lento.
+pub(crate) const POWERSHELL_WAIT: Duration = Duration::from_secs(20);
 /// O que se lê, no máximo, da saída de um comando.
 const MAX_OUTPUT: u64 = 1 << 20;
 
@@ -21,12 +23,35 @@ pub(crate) struct Ran {
 }
 
 /// Roda um comando do sistema, sem entrada, em C (números com ponto, frases em inglês), e
-/// espera no máximo `WAIT`: passado isso, é morto. `None` quando não existe ou não sobe.
+/// espera no máximo `WAIT` (`POWERSHELL_WAIT`, se é o PowerShell): passado isso, é morto.
+/// `None` quando não existe ou não sobe.
 pub(crate) fn run(program: &str, args: &[&str]) -> Option<Ran> {
+    run_for(program, args, wait_for(program))
+}
+
+/// O prazo de um programa: o do PowerShell (`powershell`, `powershell.exe`, `pwsh`, por
+/// qualquer caminho), ou o de todos.
+pub(crate) fn wait_for(program: &str) -> Duration {
+    let name = program.rsplit(['\\', '/']).next().unwrap_or(program).to_ascii_lowercase();
+    let name = name.trim_end_matches(".exe");
+    if name == "powershell" || name == "pwsh" { POWERSHELL_WAIT } else { WAIT }
+}
+
+/// Como `run`, com outro prazo: para o que se sabe demorado (no Windows, a ficha inteira numa
+/// chamada só, e a busca de atualizações).
+pub(crate) fn run_for(program: &str, args: &[&str], wait: Duration) -> Option<Ran> {
     use std::io::Read;
     use std::process::{Command, Stdio};
-    let mut child = Command::new(program).args(args).env("LC_ALL", "C").env("LANG", "C")
-        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let mut command = Command::new(program);
+    command.args(args).env("LC_ALL", "C").env("LANG", "C").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    // No Windows, sem abrir uma janela de console a cada pergunta.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = command.spawn().ok()?;
     let stdout = child.stdout.take()?;
     let (tx, rx) = std::sync::mpsc::channel();
     // Quem lê fica preso até o fim da saída: num fio à parte, para a espera ter prazo.
@@ -35,8 +60,8 @@ pub(crate) fn run(program: &str, args: &[&str]) -> Option<Ran> {
         let _ = stdout.take(MAX_OUTPUT).read_to_end(&mut bytes);
         let _ = tx.send(bytes);
     });
-    let deadline = std::time::Instant::now() + WAIT;
-    let bytes = rx.recv_timeout(WAIT).ok();
+    let deadline = std::time::Instant::now() + wait;
+    let bytes = rx.recv_timeout(wait).ok();
     let code = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status.code(),
@@ -52,7 +77,7 @@ pub(crate) fn run(program: &str, args: &[&str]) -> Option<Ran> {
 }
 
 /// Um texto JSON, com as aspas.
-fn quoted(text: &str) -> String {
+pub(crate) fn quoted(text: &str) -> String {
     let mut out = String::new();
     json::text(&mut out, text);
     out
@@ -64,7 +89,7 @@ pub(crate) fn array(items: impl IntoIterator<Item = String>) -> String {
 }
 
 /// Uma lista JSON de textos.
-fn texts<'a>(items: impl IntoIterator<Item = &'a String>) -> String {
+pub(crate) fn texts<'a>(items: impl IntoIterator<Item = &'a String>) -> String {
     array(items.into_iter().map(|s| quoted(s)))
 }
 
@@ -362,6 +387,8 @@ pub(crate) fn check_reboot(path: &std::path::Path, boot: u64) -> bool {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use platform::{failed_services, inventory, swap_used_percent, temperature_c, top};
+#[cfg(windows)]
+pub(crate) use crate::host_windows::inventory;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod platform {
@@ -674,6 +701,15 @@ mod platform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_powershell_has_more_time() {
+        assert_eq!(wait_for("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\PowerShell.exe"), POWERSHELL_WAIT);
+        assert_eq!(wait_for("powershell"), POWERSHELL_WAIT);
+        assert_eq!(wait_for("/usr/local/bin/pwsh"), POWERSHELL_WAIT);
+        assert_eq!(wait_for("smartctl"), WAIT);
+        assert_eq!(wait_for("C:\\tools\\powershell-helper.exe"), WAIT);
+    }
 
     #[test]
     fn reads_the_name_of_the_system() {
