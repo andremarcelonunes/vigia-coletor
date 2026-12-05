@@ -145,26 +145,40 @@ fn serve(ready: Ready, stop: &AtomicBool) -> Result<bool, String> {
 }
 
 /// Passa o bastão a uma versão mais nova guardada em `<dir>/program/`, se há uma que serve
-/// (ver `program`), e sai com o código dela quando ela termina. Do arquivo da máquina só se
-/// leem `dir` e `collector.update_key_file`, linha a linha, sem a leitura completa: uma versão
-/// mais nova pode entender opções que esta não entende, e é ela quem deve julgá-las.
-fn hand_over(path: &str, args: &[String]) {
-    let Ok(text) = std::fs::read_to_string(path) else { return };
+/// (ver `program`), e dá o código dela quando ela termina; `None` quando este roda ele mesmo.
+/// Do arquivo da máquina só se leem `dir` e `collector.update_key_file`, linha a linha, sem a
+/// leitura completa: uma versão mais nova pode entender opções que esta não entende, e é ela
+/// quem deve julgá-las.
+fn hand_over(path: &str, args: &[String]) -> Option<i32> {
+    let text = std::fs::read_to_string(path).ok()?;
     let get = |key: &str| {
         text.lines().map(str::trim).filter(|l| !l.starts_with('#')).filter_map(|l| l.split_once('=')).find(|(k, _)| k.trim() == key).map(|(_, v)| v.trim().to_string())
     };
-    let Some(dir) = get("dir") else { return };
+    let dir = get("dir")?;
     let key = match get("collector.update_key_file") {
         // Uma chave que não se lê: a leitura completa diz por quê, e este roda.
-        Some(file) => match std::fs::read_to_string(&file).ok().and_then(|k| chave_de_lancamento::ler(&k)) {
-            Some(key) => key,
-            None => return,
-        },
+        Some(file) => chave_de_lancamento::ler(&std::fs::read_to_string(&file).ok()?)?,
         None => chave_de_lancamento::compilada(),
     };
-    if let Some(code) = program::hand_over(std::path::Path::new(&dir), &key, env!("CARGO_PKG_VERSION"), args, &log) {
-        std::process::exit(code);
+    program::hand_over(std::path::Path::new(&dir), &key, env!("CARGO_PKG_VERSION"), &program::child_args(args), &log)
+}
+
+/// O que manda parar um programa de console: no Windows, o filho que recebeu o bastão do
+/// serviço para com o CTRL_BREAK que ele manda, e quem roda à mão, com Ctrl+C; os dois saem
+/// por `serve`, com a fila no disco. Nos outros sistemas é o sinal que mata.
+static STOP: AtomicBool = AtomicBool::new(false);
+
+#[cfg(windows)]
+fn stop_on_console_events() {
+    use windows_sys::Win32::System::Console::{SetConsoleCtrlHandler, CTRL_LOGOFF_EVENT};
+    // O fim de sessão de um usuário não é parada.
+    unsafe extern "system" fn asked(kind: u32) -> i32 {
+        if kind != CTRL_LOGOFF_EVENT {
+            STOP.store(true, Ordering::SeqCst);
+        }
+        1
     }
+    unsafe { SetConsoleCtrlHandler(Some(asked), 1) };
 }
 
 /// Sobe de novo, agora com o programa novo no lugar do antigo.
@@ -209,11 +223,13 @@ mod service {
 
     pub const NAME: &str = "vigia-coletor";
     static PATH: OnceLock<String> = OnceLock::new();
+    static ARGS: OnceLock<Vec<String>> = OnceLock::new();
 
     define_windows_service!(ffi_main, service_main);
 
-    pub fn run(path: String) -> Result<(), String> {
+    pub fn run(path: String, args: Vec<String>) -> Result<(), String> {
         let _ = PATH.set(path);
+        let _ = ARGS.set(args);
         service_dispatcher::start(NAME, ffi_main).map_err(|e| format!("could not run as a service (start it with the service manager, not by hand): {e}"))
     }
 
@@ -223,6 +239,8 @@ mod service {
         let handle = match service_control_handler::register(NAME, move |control| match control {
             ServiceControl::Stop | ServiceControl::Shutdown => {
                 asked.store(true, Ordering::SeqCst);
+                // E ao filho, se o bastão foi passado.
+                program::stop();
                 ServiceControlHandlerResult::NoError
             }
             ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
@@ -240,7 +258,20 @@ mod service {
             wait_hint: Duration::from_secs(10),
             process_id: None,
         };
-        let outcome = prepare(PATH.get().map(String::as_str).unwrap_or("")).and_then(|ready| {
+        let path = PATH.get().map(String::as_str).unwrap_or("");
+        // Antes de tudo, como fora do serviço: se há uma versão mais nova baixada, é ela que
+        // roda, como filho deste, e o serviço fica no ar enquanto ela fica.
+        let _ = handle.set_service_status(status(ServiceState::Running, 0));
+        if let Some(code) = hand_over(path, ARGS.get().map(Vec::as_slice).unwrap_or(&[])) {
+            // Saiu com erro sem que se mandasse parar: sair sem se despedir, para o Windows
+            // subir o serviço de novo, como faria com este.
+            if code != 0 && !stop.load(Ordering::SeqCst) {
+                std::process::exit(code);
+            }
+            let _ = handle.set_service_status(status(ServiceState::Stopped, 0));
+            return;
+        }
+        let outcome = prepare(path).and_then(|ready| {
             let _ = handle.set_service_status(status(ServiceState::Running, 0));
             serve(ready, &stop)
         });
@@ -289,7 +320,7 @@ fn main() {
     };
     if as_service {
         #[cfg(windows)]
-        if let Err(e) = service::run(path) {
+        if let Err(e) = service::run(path, args.clone()) {
             fail(e);
         }
         #[cfg(not(windows))]
@@ -299,7 +330,9 @@ fn main() {
     }
     // Antes de tudo: se há uma versão mais nova baixada, é ela que roda.
     if !check {
-        hand_over(&path, &args);
+        if let Some(code) = hand_over(&path, &args) {
+            std::process::exit(code);
+        }
     }
     let ready = prepare(&path).unwrap_or_else(|e| fail(e));
     if check {
@@ -313,8 +346,11 @@ fn main() {
         }
         return;
     }
-    // Como programa comum, fica no ar até ser morto: o que está na fila fica no disco.
-    match serve(ready, &AtomicBool::new(false)) {
+    // Como programa comum, fica no ar até ser morto (ou, no Windows, mandado parar pelo
+    // console): o que está na fila fica no disco.
+    #[cfg(windows)]
+    stop_on_console_events();
+    match serve(ready, &STOP) {
         Ok(true) => start_again(),
         Ok(false) => {}
         Err(e) => fail(e),

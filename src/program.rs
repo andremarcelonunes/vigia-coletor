@@ -24,6 +24,12 @@
 //! O filho sabe que é filho por `VIGIA_COLETOR_HANDED` no ambiente: não passa o bastão adiante
 //! e, quando ele mesmo se troca por uma versão mais nova, sai com `START_AGAIN` para o
 //! instalado escolher de novo, em vez de subir outra vez a si mesmo.
+//!
+//! No Windows o instalado é o serviço (`--service`) e o filho roda como programa de console,
+//! sem `--service` (ver `child_args`), na conta do serviço. Não há sinais: o filho sobe num
+//! grupo de processos próprio (`CREATE_NEW_PROCESS_GROUP`), no console do serviço (que o
+//! aloca, já que um serviço não tem um), e a parada que o gerente de serviços pede (`stop`)
+//! chega a ele como CTRL_BREAK. Se em 10 segundos ele não saiu, é terminado.
 
 use std::path::{Path, PathBuf};
 
@@ -36,10 +42,32 @@ pub const START_AGAIN: i32 = 3;
 /// Um filho que sai com erro antes disto, duas vezes seguidas, é marcado como falhado.
 pub const QUICK: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// Se este sistema passa o bastão. No Windows ainda não: lá o serviço teria de subir o filho e
-/// repassar a parada do gerente de serviços. TODO: fazer, e então `replace()` passa a escrever
-/// em `program/` também ali.
-pub const HANDS_OVER: bool = cfg!(any(target_os = "linux", target_os = "macos"));
+/// Se este sistema passa o bastão: Linux e macOS por sinais, Windows pelo console (ver
+/// `signals`). Onde não passa, `replace()` só troca o programa no lugar.
+pub const HANDS_OVER: bool = cfg!(any(target_os = "linux", target_os = "macos", windows));
+
+/// Os argumentos com que o filho sobe: os do instalado, sem `--service`. No Windows o serviço
+/// é o instalado; o filho é um programa de console sob ele, e não se apresenta ao gerente de
+/// serviços (que só fala com o processo que ele mesmo subiu).
+pub fn child_args(args: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut value = false;
+    for arg in args {
+        // O valor de `--config` passa como está, mesmo que se chame `--service`.
+        if !value && arg == "--service" {
+            continue;
+        }
+        value = !value && arg == "--config";
+        out.push(arg.clone());
+    }
+    out
+}
+
+/// Pede ao filho que pare: o gerente de serviços do Windows mandou parar. Sem filho no ar, só
+/// fica dito, e `hand_over` não sobe mais nenhum.
+pub fn stop() {
+    signals::stop();
+}
 
 const PREFIX: &str = "vigia-coletor-";
 
@@ -196,6 +224,9 @@ pub fn hand_over(dir: &Path, key: &[u8; 32], ours: &str, args: &[String], log: &
     }
     let mut quick: Option<(PathBuf, u32)> = None;
     loop {
+        if signals::stopping() {
+            return Some(0);
+        }
         let (path, version) = choose(dir, key, ours)?;
         log(&format!("handing over to version {version} ({})", path.display()));
         let started = std::time::Instant::now();
@@ -281,9 +312,76 @@ mod signals {
     pub fn stopping() -> bool {
         STOPPING.load(Ordering::SeqCst)
     }
+
+    pub fn stop() {
+        forward(libc::SIGTERM);
+    }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+/// No Windows: a parada chega por `stop` (o gerente de serviços) ou pelo console (Ctrl+C, quando
+/// o instalado roda à mão), e vai ao filho como CTRL_BREAK, que só alcança o grupo dele.
+#[cfg(windows)]
+mod signals {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::System::Console::{AllocConsole, GenerateConsoleCtrlEvent, SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_LOGOFF_EVENT};
+    use windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP;
+
+    static STOPPING: AtomicBool = AtomicBool::new(false);
+    static CONSOLE: std::sync::Once = std::sync::Once::new();
+    /// Quanto o filho tem para sair depois do CTRL_BREAK.
+    const GRACE: Duration = Duration::from_secs(10);
+
+    // O fim de sessão de um usuário chega também aos serviços, e não é parada.
+    unsafe extern "system" fn asked(kind: u32) -> i32 {
+        if kind != CTRL_LOGOFF_EVENT {
+            STOPPING.store(true, Ordering::SeqCst);
+        }
+        1
+    }
+
+    pub fn run(command: &mut std::process::Command) -> std::io::Result<std::process::ExitStatus> {
+        use std::os::windows::process::CommandExt;
+        CONSOLE.call_once(|| unsafe {
+            // Um serviço não tem console, e CTRL_BREAK só vai a quem divide um com quem o
+            // manda; o filho herda este. Quem já tem um (rodando à mão) fica com o seu.
+            AllocConsole();
+            SetConsoleCtrlHandler(Some(asked), 1);
+        });
+        let mut child = command.creation_flags(CREATE_NEW_PROCESS_GROUP).spawn()?;
+        let mut asked_at: Option<Instant> = None;
+        loop {
+            if let Some(status) = child.try_wait()? {
+                return Ok(status);
+            }
+            if STOPPING.load(Ordering::SeqCst) {
+                match asked_at {
+                    None => {
+                        // O grupo do filho tem o número dele.
+                        unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, child.id()) };
+                        asked_at = Some(Instant::now());
+                    }
+                    Some(at) if at.elapsed() >= GRACE => {
+                        let _ = child.kill();
+                        return child.wait();
+                    }
+                    Some(_) => {}
+                }
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    pub fn stopping() -> bool {
+        STOPPING.load(Ordering::SeqCst)
+    }
+
+    pub fn stop() {
+        STOPPING.store(true, Ordering::SeqCst);
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 mod signals {
     pub fn run(command: &mut std::process::Command) -> std::io::Result<std::process::ExitStatus> {
         command.status()
@@ -292,6 +390,8 @@ mod signals {
     pub fn stopping() -> bool {
         false
     }
+
+    pub fn stop() {}
 }
 
 #[cfg(test)]
@@ -302,6 +402,16 @@ mod tests {
     fn versions_are_compared_number_by_number() {
         assert!(newer("0.10.0", "0.9.1") && newer("1.0.0", "0.99.99") && newer("0.8.2", "0.8.1") && newer("0.8.1.1", "0.8.1"));
         assert!(!newer("0.8.1", "0.8.1") && !newer("0.8.0", "0.8.1") && !newer("0.8.1-rc1", "0.8.1.1"));
+    }
+
+    #[test]
+    fn the_child_runs_without_service() {
+        let args = |list: &[&str]| list.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        assert_eq!(child_args(&args(&["--config", r"C:\ProgramData\vigia-coletor\coletor.conf", "--service"])), args(&["--config", r"C:\ProgramData\vigia-coletor\coletor.conf"]));
+        assert_eq!(child_args(&args(&["--service", "--config", "/etc/vigia-coletor.conf"])), args(&["--config", "/etc/vigia-coletor.conf"]));
+        assert_eq!(child_args(&args(&["--config", "/etc/vigia-coletor.conf"])), args(&["--config", "/etc/vigia-coletor.conf"]));
+        // Um arquivo chamado `--service` ainda é o arquivo.
+        assert_eq!(child_args(&args(&["--config", "--service", "--service"])), args(&["--config", "--service"]));
     }
 
     #[test]

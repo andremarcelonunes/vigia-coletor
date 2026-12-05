@@ -32,8 +32,9 @@ libc = "0.2"
 # Só no Windows: para o coletor se apresentar ao sistema como um serviço.
 [target.'cfg(windows)'.dependencies]
 windows-service = "0.7"
-# O log de eventos do Windows, pela API do sistema.
-windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_Security", "Win32_System_EventLog", "Win32_System_Threading"] }
+# O log de eventos do Windows, pela API do sistema; e o console, para o serviço parar o filho
+# que recebeu o bastão.
+windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Console", "Win32_System_EventLog", "Win32_System_Threading"] }
 
 [features]
 # Com TLS por padrão. Sem ele o coletor só fala HTTP: serve para conferir, de uma máquina,
