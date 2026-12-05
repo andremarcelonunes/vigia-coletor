@@ -65,6 +65,9 @@ tela do coletor e vai para a fonte `observacao` do vigia, só para as regras.
   `defCommunity`), `.every`: o roteador ou o switch por SNMP v2c, só leitura — identidade,
   tempo no ar e cada interface com estado, tráfego, erros e descartes, com as taxas entre
   duas leituras. Um equipamento por número: `snmp_poll.2.target`, e assim por diante.
+  `snmp_poll.1.wan = inf.4094, inf.4093` marca as interfaces que são links de internet
+  (`role = wan` no fato) e `snmp_poll.1.names = inf.4094=WAN1 Vivo, inf.4093=WAN2 Claro` dá a
+  elas o nome pelo qual as pessoas as conhecem (`interface`; o do equipamento fica em `ifname`).
 - `host_metrics.every`: a máquina em que roda — CPU, memória, disco, carga, tempo no ar.
   Linux e macOS.
 - `discovery.network = 192.168.0.0/24`, `.every`: os dispositivos da rede declarada (cache de

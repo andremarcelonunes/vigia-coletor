@@ -215,7 +215,11 @@ impl Poller {
             let mut event = fact("snmp.interface.observed", &format!("{resource}:if:{index}"), status);
             event.str("device", &name).str("ip", &target).uint("if_index", *index as u64);
             // O que se lê de relance: a interface, se está no ar, quanto passa, o que falha.
-            match row.get("name") { Some(Value::Text(text)) if !text.is_empty() => { event.str("interface", text); } _ => { event.str("interface", &format!("if{index}")); } }
+            let ifname = match row.get("name") { Some(Value::Text(text)) if !text.is_empty() => text.clone(), _ => format!("if{index}") };
+            // Pelo nome que as pessoas usam, quando há um; e se é um link de internet.
+            let alias = config.names.iter().find(|(name, _)| *name == ifname).map(|(_, alias)| alias.as_str());
+            event.str("interface", alias.unwrap_or(&ifname)).str("ifname", &ifname);
+            if config.wan.iter().any(|w| *w == ifname) { event.str("role", "wan"); }
             if let Some(oper) = value_of(row, "oper_status") { event.raw("up", if oper == 1 { "true" } else { "false" }); }
             if let Some(speed) = value_of(row, "speed_mbps") { event.uint("speed_mbps", speed); }
             event.uint("errors", value_of(row, "in_errors").unwrap_or(0) + value_of(row, "out_errors").unwrap_or(0))

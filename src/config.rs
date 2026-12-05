@@ -175,6 +175,10 @@ pub struct SnmpPoll {
     pub community: String,
     pub every: u64,
     pub input: Input,
+    /// Os nomes pelos quais as pessoas conhecem as interfaces: `inf.4094=WAN1 Vivo`.
+    pub names: Vec<(String, String)>,
+    /// As interfaces que são links de internet, pelo nome que o equipamento dá.
+    pub wan: Vec<String>,
 }
 
 impl std::fmt::Debug for SnmpPoll {
@@ -296,7 +300,7 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
         let user = key.strip_prefix("snmp.v3.").and_then(|r| r.split_once('.')).is_some_and(|(n, f)| n.parse::<u32>().is_ok() && matches!(f, "user" | "auth" | "auth_password" | "auth_password_file" | "priv" | "priv_password" | "priv_password_file"));
         let exec = key.strip_prefix("exec.").and_then(|r| r.split_once('.')).is_some_and(|(n, f)| n.parse::<u32>().is_ok() && matches!(f, "command" | "name" | "match" | "severity" | "source" | "key" | "key_file"));
         // E os equipamentos consultados: snmp_poll.1.target, .community, .credentials_file, .every, .source, .key, .key_file.
-        let poll = key.strip_prefix("snmp_poll.").and_then(|r| r.split_once('.')).is_some_and(|(n, f)| n.parse::<u32>().is_ok() && matches!(f, "target" | "community" | "credentials_file" | "every" | "source" | "key" | "key_file"));
+        let poll = key.strip_prefix("snmp_poll.").and_then(|r| r.split_once('.')).is_some_and(|(n, f)| n.parse::<u32>().is_ok() && matches!(f, "target" | "community" | "credentials_file" | "every" | "source" | "key" | "key_file" | "names" | "wan"));
         if !KNOWN.contains(&key) && !numbered && !user && !exec && !poll {
             return Err(Invalid(format!("line {}: `{key}` is not a setting of the collector", n + 1)));
         }
@@ -562,7 +566,15 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
         if community.is_empty() || community.len() > 255 || community.chars().any(|c| c.is_control() || c == '"') {
             return Err(Invalid(format!("`{prefix}.community` is not a community string")));
         }
-        snmp_polls.push(SnmpPoll { name: format!("snmp-poll-{n}"), destination, community, every: number(&format!("{prefix}.every"), 60, 15, 3600)?, input: telemetry_input(&prefix)? });
+        let list = |key: &str| -> Vec<String> { get(&format!("{prefix}.{key}")).map(|v| v.split(',').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect()).unwrap_or_default() };
+        let mut names = Vec::new();
+        for pair in list("names") {
+            let Some((ifname, alias)) = pair.split_once('=') else {
+                return Err(Invalid(format!("`{prefix}.names`: {pair:?} is not `interface=name`")));
+            };
+            names.push((ifname.trim().to_string(), alias.trim().chars().take(64).collect()));
+        }
+        snmp_polls.push(SnmpPoll { name: format!("snmp-poll-{n}"), destination, community, every: number(&format!("{prefix}.every"), 60, 15, 3600)?, input: telemetry_input(&prefix)?, names, wan: list("wan") });
     }
     let host_metrics = if seen.keys().any(|key| key.starts_with("host_metrics.")) {
         if !cfg!(any(target_os = "linux", target_os = "macos")) {
@@ -654,7 +666,10 @@ mod tests {
             _ => None,
         };
         let base = "vigia = https://v\ndir = /q\nsite = loja-12\nsnmp_poll.1.target = 192.168.1.1\nsnmp_poll.1.credentials_file = /credentials\nsnmp_poll.1.key_file = /source\n";
-        let config = parse(&format!("{base}snmp_poll.3.target = 10.0.0.2:1161\nsnmp_poll.3.community = public\nsnmp_poll.3.every = 30\nsnmp_poll.3.source = rede\nsnmp_poll.3.key = k"), &read).unwrap();
+        let config = parse(&format!("{base}snmp_poll.3.target = 10.0.0.2:1161\nsnmp_poll.3.community = public\nsnmp_poll.3.every = 30\nsnmp_poll.3.source = rede\nsnmp_poll.3.key = k\nsnmp_poll.3.names = inf.4094=WAN1 Vivo, inf.4093 = WAN2 Claro\nsnmp_poll.3.wan = inf.4094, inf.4093"), &read).unwrap();
+        assert_eq!(config.snmp_polls[1].names, [("inf.4094".to_string(), "WAN1 Vivo".to_string()), ("inf.4093".to_string(), "WAN2 Claro".to_string())]);
+        assert_eq!(config.snmp_polls[1].wan, ["inf.4094", "inf.4093"]);
+        assert!(parse(&format!("{base}snmp_poll.3.target = 10.0.0.2\nsnmp_poll.3.community = c\nsnmp_poll.3.key = k\nsnmp_poll.3.names = semigual"), &read).is_err());
         assert_eq!(config.site.as_deref(), Some("loja-12"));
         let names: Vec<_> = config.snmp_polls.iter().map(|p| (p.name.as_str(), p.destination.to_string(), p.every, p.input.source.as_str())).collect();
         assert_eq!(names, [("snmp-poll-1", "192.168.1.1:161".into(), 60, "observacao"), ("snmp-poll-3", "10.0.0.2:1161".into(), 30, "rede")]);
