@@ -36,6 +36,8 @@ pub struct Config {
     pub discovery: Option<Discovery>,
     /// As filas do CUPS da própria máquina (`host_printers`), no ritmo das medidas dela.
     pub host_printers: Option<HostMetrics>,
+    /// Os dispositivos USB da própria máquina (`host_usb`), no ritmo das medidas dela.
+    pub host_usb: Option<HostMetrics>,
     /// O lugar onde o coletor está (a filial, a loja), carimbado em cada evento.
     pub site: Option<String>,
     /// Os usuários de SNMP v3, com as chaves já derivadas das senhas.
@@ -137,6 +139,7 @@ impl Config {
             discovery: None,
             printer_polls: Vec::new(),
             host_printers: None,
+            host_usb: None,
             site: None,
             snmp_users: Vec::new(),
             mibs_dir: None,
@@ -332,7 +335,7 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
             "host_metrics.every", "host_metrics.source", "host_metrics.key", "host_metrics.key_file",
             "host_inventory.every", "host_inventory.source", "host_inventory.key", "host_inventory.key_file",
             "discovery.network", "discovery.every", "discovery.source", "discovery.key", "discovery.key_file", "discovery.snmp", "discovery.snmp_community", "discovery.ports",
-            "discovery.printers", "host_printers",
+            "discovery.printers", "host_printers", "host_usb",
         ];
         // Os arquivos são numerados: file.1.path, file.1.match, file.1.severity.
         let numbered = key.strip_prefix("file.").and_then(|r| r.split_once('.')).is_some_and(|(n, f)| n.parse::<u32>().is_ok() && matches!(f, "path" | "match" | "exclude" | "severity"));
@@ -679,6 +682,10 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
     let host_printers = if yes("host_printers")? && cfg!(any(target_os = "linux", target_os = "macos", windows)) {
         host_metrics.clone().or_else(|| host_inventory.as_ref().map(|i| HostMetrics { every: 60, input: i.input.clone() }))
     } else { None };
+    // Os dispositivos USB (o PinPad, o leitor, a balança, a impressora de cupom), do mesmo jeito.
+    let host_usb = if yes("host_usb")? && cfg!(any(target_os = "linux", target_os = "macos", windows)) {
+        host_metrics.clone().or_else(|| host_inventory.as_ref().map(|i| HostMetrics { every: 60, input: i.input.clone() }))
+    } else { None };
     let discovery = if seen.keys().any(|key| key.starts_with("discovery.")) {
         if !cfg!(any(target_os = "linux", target_os = "macos", windows)) {
             return Err(Invalid("`discovery` is available on Linux, macOS and Windows".into()));
@@ -732,6 +739,7 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
         discovery,
         printer_polls,
         host_printers,
+        host_usb,
         site,
         snmp_users,
         mibs_dir: get("snmp.mibs_dir").map(PathBuf::from),
@@ -941,6 +949,10 @@ mod tests {
             assert_eq!(host("host_metrics.every = 30\nhost_printers = no").unwrap(), None);
             assert_eq!(host("host_inventory.every = 900\nhost_inventory.source = ficha").unwrap(), Some((60, "ficha".into())));
             assert!(host("host_metrics.every = 30\nhost_printers = talvez").is_err());
+            let usb = |more: &str| parse(&format!("{base}{more}"), &read).map(|c| c.host_usb.map(|p| (p.every, p.input.source)));
+            assert_eq!(usb("host_metrics.every = 30").unwrap(), Some((30, "observacao".into())));
+            assert_eq!(usb("host_metrics.every = 30\nhost_usb = no").unwrap(), None);
+            assert!(usb("host_metrics.every = 30\nhost_usb = talvez").is_err());
         }
         assert_eq!(host("syslog.udp = 0.0.0.0:514").unwrap(), None);
     }

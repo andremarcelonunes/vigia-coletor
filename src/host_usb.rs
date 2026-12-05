@@ -1,0 +1,554 @@
+//! Os dispositivos USB da máquina (`host.usb`): o PinPad, o leitor de código de barras, a
+//! balança, a impressora de cupom, no ritmo das medidas. Um fato por máquina, com a lista do
+//! que está ligado agora e o que apareceu e sumiu desde a leitura anterior, guardada em
+//! `<dir>/host-usb.json`. Os hubs ficam de fora: não são o que alguém procura no caixa.
+//!
+//! No Linux pelo /sys/bus/usb/devices; no macOS pelo `system_profiler SPUSBDataType -json`; no
+//! Windows pelo `Get-PnpDevice`, numa chamada só do PowerShell, com prazo. Quem lê é separado
+//! de quem pergunta, para ser testado em qualquer sistema com respostas capturadas.
+// Os leitores de um sistema ficam sem uso nos outros, mas são testados em todos.
+#![allow(dead_code)]
+
+use crate::host_inventory::{array, quoted};
+use crate::json::{Object, Value};
+use std::collections::BTreeMap;
+use std::path::Path;
+
+/// Um dispositivo USB como o fato o diz.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Device {
+    /// Estável entre leituras: `VID:PID:serial`, ou `VID:PID@porta` quando não há serial.
+    pub id: String,
+    pub vendor_id: String,
+    pub product_id: String,
+    pub vendor: Option<String>,
+    pub product: Option<String>,
+    /// `hid`, `printer`, `mass_storage`, `serial`, `audio`, `video`, `smart_card`, `hub` ou `other`.
+    pub class: &'static str,
+    pub serial: Option<String>,
+    /// `ok`, `error` ou `disabled` (os dois últimos só o Windows diz).
+    pub status: &'static str,
+}
+
+/// A classe USB (do dispositivo ou da interface), pelo código da USB-IF.
+pub(crate) fn class_of(code: u8) -> &'static str {
+    match code {
+        0x01 => "audio",
+        // CDC (comunicação e dados): a porta serial dos PinPads e das balanças.
+        0x02 | 0x0a => "serial",
+        0x03 => "hid",
+        0x07 => "printer",
+        0x08 => "mass_storage",
+        0x09 => "hub",
+        0x0b => "smart_card",
+        0x0e | 0x10 => "video",
+        _ => "other",
+    }
+}
+
+/// Os conversores USB-serial (FTDI, Prolific, Silicon Labs, WCH): classe de fabricante (0xff),
+/// mas o que está do outro lado é uma porta serial, como a da balança.
+const SERIAL_BRIDGES: &[&str] = &["0403", "067b", "10c4", "1a86"];
+
+/// A classe do dispositivo: a dele, quando diz uma; senão a primeira interface que diz; senão,
+/// se é um conversor serial, `serial`.
+pub(crate) fn pick_class(device: Option<u8>, interfaces: &[u8], vendor_id: &str) -> &'static str {
+    if let Some(code) = device.filter(|c| !matches!(c, 0x00 | 0xef | 0xff)) {
+        return class_of(code);
+    }
+    if let Some(class) = interfaces.iter().map(|c| class_of(*c)).find(|c| *c != "other") {
+        return class;
+    }
+    if SERIAL_BRIDGES.contains(&vendor_id) { "serial" } else { "other" }
+}
+
+/// Quatro dígitos hexadecimais em minúsculas: `0x04b8  (Seiko Epson Corp.)`, `04B8` ou `4b8`.
+pub(crate) fn hex4(text: &str) -> Option<String> {
+    let text = text.trim();
+    let text = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")).unwrap_or(text);
+    let digits: String = text.chars().take_while(char::is_ascii_hexdigit).collect();
+    u16::from_str_radix(&digits, 16).ok().map(|n| format!("{n:04x}"))
+}
+
+/// Um texto que vale guardar: aparado, não vazio.
+fn clean(text: Option<&str>) -> Option<String> {
+    text.map(str::trim).filter(|t| !t.is_empty()).map(String::from)
+}
+
+/// Um serial que identifica: sem os vazios e os de zeros só (o de muito adaptador barato).
+fn serial(text: Option<&str>) -> Option<String> {
+    clean(text).filter(|s| s.chars().any(|c| c.is_ascii_alphanumeric() && c != '0'))
+}
+
+/// Monta o dispositivo, com o id estável.
+fn device(vendor_id: String, product_id: String, vendor: Option<String>, product: Option<String>, class: &'static str,
+          serial: Option<String>, port: &str, status: &'static str) -> Device {
+    let id = match &serial {
+        Some(serial) => format!("{vendor_id}:{product_id}:{serial}"),
+        None => format!("{vendor_id}:{product_id}@{port}"),
+    };
+    Device { id, vendor_id, product_id, vendor, product, class, serial, status }
+}
+
+/// Sem hubs, em ordem de id, e sem ids repetidos: dois aparelhos com o mesmo serial (os
+/// baratos repetem) levam a porta também.
+fn finish(found: Vec<(Device, String)>) -> Vec<Device> {
+    let mut count: BTreeMap<String, usize> = BTreeMap::new();
+    for (device, _) in &found {
+        *count.entry(device.id.clone()).or_default() += 1;
+    }
+    let mut out: Vec<Device> = found.into_iter().filter(|(d, _)| d.class != "hub").map(|(mut device, port)| {
+        if count[&device.id] > 1 && device.serial.is_some() {
+            device.id = format!("{}@{port}", device.id);
+        }
+        device
+    }).collect();
+    out.sort_by(|a, b| a.id.cmp(&b.id));
+    out
+}
+
+/// O que o Linux diz, por diretório de /sys/bus/usb/devices: o nome (`1-1.2` é um
+/// dispositivo, `1-1.2:1.0` uma interface dele, `usb1` um hub raiz) e os arquivos lidos.
+pub(crate) type Sysfs = BTreeMap<String, BTreeMap<String, String>>;
+
+/// Os arquivos que interessam em cada diretório.
+const SYSFS_FILES: &[&str] = &["idVendor", "idProduct", "manufacturer", "product", "serial", "bDeviceClass", "bInterfaceClass"];
+
+/// Lê o /sys/bus/usb/devices (ou outro diretório igual). `None` quando não há.
+pub(crate) fn read_sysfs(root: &Path) -> Option<Sysfs> {
+    let mut out = Sysfs::new();
+    for entry in std::fs::read_dir(root).ok()?.flatten().take(512) {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let mut files = BTreeMap::new();
+        for file in SYSFS_FILES {
+            if let Ok(text) = std::fs::read_to_string(entry.path().join(file)) {
+                files.insert((*file).to_string(), text.trim().to_string());
+            }
+        }
+        out.insert(name, files);
+    }
+    Some(out)
+}
+
+/// Os dispositivos do /sys: os hubs raiz (`usbN`) e os hubs ficam de fora; a classe vem do
+/// bDeviceClass ou das interfaces (bInterfaceClass).
+pub(crate) fn linux(sysfs: &Sysfs) -> Vec<Device> {
+    let code = |text: Option<&String>| text.and_then(|t| u8::from_str_radix(t.trim(), 16).ok());
+    let mut found = Vec::new();
+    for (name, files) in sysfs {
+        if name.contains(':') || name.starts_with("usb") {
+            continue;
+        }
+        let (Some(vendor_id), Some(product_id)) = (files.get("idVendor").and_then(|v| hex4(v)), files.get("idProduct").and_then(|p| hex4(p))) else { continue };
+        let prefix = format!("{name}:");
+        let interfaces: Vec<u8> = sysfs.iter().filter(|(n, _)| n.starts_with(&prefix)).filter_map(|(_, f)| code(f.get("bInterfaceClass"))).collect();
+        let class = pick_class(code(files.get("bDeviceClass")), &interfaces, &vendor_id);
+        found.push((device(vendor_id, product_id, clean(files.get("manufacturer").map(String::as_str)), clean(files.get("product").map(String::as_str)),
+                           class, serial(files.get("serial").map(String::as_str)), name, "ok"), name.clone()));
+    }
+    finish(found)
+}
+
+/// A classe pelo nome, para quem não diz a classe (o `system_profiler` não diz).
+fn guess_class(name: &str, vendor_id: &str) -> &'static str {
+    let lower = name.to_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| lower.contains(w));
+    if has(&["hub"]) {
+        "hub"
+    } else if SERIAL_BRIDGES.contains(&vendor_id) || has(&["uart", "serial", "com port"]) {
+        "serial"
+    } else if has(&["printer", "tm-t", "receipt"]) {
+        "printer"
+    } else if has(&["smart card", "smartcard", "ccid", "card reader"]) {
+        "smart_card"
+    } else if has(&["keyboard", "mouse", "receiver", "scanner", "barcode", "bar code", "trackpad"]) {
+        "hid"
+    } else if has(&["camera", "webcam", "video"]) {
+        "video"
+    } else if has(&["audio", "headset", "speaker", "microphone"]) {
+        "audio"
+    } else if has(&["flash", "disk", "storage", "ssd", "card"]) {
+        "mass_storage"
+    } else {
+        "other"
+    }
+}
+
+/// Os dispositivos do `system_profiler SPUSBDataType -json`: a árvore dos barramentos, com os
+/// dispositivos em `_items`; os hubs (pelo nome) ficam de fora, o que está atrás deles não.
+pub(crate) fn mac(v: &Value) -> Vec<Device> {
+    fn walk(node: &Value, found: &mut Vec<(Device, String)>) {
+        for item in node.get("_items").items() {
+            if let Some(vendor_id) = item.get("vendor_id").text().and_then(hex4) {
+                let name = clean(item.get("_name").text());
+                let product_id = item.get("product_id").text().and_then(hex4).unwrap_or_else(|| "0000".into());
+                // location_id: `0x00130000 / 2`, o caminho da porta.
+                let port = item.get("location_id").text().and_then(|l| l.split_whitespace().next()).unwrap_or("").to_string();
+                let class = guess_class(name.as_deref().unwrap_or(""), &vendor_id);
+                found.push((device(vendor_id, product_id, clean(item.get("manufacturer").text()), name, class,
+                                   serial(item.get("serial_num").text()), &port, "ok"), port));
+            }
+            walk(item, found);
+        }
+    }
+    let mut found = Vec::new();
+    for bus in v.get("SPUSBDataType").items() {
+        walk(bus, &mut found);
+    }
+    finish(found)
+}
+
+/// O script do Windows: os dispositivos USB presentes e, numa chamada só, o nome que cada um
+/// diz de si pelo barramento (o iProduct: `TM-T20`, e não `USB Printing Support`).
+pub(crate) const WINDOWS_SCRIPT: &str = r#"$ErrorActionPreference='SilentlyContinue'
+$ProgressPreference='SilentlyContinue'
+[Console]::OutputEncoding=New-Object System.Text.UTF8Encoding $false
+$o=@{}
+$d=@(Get-PnpDevice -PresentOnly | Where-Object { $_.InstanceId -like 'USB\*' })
+$o.usb=@($d | ForEach-Object { @{id=$_.InstanceId; name=$_.FriendlyName; maker=$_.Manufacturer; class=$_.Class; status=[string]$_.Status; code=$_.ConfigManagerErrorCode; compat=@($_.CompatibleID)} })
+if($d.Count -gt 0){ $o.desc=@(try { Get-PnpDeviceProperty -InstanceId @($d | ForEach-Object { $_.InstanceId }) -KeyName DEVPKEY_Device_BusReportedDeviceDesc -ErrorAction Stop | Where-Object { $_.Data } | ForEach-Object { @{id=$_.InstanceId; data=[string]$_.Data} } } catch { $null }) }
+$o | ConvertTo-Json -Depth 4 -Compress
+"#;
+
+/// A classe pela classe de PnP, quando os IDs compatíveis não dizem.
+fn pnp_class(class: &str) -> &'static str {
+    match class.to_ascii_lowercase().as_str() {
+        "ports" => "serial",
+        "hidclass" | "keyboard" | "mouse" => "hid",
+        "printer" => "printer",
+        "smartcardreader" => "smart_card",
+        "image" | "camera" => "video",
+        "media" | "audioendpoint" => "audio",
+        "diskdrive" | "wpd" => "mass_storage",
+        _ => "other",
+    }
+}
+
+/// O código de classe num ID compatível: `USB\Class_07&SubClass_01&Prot_02` (a interface) ou
+/// `USB\DevClass_09` (o dispositivo).
+fn compat_code(ids: &[&str], prefix: &str) -> Option<u8> {
+    ids.iter().find_map(|id| {
+        let rest = id.get(4..).filter(|_| id.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("USB\\")))?;
+        let digits = rest.strip_prefix(prefix)?;
+        u8::from_str_radix(digits.get(..2)?, 16).ok()
+    })
+}
+
+/// O VID e o PID de `USB\VID_04B8&PID_0E15\...`, e se é uma interface de um composto (`&MI_00`).
+fn vid_pid(instance: &str) -> Option<(String, String, bool)> {
+    let upper = instance.to_ascii_uppercase();
+    let hardware = upper.split('\\').nth(1)?;
+    let field = |key: &str| hardware.split('&').find_map(|part| part.strip_prefix(key)).and_then(hex4);
+    Some((field("VID_")?, field("PID_")?, hardware.contains("&MI_")))
+}
+
+/// O estado de PnP: 22 é desligado; outro código, ou `Error`/`Degraded`, é erro.
+fn pnp_status(status: Option<&str>, code: Option<u64>) -> &'static str {
+    match (status.unwrap_or(""), code.unwrap_or(0)) {
+        (_, 22) => "disabled",
+        (_, c) if c != 0 => "error",
+        (s, _) if s.eq_ignore_ascii_case("error") || s.eq_ignore_ascii_case("degraded") => "error",
+        _ => "ok",
+    }
+}
+
+/// Os dispositivos que o script do Windows leu. As interfaces de um composto (`&MI_xx`) não
+/// são dispositivos: dão a classe ao pai. Os hubs raiz (`USB\ROOT_HUB*`) não têm VID.
+pub(crate) fn windows(v: &Value) -> Vec<Device> {
+    let text = |value: &Value| clean(value.text());
+    let descriptions: BTreeMap<String, String> = v.get("desc").items().into_iter()
+        .filter_map(|d| Some((text(d.get("id"))?.to_ascii_uppercase(), text(d.get("data"))?))).collect();
+    let entries: Vec<(&Value, String, String, String, bool)> = v.get("usb").items().into_iter().filter_map(|item| {
+        let instance = text(item.get("id"))?;
+        let (vendor_id, product_id, child) = vid_pid(&instance)?;
+        Some((item, instance, vendor_id, product_id, child))
+    }).collect();
+    // A classe de cada interface dos compostos, por VID:PID.
+    let mut children: BTreeMap<(String, String), Vec<&'static str>> = BTreeMap::new();
+    for (item, _, vendor_id, product_id, child) in &entries {
+        if *child {
+            let compat: Vec<&str> = item.get("compat").items().into_iter().filter_map(Value::text).collect();
+            let class = compat_code(&compat, "Class_").map(class_of).filter(|c| *c != "other")
+                .unwrap_or_else(|| pnp_class(item.get("class").text().unwrap_or("")));
+            children.entry((vendor_id.clone(), product_id.clone())).or_default().push(class);
+        }
+    }
+    let mut found = Vec::new();
+    for (item, instance, vendor_id, product_id, child) in entries {
+        if child {
+            continue;
+        }
+        let compat: Vec<&str> = item.get("compat").items().into_iter().filter_map(Value::text).collect();
+        let name = text(item.get("name"));
+        let device_code = compat_code(&compat, "DevClass_");
+        let mut class = match compat_code(&compat, "Class_") {
+            Some(code) => pick_class(device_code, &[code], &vendor_id),
+            None => pick_class(device_code, &[], &vendor_id),
+        };
+        if class == "other" {
+            class = children.get(&(vendor_id.clone(), product_id.clone())).and_then(|c| c.iter().copied().find(|c| *c != "other"))
+                .unwrap_or_else(|| pnp_class(item.get("class").text().unwrap_or("")));
+        }
+        if class == "other" && name.as_deref().is_some_and(|n| n.to_ascii_lowercase().contains("hub")) {
+            class = "hub";
+        }
+        // O terceiro pedaço do id é o serial, quando o aparelho tem um; sem serial, o Windows
+        // gera um pela porta (com `&`), que serve de caminho.
+        let tail = instance.rsplit('\\').next().unwrap_or("").to_string();
+        let serial = (!tail.contains('&')).then(|| tail.clone()).and_then(|s| serial(Some(&s)));
+        // O fabricante que o driver genérico diz (`(Dispositivos padrão do sistema)`) não é o do aparelho.
+        let vendor = text(item.get("maker")).filter(|m| !m.starts_with('(') && m != "Microsoft");
+        let product = descriptions.get(&instance.to_ascii_uppercase()).cloned().or(name);
+        let status = pnp_status(item.get("status").text(), item.get("code").number().filter(|n| *n >= 0.0).map(|n| n as u64));
+        found.push((device(vendor_id, product_id, vendor, product, class, serial, &tail, status), tail));
+    }
+    finish(found)
+}
+
+/// Um id e a classe dele, como vão em `changes`.
+pub(crate) type Change = (String, String);
+
+/// O que apareceu e o que sumiu desde a leitura guardada (uma lista JSON de `{id, class}`; um
+/// id solto vale com classe `other`), cada um com a classe, para quem lê saber se foi um
+/// pendrive ou um teclado. Sem leitura guardada, na primeira vez, nada apareceu nem sumiu.
+pub(crate) fn changes(previous: Option<&str>, now: &[Device]) -> (Vec<Change>, Vec<Change>) {
+    let Some(before) = previous.and_then(crate::json::parse) else { return (Vec::new(), Vec::new()) };
+    let before: BTreeMap<String, String> = before.items().into_iter().filter_map(|v| match v.text() {
+        Some(id) => Some((id.to_string(), "other".to_string())),
+        None => Some((v.get("id").text()?.to_string(), v.get("class").text().unwrap_or("other").to_string())),
+    }).collect();
+    let after: BTreeMap<String, String> = now.iter().map(|d| (d.id.clone(), d.class.to_string())).collect();
+    let missing = |from: &BTreeMap<String, String>, other: &BTreeMap<String, String>| -> Vec<Change> {
+        from.iter().filter(|(id, _)| !other.contains_key(*id)).map(|(id, class)| (id.clone(), class.clone())).collect()
+    };
+    (missing(&after, &before), missing(&before, &after))
+}
+
+/// O que se guarda para a próxima leitura: os ids e as classes.
+pub(crate) fn remembered(now: &[Device]) -> String {
+    array(now.iter().map(|d| format!("{{\"id\":{},\"class\":{}}}", quoted(&d.id), quoted(d.class))))
+}
+
+/// O fato `host.usb`.
+pub(crate) fn fact(devices: &[Device], appeared: &[Change], gone: &[Change], host: &str, observed_at: &str, ttl: u64) -> String {
+    let mut event = Object::new();
+    let status = if devices.iter().any(|d| d.status == "error") { "error" } else { "ok" };
+    event.str("type", "host.usb").uint("schema_version", 1).str("resource_id", &format!("host:{host}"))
+        .str("observed_at", observed_at).uint("ttl_seconds", ttl).str("method", "os").str("device", host).str("status", status)
+        .uint("count", devices.len() as u64);
+    event.raw("devices", &array(devices.iter().map(|d| {
+        let mut device = Object::new();
+        device.str("id", &d.id).str("vendor_id", &d.vendor_id).str("product_id", &d.product_id)
+            .opt("vendor", d.vendor.as_deref()).opt("product", d.product.as_deref()).str("class", d.class)
+            .opt("serial", d.serial.as_deref()).str("status", d.status);
+        device.finish()
+    })));
+    let ids = |changes: &[Change]| array(changes.iter().map(|(id, _)| quoted(id)));
+    let classes = |changes: &[Change]| array(changes.iter().map(|(_, class)| quoted(class)));
+    event.raw("changes", &format!("{{\"appeared\":{},\"gone\":{},\"appeared_classes\":{},\"gone_classes\":{}}}",
+                                  ids(appeared), ids(gone), classes(appeared), classes(gone)));
+    event.finish()
+}
+
+/// Lê os dispositivos desta máquina. `None` quando não se conseguiu ler: aí não sai fato,
+/// para não dizer que tudo sumiu.
+#[cfg(target_os = "linux")]
+fn read() -> Option<Vec<Device>> {
+    read_sysfs(Path::new("/sys/bus/usb/devices")).map(|sysfs| linux(&sysfs))
+}
+
+#[cfg(target_os = "macos")]
+fn read() -> Option<Vec<Device>> {
+    let ran = crate::host_inventory::run_for("/usr/sbin/system_profiler", &["SPUSBDataType", "-json"], std::time::Duration::from_secs(15))?;
+    crate::json::parse(&ran.out).map(|v| mac(&v))
+}
+
+#[cfg(windows)]
+fn read() -> Option<Vec<Device>> {
+    let command = crate::host_windows::encoded(WINDOWS_SCRIPT);
+    let ran = crate::host_inventory::run(&crate::host_windows::powershell(), &["-NoProfile", "-NonInteractive", "-NoLogo", "-EncodedCommand", &command])?;
+    crate::json::parse(&ran.out).map(|v| windows(&v))
+}
+
+/// Um ciclo: lê, compara com a leitura guardada em `saved`, guarda esta e manda o fato.
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub(crate) fn cycle(every: u64, saved: &Path, emit: &mut dyn FnMut(String)) {
+    let at = std::time::SystemTime::now();
+    let Some(devices) = read() else { return };
+    let previous = std::fs::read_to_string(saved).ok();
+    let (appeared, gone) = changes(previous.as_deref(), &devices);
+    let beside = saved.with_extension("json.new");
+    if std::fs::write(&beside, remembered(&devices)).is_ok() && std::fs::rename(&beside, saved).is_err() {
+        let _ = std::fs::remove_file(&beside);
+    }
+    let host = crate::host_metrics::hostname();
+    emit(fact(&devices, &appeared, &gone, &host, &crate::event::rfc3339(at), every * 3));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// O /sys/bus/usb/devices de um caixa de farmácia com Linux: o hub raiz, um hub, o PinPad
+    /// Gertec (CDC), o leitor Honeywell (HID), a Epson TM-T20 (classe de impressora) e a balança
+    /// Toledo atrás de um conversor Prolific (sem serial).
+    fn sysfs() -> Sysfs {
+        let entries: &[(&str, &[(&str, &str)])] = &[
+            ("usb1", &[("idVendor", "1d6b"), ("idProduct", "0002"), ("bDeviceClass", "09"), ("product", "EHCI Host Controller")]),
+            ("1-0:1.0", &[("bInterfaceClass", "09")]),
+            ("1-1", &[("idVendor", "05e3"), ("idProduct", "0608"), ("bDeviceClass", "09"), ("product", "USB2.0 Hub")]),
+            ("1-1:1.0", &[("bInterfaceClass", "09")]),
+            ("1-1.1", &[("idVendor", "1753"), ("idProduct", "c902"), ("bDeviceClass", "02"), ("manufacturer", "GERTEC"), ("product", "PPC930"), ("serial", "8D123456")]),
+            ("1-1.1:1.0", &[("bInterfaceClass", "02")]),
+            ("1-1.1:1.1", &[("bInterfaceClass", "0a")]),
+            ("1-1.2", &[("idVendor", "0c2e"), ("idProduct", "0b61"), ("bDeviceClass", "00"), ("manufacturer", "Honeywell Imaging & Mobility"), ("product", "1250g"), ("serial", "17345B0123")]),
+            ("1-1.2:1.0", &[("bInterfaceClass", "03")]),
+            ("1-1.3", &[("idVendor", "04b8"), ("idProduct", "0e15"), ("bDeviceClass", "00"), ("manufacturer", "EPSON"), ("product", "TM-T20"), ("serial", "J6HF012345")]),
+            ("1-1.3:1.0", &[("bInterfaceClass", "07")]),
+            ("1-1.4", &[("idVendor", "067b"), ("idProduct", "2303"), ("bDeviceClass", "00"), ("manufacturer", "Prolific Technology Inc."), ("product", "USB-Serial Controller")]),
+            ("1-1.4:1.0", &[("bInterfaceClass", "ff")]),
+        ];
+        entries.iter().map(|(name, files)| (name.to_string(), files.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect())).collect()
+    }
+
+    fn summary(devices: &[Device]) -> Vec<(&str, &str, &str)> {
+        devices.iter().map(|d| (d.id.as_str(), d.class, d.status)).collect()
+    }
+
+    #[test]
+    fn reads_the_usb_devices_of_linux() {
+        let devices = linux(&sysfs());
+        assert_eq!(summary(&devices), [
+            ("04b8:0e15:J6HF012345", "printer", "ok"),
+            ("067b:2303@1-1.4", "serial", "ok"),
+            ("0c2e:0b61:17345B0123", "hid", "ok"),
+            ("1753:c902:8D123456", "serial", "ok"),
+        ]);
+        assert_eq!(devices[0], Device { id: "04b8:0e15:J6HF012345".into(), vendor_id: "04b8".into(), product_id: "0e15".into(),
+            vendor: Some("EPSON".into()), product: Some("TM-T20".into()), class: "printer", serial: Some("J6HF012345".into()), status: "ok" });
+        assert_eq!(devices[1].serial, None);
+    }
+
+    #[test]
+    fn reads_a_directory_like_sysfs() {
+        let root = std::env::temp_dir().join(format!("vigia-usb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for (name, files) in sysfs() {
+            std::fs::create_dir_all(root.join(&name)).unwrap();
+            for (file, text) in files {
+                std::fs::write(root.join(&name).join(file), format!("{text}\n")).unwrap();
+            }
+        }
+        let read = read_sysfs(&root).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(read, sysfs());
+        assert!(read_sysfs(&root).is_none());
+    }
+
+    /// O `system_profiler SPUSBDataType -json` de um Mac com o leitor Zebra, a TM-T20 e a
+    /// balança num conversor FTDI, atrás de um hub.
+    const MAC: &str = r#"{"SPUSBDataType":[{"_name":"USB31Bus","host_controller":"AppleT8122USBXHCI"},
+{"_items":[{"_items":[
+ {"_name":"Symbol Bar Code Scanner","bcd_device":"1.00","location_id":"0x00110000 / 3","manufacturer":"Zebra Technologies","product_id":"0x1200","serial_num":"21178010502063","vendor_id":"0x05e0  (Symbol Technologies)"},
+ {"_name":"TM-T20","location_id":"0x00120000 / 4","manufacturer":"EPSON","product_id":"0x0e15","serial_num":"J6HF012345","vendor_id":"0x04b8  (Seiko Epson Corp.)"},
+ {"_name":"FT232R USB UART","location_id":"0x00130000 / 5","manufacturer":"FTDI","product_id":"0x6001","serial_num":"000000000000","vendor_id":"0x0403  (Future Technology Devices International Limited)"}],
+ "_name":"USB2.0 Hub","location_id":"0x00100000 / 1","product_id":"0x0608","vendor_id":"0x05e3  (Genesys Logic, Inc.)"}],
+ "_name":"USB31Bus","host_controller":"AppleT8122USBXHCI"}]}"#;
+
+    #[test]
+    fn reads_the_usb_devices_of_macos() {
+        let devices = mac(&crate::json::parse(MAC).unwrap());
+        assert_eq!(summary(&devices), [
+            ("0403:6001@0x00130000", "serial", "ok"),
+            ("04b8:0e15:J6HF012345", "printer", "ok"),
+            ("05e0:1200:21178010502063", "hid", "ok"),
+        ]);
+        assert_eq!((devices[2].vendor.as_deref(), devices[2].product.as_deref()), (Some("Zebra Technologies"), Some("Symbol Bar Code Scanner")));
+    }
+
+    /// O script do Windows num caixa: o hub raiz e um hub (fora), o PinPad Ingenico (CDC, uma
+    /// porta COM), o leitor Zebra (composto, com a interface HID), a TM-T20 (USB Printing
+    /// Support), a balança Toledo num Prolific com erro de driver e um pendrive desligado.
+    const WINDOWS: &str = r#"{"usb":[
+{"id":"USB\\ROOT_HUB30\\4&1B2C3D4E&0&0","name":"Hub raiz USB (USB 3.0)","maker":"(Hub USB padrão)","class":"USB","status":"OK","code":0,"compat":[]},
+{"id":"USB\\VID_05E3&PID_0608\\5&2E4B1C7F&0&1","name":"Generic USB Hub","maker":"(Hub USB padrão)","class":"USB","status":"OK","code":0,"compat":["USB\\DevClass_09&SubClass_00&Prot_00","USB\\DevClass_09","USB\\COMPOSITE"]},
+{"id":"USB\\VID_0B00&PID_0084\\170CE1234567","name":"Ingenico Lane/3000 (COM5)","maker":"Ingenico","class":"Ports","status":"OK","code":0,"compat":["USB\\Class_02&SubClass_02&Prot_01","USB\\Class_02&SubClass_02","USB\\Class_02"]},
+{"id":"USB\\VID_05E0&PID_1200\\21178010502063","name":"Dispositivo Composto USB","maker":"(Controlador USB padrão)","class":"USB","status":"OK","code":0,"compat":["USB\\DevClass_00&SubClass_00&Prot_00","USB\\DevClass_00&SubClass_00","USB\\DevClass_00","USB\\COMPOSITE"]},
+{"id":"USB\\VID_05E0&PID_1200&MI_00\\7&1A2B3C4D&0&0000","name":"Dispositivo de Entrada USB","maker":"(Dispositivos padrão do sistema)","class":"HIDClass","status":"OK","code":0,"compat":["USB\\Class_03&SubClass_01&Prot_01","USB\\Class_03&SubClass_01","USB\\Class_03"]},
+{"id":"USB\\VID_04B8&PID_0E15\\J6HF012345","name":"Suporte de Impressão USB","maker":"Microsoft","class":"USB","status":"OK","code":0,"compat":["USB\\Class_07&SubClass_01&Prot_02","USB\\Class_07&SubClass_01","USB\\Class_07"]},
+{"id":"USB\\VID_067B&PID_2303\\5&2E4B1C7F&0&3","name":"Prolific USB-to-Serial Comm Port (COM3)","maker":"Prolific","class":"Ports","status":"Error","code":10,"compat":["USB\\Class_FF&SubClass_00&Prot_00","USB\\Class_FF"]},
+{"id":"USB\\VID_0781&PID_5567\\4C530001230101115482","name":"Dispositivo de Armazenamento em Massa USB","maker":"Compatible USB storage device","class":"USB","status":"Error","code":22,"compat":["USB\\Class_08&SubClass_06&Prot_50","USB\\Class_08"]}],
+"desc":[{"id":"USB\\VID_04B8&PID_0E15\\J6HF012345","data":"TM-T20"},{"id":"USB\\VID_05E0&PID_1200\\21178010502063","data":"Symbol Bar Code Scanner"},{"id":"USB\\VID_0B00&PID_0084\\170CE1234567","data":"Lane/3000"}]}"#;
+
+    #[test]
+    fn reads_the_usb_devices_of_windows() {
+        let devices = windows(&crate::json::parse(WINDOWS).unwrap());
+        assert_eq!(summary(&devices), [
+            ("04b8:0e15:J6HF012345", "printer", "ok"),
+            ("05e0:1200:21178010502063", "hid", "ok"),
+            ("067b:2303@5&2E4B1C7F&0&3", "serial", "error"),
+            ("0781:5567:4C530001230101115482", "mass_storage", "disabled"),
+            ("0b00:0084:170CE1234567", "serial", "ok"),
+        ]);
+        // O nome que o aparelho diz pelo barramento; o fabricante, só quando é dele.
+        assert_eq!((devices[0].vendor.as_deref(), devices[0].product.as_deref()), (None, Some("TM-T20")));
+        assert_eq!((devices[4].vendor.as_deref(), devices[4].product.as_deref()), (Some("Ingenico"), Some("Lane/3000")));
+        assert_eq!(devices[2].product.as_deref(), Some("Prolific USB-to-Serial Comm Port (COM3)"));
+        // Um só aparelho, o PowerShell o escreve sem a lista; nada, nada.
+        let one = r#"{"usb":{"id":"USB\\VID_0C2E&PID_0B61\\17345B0123","name":"Dispositivo de Entrada USB","class":"HIDClass","status":"OK","code":0,"compat":"USB\\Class_03"}}"#;
+        assert_eq!(summary(&windows(&crate::json::parse(one).unwrap())), [("0c2e:0b61:17345B0123", "hid", "ok")]);
+        assert!(windows(&crate::json::parse("{}").unwrap()).is_empty());
+    }
+
+    #[test]
+    fn says_what_appeared_and_what_is_gone() {
+        let now = linux(&sysfs());
+        assert_eq!(changes(None, &now), (vec![], vec![]));
+        let before = r#"[{"id":"04b8:0e15:J6HF012345","class":"printer"},"0c2e:0b61:17345B0123",{"id":"1753:c902:8D123456","class":"serial"},{"id":"0b00:0084:170CE1234567","class":"serial"}]"#;
+        let change = |id: &str, class: &str| (id.to_string(), class.to_string());
+        assert_eq!(changes(Some(before), &now), (vec![change("067b:2303@1-1.4", "serial")], vec![change("0b00:0084:170CE1234567", "serial")]));
+        assert_eq!(remembered(&now[..1]), r#"[{"id":"04b8:0e15:J6HF012345","class":"printer"}]"#);
+        assert_eq!(changes(Some(&remembered(&now)), &now), (vec![], vec![]));
+        // Um arquivo estragado vale como nenhum.
+        assert_eq!(changes(Some("{nada"), &now), (vec![], vec![]));
+    }
+
+    #[test]
+    fn the_fact_lists_the_devices_and_the_changes() {
+        let now = linux(&sysfs());
+        let fact = fact(&now[..2], &[("067b:2303@1-1.4".to_string(), "serial".to_string())], &[("0781:5567:4C53".to_string(), "mass_storage".to_string())], "CAIXA-1", "2026-12-05T10:00:00.000Z", 180);
+        assert_eq!(fact, concat!(
+            r#"{"type":"host.usb","schema_version":1,"resource_id":"host:CAIXA-1","observed_at":"2026-12-05T10:00:00.000Z","ttl_seconds":180,"#,
+            r#""method":"os","device":"CAIXA-1","status":"ok","count":2,"devices":["#,
+            r#"{"id":"04b8:0e15:J6HF012345","vendor_id":"04b8","product_id":"0e15","vendor":"EPSON","product":"TM-T20","class":"printer","serial":"J6HF012345","status":"ok"},"#,
+            r#"{"id":"067b:2303@1-1.4","vendor_id":"067b","product_id":"2303","vendor":"Prolific Technology Inc.","product":"USB-Serial Controller","class":"serial","status":"ok"}],"#,
+            r#""changes":{"appeared":["067b:2303@1-1.4"],"gone":["0781:5567:4C53"],"appeared_classes":["serial"],"gone_classes":["mass_storage"]}}"#));
+        let windows = windows(&crate::json::parse(WINDOWS).unwrap());
+        assert!(super::fact(&windows, &[], &[], "CAIXA-1", "x", 180).contains(r#""status":"error","count":5"#));
+    }
+
+    #[test]
+    fn small_readers() {
+        assert_eq!(hex4("0x046d  (Logitech Inc.)").as_deref(), Some("046d"));
+        assert_eq!(hex4("04B8").as_deref(), Some("04b8"));
+        assert_eq!(hex4("4b8").as_deref(), Some("04b8"));
+        assert_eq!(hex4("zz"), None);
+        assert_eq!([0x01, 0x02, 0x03, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0e, 0xff].map(class_of),
+                   ["audio", "serial", "hid", "printer", "mass_storage", "hub", "serial", "smart_card", "video", "other"]);
+        assert_eq!(pick_class(Some(0xef), &[0xff, 0x03], "1234"), "hid");
+        assert_eq!(pick_class(Some(0x00), &[0xff], "10c4"), "serial");
+        assert_eq!(pick_class(None, &[], "1234"), "other");
+        assert_eq!(vid_pid("USB\\VID_05E0&PID_1200&MI_01\\7&1&0&0001"), Some(("05e0".into(), "1200".into(), true)));
+        assert_eq!(vid_pid("USB\\ROOT_HUB30\\4&1"), None);
+        assert_eq!(serial(Some("000000000000")), None);
+        // Dois aparelhos com o mesmo serial levam a porta também.
+        let mut twins = sysfs();
+        let copy = twins["1-1.2"].clone();
+        twins.insert("1-1.5".into(), copy);
+        twins.insert("1-1.5:1.0".into(), [("bInterfaceClass".to_string(), "03".to_string())].into());
+        let ids: Vec<String> = linux(&twins).into_iter().map(|d| d.id).collect();
+        assert!(ids.contains(&"0c2e:0b61:17345B0123@1-1.2".to_string()) && ids.contains(&"0c2e:0b61:17345B0123@1-1.5".to_string()), "{ids:?}");
+        // E pelo Windows o script é um só, que termina em JSON.
+        assert!(WINDOWS_SCRIPT.contains("Get-PnpDevice -PresentOnly") && WINDOWS_SCRIPT.ends_with("ConvertTo-Json -Depth 4 -Compress\n"));
+    }
+}

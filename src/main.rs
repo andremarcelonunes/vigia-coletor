@@ -75,6 +75,9 @@ fn listening(manager: &manage::Manager) {
     if let Some(printers) = &manager.config().host_printers {
         log(&format!("native CUPS queues every {} s", printers.every));
     }
+    if let Some(usb) = &manager.config().host_usb {
+        log(&format!("native USB devices every {} s", usb.every));
+    }
     if let Some(host) = &manager.config().host_metrics {
         log(&format!("native host metrics every {} s", host.every));
     }

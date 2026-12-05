@@ -781,6 +781,15 @@ pub fn start(config: &Config, sink: Arc<dyn Sink>, log: Arc<dyn Fn(&str) + Send 
                   move |_, emit| crate::host_windows::printers_cycle(every, emit))?;
     }
 
+    // Os dispositivos USB desta máquina; a leitura anterior fica em host-usb.json.
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    if let Some(usb) = config.host_usb.clone() {
+        let spool = Spool::open(&config.dir.join("host-usb"), config.queue_bytes)?;
+        let (every, saved) = (usb.every, config.dir.join("host-usb.json"));
+        telemetry(&mut running, &sink, &shared, usb.input, spool, "vigia-host-usb", every,
+                  move |_, emit| crate::host_usb::cycle(every, &saved, emit))?;
+    }
+
     if let Some(host) = config.host_metrics.clone() {
         let spool = Spool::open(&config.dir.join("host-metrics"), config.queue_bytes)?;
         let mut monitor = crate::host_metrics::Monitor::default();

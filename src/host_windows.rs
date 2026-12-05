@@ -35,7 +35,7 @@ $o.services=@(Get-CimInstance Win32_Service -Filter "StartMode='Auto' AND State<
 "#;
 
 /// As impressoras pelo spooler: o estado, os erros que ele detectou, as filas e as portas.
-const PRINTERS: &str = r#"$o.printers=@(Get-CimInstance Win32_Printer | Select-Object Name,PortName,DriverName,Default,Shared,Network,WorkOffline,PrinterStatus,ExtendedPrinterStatus,DetectedErrorState)
+const PRINTERS: &str = r#"$o.printers=@(Get-CimInstance Win32_Printer | Select-Object Name,PortName,DriverName,Default,Shared,Network,WorkOffline,PrinterStatus,ExtendedPrinterStatus,DetectedErrorState,ExtendedDetectedErrorState,PrinterState)
 $o.jobs=@(Get-CimInstance Win32_PrintJob | ForEach-Object { $_.Name })
 $o.ports=@(Q { Get-CimInstance -Namespace root/StandardCimv2 -ClassName MSFT_PrinterPort -ErrorAction Stop | Select-Object Name,Description })
 $o.tcpports=@(Get-CimInstance Win32_TCPIPPrinterPort | ForEach-Object { $_.Name })
@@ -249,6 +249,10 @@ pub(crate) struct Printer {
     /// `idle`, `printing`, `warmup`, `other` ou `unknown`.
     pub status: &'static str,
     pub errors: Vec<&'static str>,
+    /// Os bits de `PrinterState` acesos que dizem um problema, pelo nome (como `reasons` do CUPS).
+    pub reasons: Vec<&'static str>,
+    /// `receipt` para a impressora de cupom (térmica, do caixa), pelo driver ou pela porta.
+    pub kind: Option<&'static str>,
     /// O estado na ficha, de um olhar: o problema, quando há um, ou o `status`.
     pub state: &'static str,
     pub jobs: u64,
@@ -266,8 +270,8 @@ pub(crate) fn printer_status(code: Option<u64>) -> &'static str {
     }
 }
 
-/// O erro que o spooler detectou (`DetectedErrorState`), nos nomes do `printer.status`.
-/// Bandeja de saída cheia (11) não tem nome lá: fica de fora.
+/// O erro que o spooler detectou (`DetectedErrorState`), nos nomes do `printer.status`; a
+/// bandeja de saída cheia (11) no nome do SNMP, `output_full`.
 pub(crate) fn printer_error(code: u64) -> Option<&'static str> {
     Some(match code {
         3 => "low_paper",
@@ -278,8 +282,74 @@ pub(crate) fn printer_error(code: u64) -> Option<&'static str> {
         8 => "jammed",
         9 => "offline",
         10 => "service_requested",
+        11 => "output_full",
         _ => return None,
     })
+}
+
+/// O `ExtendedDetectedErrorState`, o mesmo sem o fora de linha e com mais motivos: 9 pede
+/// alguém, 10 é a bandeja de saída cheia, 11 a 14 (problema de papel, página que não sai,
+/// intervenção, memória) pedem alguém também.
+pub(crate) fn extended_error(code: u64) -> Option<&'static str> {
+    Some(match code {
+        3 => "low_paper",
+        4 => "no_paper",
+        5 => "low_toner",
+        6 => "no_toner",
+        7 => "door_open",
+        8 => "jammed",
+        9 | 11..=14 => "service_requested",
+        10 => "output_full",
+        _ => return None,
+    })
+}
+
+/// Os bits de `PrinterState` (os `PRINTER_STATUS_*` do spooler, que o driver acende): o nome
+/// do bit e o erro que ele é, quando é um. Os de trabalho (imprimindo, ocupado, esperando)
+/// ficam de fora.
+const STATE_BITS: &[(u64, &str, Option<&str>)] = &[
+    (0x1, "paused", None),
+    (0x2, "error", None),
+    (0x8, "paper_jam", Some("jammed")),
+    (0x10, "paper_out", Some("no_paper")),
+    (0x20, "manual_feed", None),
+    (0x40, "paper_problem", Some("service_requested")),
+    (0x80, "offline", Some("offline")),
+    (0x800, "output_bin_full", Some("output_full")),
+    (0x1000, "not_available", None),
+    (0x20000, "toner_low", Some("low_toner")),
+    (0x40000, "no_toner", Some("no_toner")),
+    (0x100000, "user_intervention", Some("service_requested")),
+    (0x200000, "out_of_memory", Some("service_requested")),
+    (0x400000, "door_open", Some("door_open")),
+    (0x1000000, "power_save", None),
+];
+
+/// Os nomes e os erros dos bits acesos de `PrinterState`.
+pub(crate) fn state_bits(bits: u64) -> (Vec<&'static str>, Vec<&'static str>) {
+    let lit = STATE_BITS.iter().filter(|(bit, _, _)| bits & bit != 0);
+    (lit.clone().map(|(_, name, _)| *name).collect(), lit.filter_map(|(_, _, error)| *error).collect())
+}
+
+/// Uma impressora de cupom (térmica, do caixa), pelo driver ou pela porta: as marcas e linhas
+/// do varejo (Epson TM-, Elgin e a i9, Bematech MP-, Daruma DR, Sweda, Diebold), `POS` como
+/// palavra (POS-80, POS58; não PostScript), `Thermal`, e o `Generic / Text Only` numa porta USB
+/// ou serial (COM), que é como muito caixa imprime o cupom.
+pub(crate) fn receipt(driver: Option<&str>, port: &str) -> bool {
+    let port = port.to_ascii_uppercase();
+    let words = format!("{} {port}", driver.unwrap_or("")).to_ascii_uppercase();
+    let word = |needle: &str, digits_after: bool| words.match_indices(needle).any(|(at, _)| {
+        let before = words[..at].chars().next_back().map_or(true, |c| !c.is_ascii_alphanumeric());
+        let after = words[at + needle.len()..].chars().next().map_or(true, |c| !c.is_ascii_alphabetic() || (!digits_after && !c.is_ascii_alphanumeric()));
+        before && after
+    });
+    let generic = words.contains("GENERIC / TEXT ONLY") || words.contains("GENERIC TEXT-ONLY");
+    ["EPSON TM-", "TM-T", "TM-U", "TM-M", "BEMATECH MP-", "DARUMA DR", "THERMAL", "TÉRMICA", "TERMICA"].iter().any(|n| words.contains(n))
+        || ["ELGIN", "SWEDA", "DIEBOLD"].iter().any(|n| word(n, false))
+        // A i9 da Elgin às vezes vem só como `i9`; o Core i9 é processador.
+        || (word("I9", false) && !words.contains("CORE I9"))
+        || word("POS", true)
+        || (generic && (port.starts_with("USB") || port.starts_with("COM") || port.starts_with("ESDPRT")))
 }
 
 /// Por onde a impressora está ligada, pela porta: USB (e DOT4, o USB das multifuncionais),
@@ -302,13 +372,13 @@ pub(crate) fn connection(port: &str, description: Option<&str>, network: bool, t
 pub(crate) fn printer_state(status: &'static str, errors: &[&str], extended: Option<u64>) -> &'static str {
     if errors.contains(&"offline") {
         "offline"
-    } else if extended == Some(8) {
+    } else if extended == Some(8) || errors.contains(&"paused") {
         "paused"
     } else if errors.contains(&"no_paper") {
         "paper_out"
     } else if errors.contains(&"jammed") {
         "jammed"
-    } else if errors.iter().any(|e| matches!(*e, "no_toner" | "door_open" | "service_requested")) || extended == Some(9) {
+    } else if errors.iter().any(|e| matches!(*e, "no_toner" | "door_open" | "service_requested" | "output_full")) || extended == Some(9) {
         "error"
     } else {
         status
@@ -329,17 +399,42 @@ pub(crate) fn printers(v: &Value) -> Vec<Printer> {
         let upper = port.to_ascii_uppercase();
         let extended = uint(p.get("ExtendedPrinterStatus"));
         let code = uint(p.get("PrinterStatus"));
-        let mut errors: Vec<&'static str> = uint(p.get("DetectedErrorState")).and_then(printer_error).into_iter().collect();
-        if (p.get("WorkOffline").bool() == Some(true) || code == Some(7) || extended == Some(7)) && !errors.contains(&"offline") {
-            errors.push("offline");
+        // O que o driver disse ao spooler, por três caminhos: o erro detectado, o estendido e os
+        // bits do estado; sem repetir. Nada aqui abre a porta da impressora (o caixa a segura).
+        let (reasons, lit) = state_bits(uint(p.get("PrinterState")).unwrap_or(0));
+        let mut errors: Vec<&'static str> = Vec::new();
+        let offline = p.get("WorkOffline").bool() == Some(true) || code == Some(7) || extended == Some(7);
+        let found = uint(p.get("DetectedErrorState")).and_then(printer_error).into_iter()
+            .chain(uint(p.get("ExtendedDetectedErrorState")).and_then(extended_error))
+            .chain(lit).chain(offline.then_some("offline"));
+        for error in found {
+            if !errors.contains(&error) {
+                errors.push(error);
+            }
+        }
+        // O bit de erro sozinho, sem outro que diga qual, pede alguém.
+        if errors.is_empty() && reasons.contains(&"error") {
+            errors.push("service_requested");
+        }
+        let driver = text(p.get("DriverName"));
+        let kind = receipt(driver.as_deref(), &port).then_some("receipt");
+        // A térmica não tem toner: o que o driver diz dele não vale.
+        if kind.is_some() {
+            errors.retain(|e| !matches!(*e, "low_toner" | "no_toner"));
         }
         let status = printer_status(code);
+        let mut flags = errors.clone();
+        if reasons.contains(&"paused") {
+            flags.push("paused");
+        }
         Some(Printer {
             connection: connection(&port, descriptions.get(&upper).map(String::as_str), p.get("Network").bool() == Some(true), tcp.contains(&upper)),
-            driver: text(p.get("DriverName")),
+            driver,
             default: p.get("Default").bool() == Some(true),
             shared: p.get("Shared").bool() == Some(true),
-            state: printer_state(status, &errors, extended),
+            state: printer_state(status, &flags, extended),
+            reasons,
+            kind,
             jobs: jobs.iter().filter(|j| **j == name).count() as u64,
             status,
             errors,
@@ -356,22 +451,54 @@ pub(crate) fn is_virtual(printer: &Printer) -> bool {
     printer.connection == "other" && !upper.starts_with("LPT") && !upper.starts_with("COM")
 }
 
-/// O fato `printer.status` de uma impressora desta máquina.
-pub(crate) fn printer_fact(printer: &Printer, host: &str, observed_at: &str, ttl: u64) -> String {
+/// O fato `printer.status` de uma impressora desta máquina, com as filas dela: `queues[0]`
+/// é a que dá o nome e o estado.
+pub(crate) fn printer_fact(queues: &[&Printer], host: &str, observed_at: &str, ttl: u64) -> String {
+    let printer = queues[0];
     let mut event = Object::new();
     event.str("type", "printer.status").uint("schema_version", 1).str("resource_id", &format!("printer:{host}:{}", printer.name))
         .str("observed_at", observed_at).uint("ttl_seconds", ttl).str("method", "spooler")
-        .str("device", &printer.name).str("host", host).str("connection", printer.connection);
-    event.opt("model", printer.driver.as_deref());
+        .str("device", &printer.name);
+    let mut names: Vec<&str> = queues.iter().map(|q| q.name.as_str()).collect();
+    names.sort();
+    event.raw("queues", &array(names.iter().map(|n| quoted(n)))).str("host", host).str("connection", printer.connection);
+    event.opt("model", printer.driver.as_deref()).opt("kind", printer.kind);
     event.str("status", printer.status).raw("errors", &array(printer.errors.iter().map(|e| quoted(e))))
-        .raw("supplies", "[]").uint("jobs", printer.jobs).str("port", &printer.port)
-        .raw("default", if printer.default { "true" } else { "false" }).raw("shared", if printer.shared { "true" } else { "false" });
+        .raw("reasons", &array(printer.reasons.iter().map(|r| quoted(r))))
+        .raw("supplies", "[]").uint("jobs", queues.iter().map(|q| q.jobs).sum()).str("port", &printer.port)
+        .raw("default", bool_text(queues.iter().any(|q| q.default))).raw("shared", bool_text(queues.iter().any(|q| q.shared)));
     event.finish()
 }
 
-/// Os fatos `printer.status` do que o script leu, sem as impressoras virtuais.
+/// Uma cópia da fila (`EPSON TM-T20 (Cópia 1)`, `(Copy 2)`) perde para a original no nome.
+fn is_copy(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    lower.ends_with(')') && ["(cópia ", "(copia ", "(copy "].iter().any(|c| lower.contains(c))
+}
+
+/// As filas de uma mesma impressora: as que dividem a porta e o driver (a mesma térmica
+/// instalada duas vezes). A primeira de cada grupo é a que mais diz (mais erros), e, entre as
+/// que dizem o mesmo, a original, a de nome mais curto.
+pub(crate) fn group(found: &[Printer]) -> Vec<Vec<&Printer>> {
+    let mut groups: Vec<Vec<&Printer>> = Vec::new();
+    for printer in found {
+        let same = |other: &&Printer| !printer.port.is_empty() && other.port.eq_ignore_ascii_case(&printer.port) && other.driver == printer.driver;
+        match groups.iter_mut().find(|g| g.first().is_some_and(same)) {
+            Some(group) => group.push(printer),
+            None => groups.push(vec![printer]),
+        }
+    }
+    for group in &mut groups {
+        group.sort_by_key(|p| (std::cmp::Reverse(p.errors.len() + p.reasons.len()), is_copy(&p.name), p.name.len(), p.name.clone()));
+    }
+    groups
+}
+
+/// Os fatos `printer.status` do que o script leu, sem as impressoras virtuais: um por
+/// impressora, com as filas dela juntas.
 pub(crate) fn printer_facts(v: &Value, host: &str, observed_at: &str, ttl: u64) -> Vec<String> {
-    printers(v).iter().filter(|p| !is_virtual(p)).map(|p| printer_fact(p, host, observed_at, ttl)).collect()
+    let found: Vec<Printer> = printers(v).into_iter().filter(|p| !is_virtual(p)).collect();
+    group(&found).iter().map(|queues| printer_fact(queues, host, observed_at, ttl)).collect()
 }
 
 /// O `productState` de um antivírus da Central de Segurança: ligado (0x1000) e em dia (sem 0x0010).
@@ -498,7 +625,7 @@ pub(crate) fn fill_inventory(v: &Value, now: u64, name: &str, cores: Option<u64>
         printer.str("name", &p.name).str("state", p.state).raw("default", bool_text(p.default)).raw("shared", bool_text(p.shared))
             .str("port", &p.port);
         printer.opt("driver", p.driver.as_deref());
-        printer.str("connection", p.connection).uint("jobs", p.jobs);
+        printer.str("connection", p.connection).uint("jobs", p.jobs).opt("kind", p.kind);
         printer.finish()
     })));
     if !v.get("services").is_null() {
@@ -571,7 +698,7 @@ pub(crate) fn updates_count(out: &str) -> Option<u64> {
 }
 
 #[cfg(windows)]
-pub(crate) use platform::{inventory, printers_cycle, Sampler};
+pub(crate) use platform::{inventory, powershell, printers_cycle, Sampler};
 
 #[cfg(windows)]
 mod platform {
@@ -581,7 +708,7 @@ mod platform {
     use std::time::{Instant, SystemTime};
 
     /// O PowerShell do sistema; pelo caminho, se a pasta do Windows não se acha.
-    fn powershell() -> String {
+    pub(crate) fn powershell() -> String {
         std::env::var("SystemRoot").ok()
             .map(|root| format!("{root}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"))
             .filter(|path| Path::new(path).exists())
@@ -722,10 +849,65 @@ mod tests {
         let facts = printer_facts(&v, "PC-RECEPCAO", "2026-12-05T10:00:00.000Z", 180);
         assert_eq!(facts.len(), 3, "the virtual ones have no printer.status");
         assert_eq!(facts[1], "{\"type\":\"printer.status\",\"schema_version\":1,\"resource_id\":\"printer:PC-RECEPCAO:EPSON L3250 Series\",\
-\"observed_at\":\"2026-12-05T10:00:00.000Z\",\"ttl_seconds\":180,\"method\":\"spooler\",\"device\":\"EPSON L3250 Series\",\"host\":\"PC-RECEPCAO\",\
-\"connection\":\"usb\",\"model\":\"EPSON L3250 Series\",\"status\":\"other\",\"errors\":[\"no_paper\"],\"supplies\":[],\"jobs\":2,\"port\":\"USB001\",\
+\"observed_at\":\"2026-12-05T10:00:00.000Z\",\"ttl_seconds\":180,\"method\":\"spooler\",\"device\":\"EPSON L3250 Series\",\"queues\":[\"EPSON L3250 Series\"],\"host\":\"PC-RECEPCAO\",\
+\"connection\":\"usb\",\"model\":\"EPSON L3250 Series\",\"status\":\"other\",\"errors\":[\"no_paper\"],\"reasons\":[],\"supplies\":[],\"jobs\":2,\"port\":\"USB001\",\
 \"default\":false,\"shared\":true}");
         assert!(facts[2].contains("\"resource_id\":\"printer:PC-RECEPCAO:\\\\\\\\SRV01\\\\Etiquetas\""), "{}", facts[2]);
+    }
+
+    /// As térmicas de um caixa, como o Win32_Printer as diz: a Epson TM-T20 (driver APD, porta
+    /// ESDPRT) sem papel, com o mesmo erro pelos três caminhos e o toner que o driver genérico
+    /// acende; a mesma TM-T20 instalada de novo (Cópia 1), na mesma porta e com o mesmo
+    /// driver; e a Elgin i9 na USB001 fora de linha (desligada do cabo), pelo bit do estado.
+    const RECEIPT_JSON: &str = r#"{"printers":[
+{"Name":"EPSON TM-T20 Receipt","PortName":"ESDPRT001","DriverName":"EPSON TM-T20 Receipt5","Default":true,"Shared":false,"Network":false,"WorkOffline":false,"PrinterStatus":1,"ExtendedPrinterStatus":1,"DetectedErrorState":4,"ExtendedDetectedErrorState":4,"PrinterState":131088},
+{"Name":"EPSON TM-T20 Receipt (Cópia 1)","PortName":"ESDPRT001","DriverName":"EPSON TM-T20 Receipt5","Default":false,"Shared":false,"Network":false,"WorkOffline":false,"PrinterStatus":3,"ExtendedPrinterStatus":2,"DetectedErrorState":2,"ExtendedDetectedErrorState":2,"PrinterState":0},
+{"Name":"ELGIN i9","PortName":"USB001","DriverName":"ELGIN i9(USB)","Default":false,"Shared":false,"Network":false,"WorkOffline":false,"PrinterStatus":1,"ExtendedPrinterStatus":1,"DetectedErrorState":0,"ExtendedDetectedErrorState":0,"PrinterState":128},
+{"Name":"Cupom","PortName":"COM1:","DriverName":"Generic / Text Only","Default":false,"Shared":false,"Network":false,"WorkOffline":true,"PrinterStatus":3,"ExtendedPrinterStatus":2,"DetectedErrorState":0,"PrinterState":0},
+{"Name":"Etiquetas","PortName":"USB002","DriverName":"ZDesigner GC420t (EPL)","Default":false,"Shared":false,"Network":false,"WorkOffline":false,"PrinterStatus":3,"ExtendedPrinterStatus":2,"DetectedErrorState":2,"PrinterState":0}],
+"jobs":["EPSON TM-T20 Receipt (Cópia 1), 3","EPSON TM-T20 Receipt, 4"],
+"ports":[{"Name":"ESDPRT001","Description":"EPSON TM-T20 Receipt5 USB"},{"Name":"USB001","Description":"Porta de impressora virtual para USB"},{"Name":"COM1:","Description":"Porta serial"}],"tcpports":[]}"#;
+
+    #[test]
+    fn the_receipt_printers_say_what_the_driver_says() {
+        let v = crate::json::parse(RECEIPT_JSON).unwrap();
+        let found = printers(&v);
+        let summary: Vec<_> = found.iter().map(|p| (p.name.as_str(), p.kind, p.errors.clone(), p.reasons.clone(), p.state)).collect();
+        assert_eq!(summary, vec![
+            // O toner baixo que o bit diz não vale numa térmica.
+            ("EPSON TM-T20 Receipt", Some("receipt"), vec!["no_paper"], vec!["paper_out", "toner_low"], "paper_out"),
+            ("EPSON TM-T20 Receipt (Cópia 1)", Some("receipt"), vec![], vec![], "idle"),
+            ("ELGIN i9", Some("receipt"), vec!["offline"], vec!["offline"], "offline"),
+            ("Cupom", Some("receipt"), vec!["offline"], vec![], "offline"),
+            ("Etiquetas", None, vec![], vec![], "idle"),
+        ]);
+        let facts = printer_facts(&v, "CAIXA-1", "2026-12-05T10:00:00.000Z", 180);
+        assert_eq!(facts.len(), 4, "the two queues of the TM-T20 are one printer: {facts:#?}");
+        assert_eq!(facts[0], concat!(r#"{"type":"printer.status","schema_version":1,"resource_id":"printer:CAIXA-1:EPSON TM-T20 Receipt","#,
+            r#""observed_at":"2026-12-05T10:00:00.000Z","ttl_seconds":180,"method":"spooler","device":"EPSON TM-T20 Receipt","#,
+            r#""queues":["EPSON TM-T20 Receipt","EPSON TM-T20 Receipt (Cópia 1)"],"host":"CAIXA-1","connection":"usb","#,
+            r#""model":"EPSON TM-T20 Receipt5","kind":"receipt","status":"other","errors":["no_paper"],"reasons":["paper_out","toner_low"],"#,
+            r#""supplies":[],"jobs":2,"port":"ESDPRT001","default":true,"shared":false}"#));
+        assert!(facts[1].contains(r#""device":"ELGIN i9","queues":["ELGIN i9"],"#) && facts[1].contains(r#""kind":"receipt","status":"other","errors":["offline"],"reasons":["offline"]"#), "{}", facts[1]);
+        assert!(!facts[3].contains("kind"), "{}", facts[3]);
+    }
+
+    #[test]
+    fn tells_a_receipt_printer_by_driver_or_port() {
+        for (driver, port) in [("EPSON TM-T20II Receipt", "USB001"), ("ELGIN i9(USB)", "USB001"), ("ELGIN I7", "COM3:"), ("Bematech MP-4200 TH", "USB002"),
+                               ("DARUMA DR800", "COM1:"), ("Sweda SI-300", "USB001"), ("Diebold IM433TD", "USB001"), ("POS-80C", "USB001"),
+                               ("POS58 Printer", "USB003"), ("Thermal Receipt Printer", "USB001"), ("Generic / Text Only", "COM2:"),
+                               ("Generic / Text Only", "USB001"), ("qualquer", "ESDPRT001 TM-T88")] {
+            assert!(receipt(Some(driver), port), "{driver} {port}");
+        }
+        for (driver, port) in [("HP Universal Printing PostScript", "IP_10.0.0.9"), ("Generic / Text Only", "FILE:"), ("EPSON L3250 Series", "USB001"),
+                               ("Microsoft Print To PDF", "PORTPROMPT:"), ("Intel Core i9 Lab", "LPT1:"), ("Brother HL-L2350DW", "USB001")] {
+            assert!(!receipt(Some(driver), port), "{driver} {port}");
+        }
+        assert_eq!(state_bits(0x10 | 0x80 | 0x400 | 0x400000), (vec!["paper_out", "offline", "door_open"], vec!["no_paper", "offline", "door_open"]));
+        assert_eq!((0..=15).filter_map(extended_error).collect::<Vec<_>>(),
+                   ["low_paper", "no_paper", "low_toner", "no_toner", "door_open", "jammed", "service_requested", "output_full",
+                    "service_requested", "service_requested", "service_requested", "service_requested"]);
     }
 
     #[test]
@@ -733,7 +915,7 @@ mod tests {
         assert_eq!([3, 4, 5, 2, 1, 6, 7].map(|c| printer_status(Some(c))), ["idle", "printing", "warmup", "unknown", "other", "other", "other"]);
         assert_eq!(printer_status(None), "unknown");
         assert_eq!((0..=12).filter_map(printer_error).collect::<Vec<_>>(),
-                   ["low_paper", "no_paper", "low_toner", "no_toner", "door_open", "jammed", "offline", "service_requested"]);
+                   ["low_paper", "no_paper", "low_toner", "no_toner", "door_open", "jammed", "offline", "service_requested", "output_full"]);
         assert_eq!(printer_state("idle", &["low_toner"], Some(3)), "idle");
         assert_eq!(printer_state("idle", &[], Some(8)), "paused");
         assert_eq!(printer_state("other", &["jammed"], None), "jammed");

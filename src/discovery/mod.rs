@@ -1,5 +1,7 @@
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) mod cups;
+// No Windows quem pergunta por IPP é o CUPS, que lá não há: o IPP fica sem uso.
+#[cfg_attr(windows, allow(dead_code))]
 pub(crate) mod ipp;
 mod mdns;
 mod platform;

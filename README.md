@@ -156,17 +156,50 @@ tela do coletor e vai para a fonte `observacao` do vigia, só para as regras.
 - `host_printers = yes` (por omissão): as filas do CUPS da própria máquina (USB ou de rede),
   perguntadas ao cupsd local por IPP (CUPS-Get-Printers e Get-Printer-Attributes), no mesmo
   ritmo e para a mesma fonte de `host_metrics` (ou a cada minuto com só `host_inventory`).
-  Um `printer.status` por fila, com `resource_id = printer:<máquina>:<fila>`, `device` (a fila),
-  `host`, `method = ipp`, `connection` (`usb`, `network` ou `other`, pelo device-uri),
-  `model`, `status` (`idle`, `printing`, `stopped`), `errors` (os mesmos nomes, tirados de
+  Um `printer.status` por impressora, não por fila: as filas que dividem uma identidade (o
+  `uuid=` do device-uri, o `printer-uuid`, ou o modelo sem o driver mais o `serial=`) são a
+  mesma impressora (a mesma HP por dois ippusb:// e um dnssd://). `resource_id =
+  printer:<máquina>:<uuid>` (o do device-uri, senão o menor printer-uuid, senão o serial,
+  senão a fila), `device` (a fila sem `_2`/`_3`, a de nome mais curto), `queues` (todas),
+  `host`, `method = ipp`, `connection` (`usb` se alguma fila é, ou `network` ou `other`, pelo
+  device-uri), `model`, `kind = receipt` na impressora de cupom (veja abaixo), e da fila que
+  mais diz: `status` (`idle`, `printing`, `stopped`), `errors` (os mesmos nomes, tirados de
   printer-state-reasons), `reasons`, `supplies` (de marker-names, -colors, -levels e -types;
-  níveis negativos ficam `unknown`), `jobs` e `accepting_jobs`. Sem CUPS, nada. No
+  níveis negativos ficam `unknown`) e `accepting_jobs`; `jobs` é a soma. Sem CUPS, nada. No
   Windows, as impressoras do spooler (Win32_Printer, numa chamada do PowerShell com 20 s de
   prazo): USB, de rede ou compartilhadas, sem as virtuais (PDF, XPS, OneNote, fax), com
   `method = spooler`, `connection` pela porta (USB/DOT4, TCP/IP, WSD, `\\servidor\fila`),
   `model` (o driver), `status` (`idle`, `printing`, `warmup`, `other` ou `unknown`), `errors`
-  (do `DetectedErrorState`, mais `offline` quando fora de linha), `supplies` vazio (o spooler
-  não os diz), `jobs` (Win32_PrintJob), `port`, `default` e `shared`.
+  (o que o driver disse ao spooler, por três caminhos: `DetectedErrorState`,
+  `ExtendedDetectedErrorState` e os bits de `PrinterState` — sem papel, atolada, tampa
+  aberta, fora de linha, bandeja de saída cheia `output_full`, intervenção — mais `offline`
+  com `WorkOffline`), `reasons` (os bits de `PrinterState` acesos, pelo nome: `paper_out`,
+  `paper_jam`, `offline`, `door_open`, `output_bin_full`, `paused`...), `supplies` vazio (o
+  spooler não os diz), `jobs` (Win32_PrintJob, somados), `port`, `default`, `shared` e
+  `queues`: as filas na mesma porta com o mesmo driver são uma impressora só, com o nome da
+  que mais diz (entre iguais, a que não é `(Cópia 1)`). Nada abre a porta da impressora para
+  perguntar: o programa do caixa a segura.
+  `kind = receipt` marca a impressora de cupom (térmica), pelo driver ou pela porta (no CUPS,
+  pelo modelo e pelo device-uri): `EPSON TM-`, `TM-T`, `Elgin`, `i9`, `Bematech MP-`,
+  `Daruma DR`, `Sweda`, `Diebold`, `POS` como palavra (POS-80, POS58; não PostScript),
+  `Thermal`/`Térmica`, ou `Generic / Text Only` numa porta USB ou COM. Nela, `low_toner` e
+  `no_toner` não valem e ficam de fora.
+- `host_usb = yes` (por omissão): os dispositivos USB da própria máquina (o PinPad, o leitor
+  de código de barras, a balança, a impressora de cupom), no mesmo ritmo e para a mesma fonte
+  de `host_metrics`. Um fato `host.usb` por ciclo, com `resource_id = host:<máquina>`,
+  `device` (a máquina), `method = os`, `status` (`error` se algum dispositivo está com erro),
+  `count`, `devices` (`{id, vendor_id, product_id, vendor, product, class, serial, status}`:
+  `id` é `VID:PID:serial`, ou `VID:PID@porta` sem serial; `class` entre `hid`, `printer`,
+  `mass_storage`, `serial`, `audio`, `video`, `smart_card` e `other`, pela classe da interface,
+  e `serial` também para os conversores USB-serial FTDI, Prolific, Silicon Labs e WCH, que é
+  como a balança chega; `status` `ok`, `error` ou `disabled`, os dois últimos só no Windows) e
+  `changes` (`appeared` e `gone`, os ids, e `appeared_classes` e `gone_classes`, a classe de
+  cada um na mesma ordem, contra a leitura anterior guardada em `<dir>/host-usb.json`; vazios
+  na primeira vez). Os hubs ficam de fora. No Linux, pelo /sys/bus/usb/devices; no macOS,
+  pelo `system_profiler SPUSBDataType -json` (que não diz a classe: ela vem do nome); no
+  Windows, pelo `Get-PnpDevice -PresentOnly` e o nome que cada um diz pelo barramento, numa
+  chamada do PowerShell com 20 s de prazo. Quando a leitura falha, não sai fato (para não
+  dizer que tudo sumiu).
 - `site = loja-12`: o lugar onde o coletor está, carimbado em cada evento que sai.
 
 Cada fato diz `type`, `resource_id`, `observed_at`, `ttl_seconds` e `status`, e vai pela mesma

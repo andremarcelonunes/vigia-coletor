@@ -14,6 +14,7 @@ mod snmp_poll;
 mod host_metrics;
 mod host_inventory;
 mod host_windows;
+mod host_usb;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod discovery;
 pub mod spool;

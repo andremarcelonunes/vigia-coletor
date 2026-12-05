@@ -14,9 +14,11 @@ const MAX_QUEUES: usize = 32;
 const ATTRIBUTES: &[&str] = &[
     "printer-name", "printer-state", "printer-state-reasons", "printer-make-and-model", "device-uri",
     "queued-job-count", "printer-is-accepting-jobs", "marker-names", "marker-colors", "marker-levels", "marker-types",
+    "printer-uuid",
 ];
 
-/// Lê as filas do CUPS desta máquina e manda um `printer.status` por fila.
+/// Lê as filas do CUPS desta máquina e manda um `printer.status` por impressora (as filas da
+/// mesma impressora juntas).
 pub(crate) fn cycle(every: u64, emit: &mut dyn FnMut(String)) {
     let agent = ipp::agent();
     let host = crate::host_metrics::hostname();
@@ -28,13 +30,92 @@ fn observe_at(agent: &ureq::Agent, server: &str, host: &str, ttl: u64, emit: &mu
     let Some(list) = ipp::post(agent, &format!("http://{server}/"), &ipp::operation(CUPS_GET_PRINTERS, "", &["printer-name"])) else { return };
     let queues: Vec<String> = ipp::printers(&list).unwrap_or_default().iter()
         .filter_map(|printer| text(printer, "printer-name").map(str::to_string)).take(MAX_QUEUES).collect();
+    let mut answered = Vec::new();
     for queue in queues {
         let path = format!("/printers/{}", escape(&queue));
         let request = ipp::operation(GET_PRINTER_ATTRIBUTES, &format!("ipp://localhost:631{path}"), ATTRIBUTES);
         let Some(attributes) = ipp::post(agent, &format!("http://{server}{path}"), &request)
             .and_then(|reply| ipp::printers(&reply)).and_then(|groups| groups.into_iter().next()) else { continue };
-        emit(fact(&attributes, &queue, host, &rfc3339(SystemTime::now()), ttl));
+        answered.push((queue, attributes));
     }
+    let observed = rfc3339(SystemTime::now());
+    for printer in group(&answered) {
+        emit(fact(&printer, host, &observed, ttl));
+    }
+}
+
+/// O valor de um parâmetro na consulta do device-uri (`?serial=...&uuid=...`), sem os %XX.
+fn query<'a>(uri: &'a str, key: &str) -> Option<&'a str> {
+    uri.split_once('?')?.1.split('&').find_map(|pair| pair.strip_prefix(key)?.strip_prefix('=')).filter(|v| !v.is_empty())
+}
+
+/// Um uuid nu e em minúsculas: sem o `urn:uuid:` do printer-uuid.
+fn bare_uuid(uuid: &str) -> String {
+    uuid.trim().trim_start_matches("urn:uuid:").to_ascii_lowercase()
+}
+
+/// O que diz quem é a impressora por trás de uma fila: o uuid do aparelho no device-uri
+/// (`uuid=`), o printer-uuid, e o modelo com o serial. Duas filas com um destes em comum são a
+/// mesma impressora (a mesma HP por ippusb:// duas vezes e por dnssd://).
+fn identities(attributes: &Attributes) -> Vec<String> {
+    let uri = text(attributes, "device-uri").unwrap_or("");
+    let mut out: Vec<String> = query(uri, "uuid").map(bare_uuid).into_iter()
+        .chain(text(attributes, "printer-uuid").map(bare_uuid)).map(|u| format!("uuid:{u}")).collect();
+    if let Some(serial) = query(uri, "serial") {
+        // O modelo, sem o driver (`HP Deskjet 3510, hpcups 3.22` e `HP Deskjet 3510` são o mesmo).
+        let model = text(attributes, "printer-make-and-model").and_then(|m| m.split(',').next()).unwrap_or("").trim().to_ascii_lowercase();
+        out.push(format!("serial:{model}:{serial}"));
+    }
+    out
+}
+
+/// O id da impressora no resource_id: o uuid do aparelho (no device-uri), senão o menor
+/// printer-uuid, senão o serial, senão o nome da fila (uma fila que não diz quem é).
+fn printer_id(queues: &[&(String, Attributes)]) -> String {
+    let uris = || queues.iter().filter_map(|(_, a)| text(a, "device-uri"));
+    uris().filter_map(|u| query(u, "uuid")).map(bare_uuid).min()
+        .or_else(|| queues.iter().filter_map(|(_, a)| text(a, "printer-uuid")).map(bare_uuid).min())
+        .or_else(|| uris().filter_map(|u| query(u, "serial")).min().map(String::from))
+        .unwrap_or_else(|| queues[0].0.clone())
+}
+
+/// Uma fila `_2`, `_3`: a cópia que o CUPS fez da mesma impressora.
+fn numbered(queue: &str) -> bool {
+    queue.rsplit_once('_').is_some_and(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Quanto uma fila diz: os suprimentos, os motivos, o estado e o modelo.
+fn told(attributes: &Attributes) -> (usize, usize, bool, bool) {
+    (texts(attributes, "marker-names").len(), texts(attributes, "printer-state-reasons").into_iter().filter(|r| *r != "none").count(),
+     !numbers(attributes, "printer-state").is_empty(), text(attributes, "printer-make-and-model").is_some())
+}
+
+/// As filas juntas por impressora: as que dividem uma identidade (de uma em uma, pela
+/// transitividade). A ordem é a da primeira fila de cada uma.
+fn group(queues: &[(String, Attributes)]) -> Vec<Vec<&(String, Attributes)>> {
+    let ids: Vec<Vec<String>> = queues.iter().map(|(_, a)| identities(a)).collect();
+    let mut owner: Vec<usize> = (0..queues.len()).collect();
+    fn root(owner: &mut [usize], mut i: usize) -> usize {
+        while owner[i] != i { owner[i] = owner[owner[i]]; i = owner[i]; }
+        i
+    }
+    for a in 0..queues.len() {
+        for b in a + 1..queues.len() {
+            if ids[a].iter().any(|id| ids[b].contains(id)) {
+                let (ra, rb) = (root(&mut owner, a), root(&mut owner, b));
+                owner[rb.max(ra)] = ra.min(rb);
+            }
+        }
+    }
+    let mut groups: Vec<(usize, Vec<&(String, Attributes)>)> = Vec::new();
+    for (i, queue) in queues.iter().enumerate() {
+        let r = root(&mut owner, i);
+        match groups.iter_mut().find(|(g, _)| *g == r) {
+            Some((_, members)) => members.push(queue),
+            None => groups.push((r, vec![queue])),
+        }
+    }
+    groups.into_iter().map(|(_, members)| members).collect()
 }
 
 /// O nome da fila no caminho: o que não é letra, dígito ou `-._~` vai em %XX.
@@ -130,15 +211,36 @@ fn quoted<'a>(values: impl IntoIterator<Item = &'a str>) -> String {
     out
 }
 
-fn fact(attributes: &Attributes, queue: &str, host: &str, observed: &str, ttl: u64) -> String {
+/// O `printer.status` de uma impressora, das filas dela: o nome (`device`) é o da fila sem
+/// `_2`/`_3`, a de nome mais curto; o estado, os erros e os suprimentos, da fila que mais diz;
+/// a ligação é USB se alguma fila é; os trabalhos, a soma.
+fn fact(queues: &[&(String, Attributes)], host: &str, observed: &str, ttl: u64) -> String {
+    let device = queues.iter().map(|(name, _)| name).min_by_key(|name| (numbered(name), name.len(), name.as_str())).expect("a printer has a queue");
+    let (_, attributes) = queues.iter().max_by_key(|(name, attributes)| (told(attributes), name == device)).expect("a printer has a queue");
+    let connections: Vec<&str> = queues.iter().map(|(_, a)| connection(text(a, "device-uri"))).collect();
+    let attached = if connections.contains(&"usb") { "usb" } else { connection(text(attributes, "device-uri")) };
+    let model = text(attributes, "printer-make-and-model").or_else(|| queues.iter().find_map(|(_, a)| text(a, "printer-make-and-model")));
+    let receipt = queues.iter().any(|(_, a)| {
+        let uri = text(a, "device-uri").unwrap_or("");
+        // A porta, para o `Generic / Text Only`: usb:// ou serial:/ fazem as vezes da USB001 e da COM1.
+        let port = match uri.split(':').next().unwrap_or("") { "usb" => "USB", "serial" => "COM", _ => "" };
+        crate::host_windows::receipt(text(a, "printer-make-and-model"), &format!("{port} {uri}"))
+    });
+    let mut names: Vec<&str> = queues.iter().map(|(name, _)| name.as_str()).collect();
+    names.sort();
     let mut event = Object::new();
-    event.str("type", "printer.status").uint("schema_version", 1).str("resource_id", &format!("printer:{host}:{queue}"))
-        .str("observed_at", observed).uint("ttl_seconds", ttl).str("device", queue).str("host", host).str("method", "ipp")
-        .str("connection", connection(text(attributes, "device-uri"))).opt("model", text(attributes, "printer-make-and-model"));
+    event.str("type", "printer.status").uint("schema_version", 1).str("resource_id", &format!("printer:{host}:{}", printer_id(queues)))
+        .str("observed_at", observed).uint("ttl_seconds", ttl).str("device", device).raw("queues", &quoted(names)).str("host", host).str("method", "ipp")
+        .str("connection", attached).opt("model", model).opt("kind", receipt.then_some("receipt"));
     // printer-state: 3 parada à espera, 4 imprimindo, 5 parada.
     event.str("status", match numbers(attributes, "printer-state").first() { Some(3) => "idle", Some(4) => "printing", Some(5) => "stopped", _ => "unknown" });
     let reasons: Vec<&str> = texts(attributes, "printer-state-reasons").into_iter().filter(|r| *r != "none").collect();
-    event.raw("errors", &quoted(errors(&reasons))).raw("reasons", &quoted(reasons.iter().copied()));
+    let mut found = errors(&reasons);
+    if receipt {
+        // A térmica não tem toner.
+        found.retain(|e| !matches!(*e, "low_toner" | "no_toner"));
+    }
+    event.raw("errors", &quoted(found)).raw("reasons", &quoted(reasons.iter().copied()));
     let (names, colors, levels, kinds) = (texts(attributes, "marker-names"), texts(attributes, "marker-colors"), numbers(attributes, "marker-levels"), texts(attributes, "marker-types"));
     let mut supplies = Vec::new();
     for (index, name) in names.iter().enumerate() {
@@ -156,8 +258,9 @@ fn fact(attributes: &Attributes, queue: &str, host: &str, observed: &str, ttl: u
         supplies.push(supply.finish());
     }
     event.raw("supplies", &format!("[{}]", supplies.join(",")));
-    if let Some(jobs) = numbers(attributes, "queued-job-count").first().and_then(|n| u64::try_from(*n).ok()) {
-        event.uint("jobs", jobs);
+    let jobs: Vec<u64> = queues.iter().filter_map(|(_, a)| numbers(a, "queued-job-count").first().and_then(|n| u64::try_from(*n).ok())).collect();
+    if !jobs.is_empty() {
+        event.uint("jobs", jobs.iter().sum());
     }
     if let Some(Value::Bool(accepting)) = attributes.get("printer-is-accepting-jobs").and_then(|v| v.first()) {
         event.raw("accepting_jobs", if *accepting { "true" } else { "false" });
@@ -221,7 +324,7 @@ mod tests {
     }
 
     const USB_HP_FACT: &str = concat!(
-        r#""device":"HP_Color_LaserJet_M255","host":"caixa-1","method":"ipp","connection":"usb","#,
+        r#""device":"HP_Color_LaserJet_M255","queues":["HP_Color_LaserJet_M255"],"host":"caixa-1","method":"ipp","connection":"usb","#,
         r#""model":"HP Color LaserJet Pro M255dw, hpcups 3.22.10","status":"idle","errors":["low_toner","no_paper"],"#,
         r#""reasons":["toner-low-report","media-empty-warning"],"#,
         r#""supplies":[{"name":"Black Cartridge HP 206A","type":"toner","color":"black","level_percent":64,"state":"ok"},"#,
@@ -234,8 +337,10 @@ mod tests {
     #[test]
     fn a_usb_queue_says_its_levels_in_the_same_fact() {
         let groups = ipp::printers(&response(&[usb_hp()])).unwrap();
-        let fact = fact(&groups[0], "HP_Color_LaserJet_M255", "caixa-1", "2026-12-05T10:00:00Z", 180);
-        assert_eq!(fact, format!("{}{USB_HP_FACT}", concat!(r#"{"type":"printer.status","schema_version":1,"resource_id":"printer:caixa-1:HP_Color_LaserJet_M255","#,
+        let queue = ("HP_Color_LaserJet_M255".to_string(), groups[0].clone());
+        let fact = fact(&[&queue], "caixa-1", "2026-12-05T10:00:00Z", 180);
+        // Sem uuid, a impressora é o serial do device-uri.
+        assert_eq!(fact, format!("{}{USB_HP_FACT}", concat!(r#"{"type":"printer.status","schema_version":1,"resource_id":"printer:caixa-1:VNB3K00000","#,
             r#""observed_at":"2026-12-05T10:00:00Z","ttl_seconds":180,"#)));
     }
 
@@ -287,7 +392,84 @@ mod tests {
         assert_eq!(facts.len(), 2);
         assert!(facts[0].ends_with(&format!(",{USB_HP_FACT}")), "{}", facts[0]);
         assert!(facts[1].contains(r#""resource_id":"printer:caixa-1:Fila da recepcao","#), "{}", facts[1]);
-        assert!(facts[1].ends_with(r#""device":"Fila da recepcao","host":"caixa-1","method":"ipp","connection":"network","status":"stopped","errors":["offline"],"reasons":["paused"],"supplies":[]}"#), "{}", facts[1]);
+        assert!(facts[1].ends_with(r#""device":"Fila da recepcao","queues":["Fila da recepcao"],"host":"caixa-1","method":"ipp","connection":"network","status":"stopped","errors":["offline"],"reasons":["paused"],"supplies":[]}"#), "{}", facts[1]);
+    }
+
+    /// Uma fila da HP Deskjet 3510 do laboratório: o mesmo uuid no device-uri e no printer-uuid.
+    fn deskjet(name: &str, uri: &str, reasons: &[&str], markers: bool, jobs: i32) -> (String, Attributes) {
+        let int = |n: i32| n.to_be_bytes().to_vec();
+        let mut group = vec![
+            (0x42, "printer-name", name.as_bytes().to_vec()),
+            (0x23, "printer-state", int(3)),
+            (0x41, "printer-make-and-model", b"HP DeskJet 3510 series".to_vec()),
+            (0x45, "device-uri", uri.as_bytes().to_vec()),
+            (0x45, "printer-uuid", b"urn:uuid:1c852a4d-b800-1f08-abcd-9cb654a1b2c3".to_vec()),
+            (0x21, "queued-job-count", int(jobs)),
+        ];
+        for (index, reason) in reasons.iter().enumerate() {
+            group.push((0x44, if index == 0 { "printer-state-reasons" } else { "" }, reason.as_bytes().to_vec()));
+        }
+        if markers {
+            group.extend([(0x42, "marker-names", b"Black Ink".to_vec()), (0x42, "", b"Tri-color Ink".to_vec()),
+                          (0x42, "marker-colors", b"#000000".to_vec()), (0x42, "", b"#00FFFF#FF00FF#FFFF00".to_vec()),
+                          (0x21, "marker-levels", int(40)), (0x21, "", int(10)),
+                          (0x44, "marker-types", b"ink-cartridge".to_vec()), (0x44, "", b"ink-cartridge".to_vec())]);
+        }
+        let groups = ipp::printers(&response(&[group])).unwrap();
+        (name.to_string(), groups[0].clone())
+    }
+
+    #[test]
+    fn the_queues_of_one_printer_make_one_fact() {
+        let uuid = "1c852a4d-b800-1f08-abcd-9cb654a1b2c3";
+        let queues = vec![
+            deskjet("HP_DeskJet_3510_series_2", &format!("ippusb://HP%20DeskJet%203510%20series._ipp._tcp.local/?uuid={uuid}"), &["none"], false, 1),
+            deskjet("HP_DeskJet_3510_series", &format!("ippusb://HP%20DeskJet%203510%20series._ipp._tcp.local/?uuid={uuid}"), &["none"], false, 0),
+            deskjet("HP_DeskJet_3510_series_3", &format!("dnssd://HP%20DeskJet%203510%20series._ipp._tcp.local/?uuid={uuid}"), &["marker-supply-low-warning"], true, 2),
+        ];
+        let printers = group(&queues);
+        assert_eq!(printers.len(), 1);
+        let fact = fact(&printers[0], "mac-lab", "2026-12-05T10:00:00Z", 180);
+        assert!(fact.contains(&format!(r#""resource_id":"printer:mac-lab:{uuid}","#)), "{fact}");
+        assert!(fact.contains(r#""device":"HP_DeskJet_3510_series","queues":["HP_DeskJet_3510_series","HP_DeskJet_3510_series_2","HP_DeskJet_3510_series_3"],"#), "{fact}");
+        // USB porque duas filas são; o estado e os suprimentos da que mais disse (a dnssd); os trabalhos somados.
+        assert!(fact.contains(r#""connection":"usb","model":"HP DeskJet 3510 series","status":"idle","errors":["low_toner"],"reasons":["marker-supply-low-warning"]"#), "{fact}");
+        assert!(fact.contains(r#""name":"Tri-color Ink","type":"ink","#) && fact.contains(r#""level_percent":10,"state":"low"}]"#), "{fact}");
+        assert!(fact.ends_with(r#""jobs":3}"#), "{fact}");
+    }
+
+    #[test]
+    fn two_printers_stay_two() {
+        let queues = vec![
+            deskjet("HP_DeskJet_3510_series", "ippusb://HP%20DeskJet%203510%20series._ipp._tcp.local/?uuid=1c852a4d-b800-1f08-abcd-9cb654a1b2c3", &["none"], false, 0),
+            ("Recepcao".to_string(), ipp::printers(&response(&[vec![(0x45, "device-uri", b"ipp://192.168.0.40/ipp/print".to_vec()),
+                (0x45, "printer-uuid", b"urn:uuid:aaaa0000-0000-0000-0000-000000000040".to_vec())]])).unwrap()[0].clone()),
+            // Duas filas usb:// do mesmo aparelho, sem uuid: o modelo (sem o driver) e o serial as juntam.
+            ("Brother".to_string(), ipp::printers(&response(&[vec![(0x45, "device-uri", b"usb://Brother/HL-L2350DW?serial=E78123".to_vec()),
+                (0x41, "printer-make-and-model", b"Brother HL-L2350DW, using brlaser v6".to_vec())]])).unwrap()[0].clone()),
+            ("Brother_2".to_string(), ipp::printers(&response(&[vec![(0x45, "device-uri", b"usb://Brother/HL-L2350DW?serial=E78123".to_vec()),
+                (0x41, "printer-make-and-model", b"Brother HL-L2350DW".to_vec())]])).unwrap()[0].clone()),
+        ];
+        let printers = group(&queues);
+        let names: Vec<Vec<&str>> = printers.iter().map(|p| p.iter().map(|(n, _)| n.as_str()).collect()).collect();
+        assert_eq!(names, [vec!["HP_DeskJet_3510_series"], vec!["Recepcao"], vec!["Brother", "Brother_2"]]);
+        assert!(fact(&printers[1], "h", "t", 180).contains(r#""resource_id":"printer:h:aaaa0000-0000-0000-0000-000000000040","#));
+        let brother = fact(&printers[2], "h", "t", 180);
+        assert!(brother.contains(r#""resource_id":"printer:h:E78123","#) && brother.contains(r#""device":"Brother","queues":["Brother","Brother_2"],"#), "{brother}");
+    }
+
+    #[test]
+    fn a_receipt_printer_says_so_and_has_no_toner() {
+        let epson = ("EPSON_TM-T20".to_string(), ipp::printers(&response(&[vec![(0x45, "device-uri", b"usb://EPSON/TM-T20?serial=J6HF012345".to_vec()),
+            (0x41, "printer-make-and-model", b"EPSON TM-T20".to_vec()), (0x44, "printer-state-reasons", b"media-empty-error".to_vec()),
+            (0x44, "", b"toner-empty-warning".to_vec())]])).unwrap()[0].clone());
+        let fact = fact(&[&epson], "caixa-1", "t", 180);
+        assert!(fact.contains(r#""model":"EPSON TM-T20","kind":"receipt","status":"unknown","errors":["no_paper"],"#), "{fact}");
+        let text = ("Cupom".to_string(), ipp::printers(&response(&[vec![(0x45, "device-uri", b"serial:/dev/ttyS0?baud=9600".to_vec()),
+            (0x41, "printer-make-and-model", b"Generic Text-Only Printer".to_vec())]])).unwrap()[0].clone());
+        assert!(super::fact(&[&text], "caixa-1", "t", 180).contains(r#""kind":"receipt""#));
+        let hp = ("HP".to_string(), ipp::printers(&response(&[usb_hp()])).unwrap()[0].clone());
+        assert!(!super::fact(&[&hp], "caixa-1", "t", 180).contains("kind"));
     }
 
     #[test]
