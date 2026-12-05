@@ -12,6 +12,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 const MAX_DEVICES: usize = 256;
+
+/// A rede que se descobre quando ninguém disse qual, como `discovery.network` a escreve
+/// (`192.168.0.0/24`): a da interface da rota padrão, reduzida a /24 quando é maior.
+pub fn default_network() -> Option<String> {
+    platform::default_network().map(|(network, prefix)| format!("{network}/{prefix}"))
+}
 const MAX_IPP: usize = 8;
 
 struct Scope {

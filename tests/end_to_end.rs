@@ -543,7 +543,9 @@ fn the_collector_is_told_what_to_do_from_afar() {
     use vigia_coletor::manage::Manager;
     let (url, vigia) = vigia();
     let dir = temp("managed");
-    let local = format!("vigia = {url}\nname = dc-sp\ndir = {}\ncollector.key = vgk_col\ncollector.every = 5\n", dir.display());
+    // `heartbeat.off` é uma escolha da máquina sobre as entradas: sem ela, este coletor rodaria
+    // o padrão (medidas e descoberta da rede de quem roda o teste) até ser dito outra coisa.
+    let local = format!("vigia = {url}\nname = dc-sp\ndir = {}\ncollector.key = vgk_col\ncollector.every = 5\nheartbeat.off = yes\n", dir.display());
     let said = Arc::new(Mutex::new(Vec::<String>::new()));
     let start = |said: &Arc<Mutex<Vec<String>>>| {
         let (said, client) = (said.clone(), http(&url));
@@ -934,7 +936,8 @@ fn the_program_is_replaced_by_the_one_on_offer_when_the_machine_allows() {
     };
     let offer = |version: &str, body: &str, said: Option<&str>| offer_signed(version, body, said, Some(sign(1, body.as_bytes())));
     let start = |allow: &str| {
-        let local = format!("vigia = {url}\nname = dc-sp\ndir = {}\ncollector.key = vgk_col\ncollector.update_key_file = {}\n{allow}", dir.join("fila").display(), key_file.display());
+        // `heartbeat.off`: sem o padrão, que mediria e descobriria a rede de quem roda o teste.
+        let local = format!("vigia = {url}\nname = dc-sp\ndir = {}\ncollector.key = vgk_col\ncollector.update_key_file = {}\nheartbeat.off = yes\n{allow}", dir.join("fila").display(), key_file.display());
         let client = http(&url);
         let mut m = Manager::start(&local, Box::new(|p| std::fs::read_to_string(p).ok()), client.clone(), client, Arc::new(|_: &str| {})).unwrap();
         m.updates(exe.clone(), "1.0.0");
@@ -1013,7 +1016,8 @@ fn a_program_that_cannot_be_written_is_updated_in_its_own_directory() {
     std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o555)).unwrap();
     let queue = dir.join("fila");
     let programs = queue.join("program");
-    let local = format!("vigia = {url}\nname = dc-sp\ndir = {}\ncollector.key = vgk_col\ncollector.update_key_file = {}\ncollector.allow = update\n", queue.display(), key_file.display());
+    // `heartbeat.off`: sem o padrão, que mediria e descobriria a rede de quem roda o teste.
+    let local = format!("vigia = {url}\nname = dc-sp\ndir = {}\ncollector.key = vgk_col\ncollector.update_key_file = {}\ncollector.allow = update\nheartbeat.off = yes\n", queue.display(), key_file.display());
     vigia.lock().unwrap().told = Some((1, "".into()));
     let mut offers = 0;
     let mut update = |version: &str, exe: &std::path::Path, running: &str| {

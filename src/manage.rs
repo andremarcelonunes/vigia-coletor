@@ -146,6 +146,44 @@ pub fn effective(local: &str, told: &str) -> String {
     out
 }
 
+/// O padrão de um coletor gerido que ainda não ouviu nada de longe e cujo arquivo da máquina
+/// não tem entradas: o sinal de vida, as medidas da máquina e a descoberta da rede dada (a da
+/// rota padrão, quando se soube inferi-la), escritos como a tela os escreveria. `None` quando
+/// o coletor não é gerido ou o arquivo da máquina já diz alguma entrada.
+pub fn defaults(local: &str, network: Option<&str>) -> Option<String> {
+    let keys: Vec<&str> = local.lines().filter_map(setting).collect();
+    if !keys.iter().any(|k| matches!(*k, "collector.key" | "collector.key_file")) || !keys.iter().all(|k| of_the_machine(k)) {
+        return None;
+    }
+    let mut out = String::from("heartbeat.every = 30\n");
+    // As medidas e a descoberta só existem no Linux e no macOS.
+    if cfg!(any(target_os = "linux", target_os = "macos")) {
+        out.push_str("host_metrics.every = 60\nhost_metrics.source = observacao\n");
+        if let Some(network) = network {
+            out.push_str(&format!("discovery.network = {network}\ndiscovery.every = 300\ndiscovery.source = observacao\n"));
+        }
+    }
+    Some(out)
+}
+
+/// A frase do log que diz o que o padrão roda.
+fn defaults_said(network: Option<&str>) -> String {
+    let what = match network {
+        _ if !cfg!(any(target_os = "linux", target_os = "macos")) => "the heartbeat".to_string(),
+        Some(network) => format!("host metrics and discovery of {network}"),
+        None => "host metrics; no discovery, as the network of the default route could not be inferred".to_string(),
+    };
+    format!("running the defaults until told otherwise: {what}")
+}
+
+/// A rede da rota padrão, onde se sabe descobrir.
+fn default_network() -> Option<String> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    return crate::discovery::default_network();
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    None
+}
+
 /// Acrescenta à configuração os nomes das traps tirados das MIBs do diretório dado: quantos
 /// arquivos foram lidos, quantas notificações achadas, quantos nomes acrescentados.
 pub fn finish(config: &mut Config) -> Result<Option<(usize, usize, usize)>, String> {
@@ -213,6 +251,12 @@ impl Manager {
     /// Sobe o coletor com o arquivo da máquina e, se ele é gerido de longe e já ouviu algo,
     /// com o que ouviu por último.
     pub fn start(local: &str, read: Read, sink: Arc<dyn Sink>, control: Arc<dyn Control>, log: Log) -> Result<Manager, String> {
+        Manager::begin(local, read, sink, control, log, &default_network)
+    }
+
+    /// Como `start`, com quem infere a rede do padrão dado à parte (nos testes, nenhuma: o
+    /// teste não sai descobrindo a rede da máquina em que roda).
+    fn begin(local: &str, read: Read, sink: Arc<dyn Sink>, control: Arc<dyn Control>, log: Log, infer: &dyn Fn() -> Option<String>) -> Result<Manager, String> {
         let mut config = config::parse(local, &*read).map_err(|e| e.to_string())?;
         let mut applied = 0;
         if let Some(remote) = config.remote.clone() {
@@ -224,6 +268,20 @@ impl Manager {
                         Err(e) => log(&format!("what was last told from afar (version {version}) is not used: {e}")),
                     },
                     None => log("the file of what was last told from afar is not one the collector wrote; it is not used"),
+                }
+            }
+        }
+        // Gerido, sem nada ouvido de longe e sem entradas na máquina: roda o padrão até ser dito
+        // outra coisa. A primeira versão que chegar vale sozinha (`apply` parte do arquivo da máquina).
+        if applied == 0 && config.remote.is_some() {
+            let network = defaults(local, None).and_then(|_| infer());
+            if let Some(lines) = defaults(local, network.as_deref()) {
+                match config::parse(&effective(local, &lines), &*read) {
+                    Ok(defaulted) => {
+                        config = defaulted;
+                        log(&defaults_said(network.as_deref()));
+                    }
+                    Err(e) => log(&format!("the defaults could not be used: {e}")),
                 }
             }
         }
@@ -426,5 +484,71 @@ mod tests {
         // o arquivo de nomes dito de longe vale no lugar do da máquina
         assert_eq!(effective(local, "snmp.names_file = /other"), "vigia = https://v\nname = dc-sp\ndir = /q\ncollector.key = k\nsnmp.names_file = /other");
         assert_eq!(effective(local, ""), "vigia = https://v\nname = dc-sp\ndir = /q\ncollector.key = k\nsnmp.names_file = /etc/names\n");
+    }
+
+    #[test]
+    fn a_new_collector_runs_the_defaults_until_told_otherwise() {
+        let minimal = "vigia = https://v\nname = filial-3\ndir = /q\ncollector.key_file = /etc/k\ncollector.allow = update\n# nada mais\n";
+        let read = |path: &str| (path == "/etc/k").then(|| "vgk_col".to_string());
+        let lines = defaults(minimal, Some("192.168.0.0/24")).unwrap();
+        let c = config::parse(&effective(minimal, &lines), &read).unwrap();
+        let heartbeat = c.heartbeat.unwrap();
+        assert_eq!((heartbeat.source.as_str(), heartbeat.key.as_str(), c.heartbeat_secs), ("coletor", "vgk_col", 30));
+        let host = c.host_metrics.unwrap();
+        assert_eq!((host.every, host.input.source.as_str(), host.input.key.as_str()), (60, "observacao", "vgk_col"));
+        let discovery = c.discovery.unwrap();
+        assert_eq!((discovery.network, discovery.prefix, discovery.every, discovery.input.source.as_str()), (std::net::Ipv4Addr::new(192, 168, 0, 0), 24, 300, "observacao"));
+        assert_eq!(defaults_said(Some("192.168.0.0/24")), "running the defaults until told otherwise: host metrics and discovery of 192.168.0.0/24");
+        // sem a rede, sem descoberta, e o log diz por quê
+        let c = config::parse(&effective(minimal, &defaults(minimal, None).unwrap()), &read).unwrap();
+        assert!(c.host_metrics.is_some() && c.discovery.is_none());
+        assert!(defaults_said(None).contains("no discovery"));
+        // uma entrada no arquivo da máquina, ou um coletor que não é gerido: sem padrão
+        assert_eq!(defaults(&format!("{minimal}file.1.path = /var/log/a.log\n"), Some("192.168.0.0/24")), None);
+        assert_eq!(defaults(&format!("{minimal}syslog.udp = 0.0.0.0:514\n"), Some("192.168.0.0/24")), None);
+        assert_eq!(defaults("vigia = https://v\ndir = /q\nsyslog.udp = 0.0.0.0:514\nsyslog.key = k\n", Some("192.168.0.0/24")), None);
+        assert_eq!(defaults("vigia = https://v\ndir = /q\n", Some("192.168.0.0/24")), None);
+    }
+
+    struct Quiet;
+    impl Sink for Quiet {
+        fn send(&self, _: &str, _: &str, _: &[u8]) -> crate::sink::Outcome {
+            crate::sink::Outcome::Accepted
+        }
+    }
+    struct Says(String);
+    impl Control for Says {
+        fn sync(&self, _: &str, _: &str, _: &str) -> Result<Told, String> {
+            Ok(Told { version: 4, config: Some(self.0.clone()), program: None })
+        }
+        fn program(&self, _: &str, _: &str, _: &str, _: &str) -> Result<Program, String> {
+            Err("no".into())
+        }
+    }
+
+    #[test]
+    fn a_version_from_afar_replaces_the_defaults() {
+        let dir = std::env::temp_dir().join(format!("vigia-coletor-padrao-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let local = format!("vigia = https://v\nname = filial-3\ndir = {}\ncollector.key = vgk_col\n", dir.display());
+        let said = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let kept = said.clone();
+        let log: Log = Arc::new(move |line: &str| kept.lock().unwrap().push(line.to_string()));
+        let told = "syslog.udp = 127.0.0.1:0\n";
+        let mut m = Manager::begin(&local, Box::new(|_: &str| None), Arc::new(Quiet), Arc::new(Says(told.into())), log, &|| None).unwrap();
+        assert!(m.config().heartbeat.is_some() && m.config().host_metrics.is_some(), "the defaults run");
+        assert!(said.lock().unwrap().iter().any(|l| l.starts_with("running the defaults until told otherwise: host metrics; no discovery")), "{:?}", said.lock().unwrap());
+        assert_eq!((m.applied(), m.error()), (0, ""));
+        m.sync();
+        assert_eq!((m.applied(), m.error()), (4, ""));
+        let c = m.config();
+        assert!(c.heartbeat.is_none() && c.host_metrics.is_none() && c.discovery.is_none() && c.syslog.is_some());
+        m.stop();
+        // e, ao subir de novo com a versão guardada, o padrão não volta
+        let m = Manager::begin(&local, Box::new(|_: &str| None), Arc::new(Quiet), Arc::new(Says(told.into())), Arc::new(|_: &str| {}), &|| None).unwrap();
+        assert!(m.applied() == 4 && m.config().host_metrics.is_none());
+        m.stop();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

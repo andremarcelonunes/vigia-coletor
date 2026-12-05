@@ -25,7 +25,8 @@ pub(super) fn scope(config: &Discovery) -> Result<Scope, &'static str> {
         }
         let addr = Ipv4Addr::from(u32::from_be(unsafe { (*interface.ifa_addr.cast::<libc::sockaddr_in>()).sin_addr.s_addr }));
         let netmask = u32::from_be(unsafe { (*interface.ifa_netmask.cast::<libc::sockaddr_in>()).sin_addr.s_addr });
-        if netmask != mask || u32::from(addr) & mask != u32::from(config.network) {
+        // A rede autorizada pode ser parte da rede da interface (um /24 de um /16), nunca maior.
+        if netmask & mask != netmask || u32::from(addr) & mask != u32::from(config.network) {
             continue;
         }
         let name = unsafe { CStr::from_ptr(interface.ifa_name) };
@@ -42,6 +43,75 @@ pub(super) fn scope(config: &Discovery) -> Result<Scope, &'static str> {
     }
     unsafe { libc::freeifaddrs(head) };
     found.ok_or("authorized_network_not_on_link")
+}
+
+/// As interfaces IPv4 de pé, sem a de loopback: nome, endereço e máscara.
+fn interfaces() -> Vec<(String, Ipv4Addr, u32)> {
+    let mut head = ptr::null_mut();
+    if unsafe { libc::getifaddrs(&mut head) } != 0 {
+        return Vec::new();
+    }
+    let mut found = Vec::new();
+    let mut current = head;
+    while !current.is_null() {
+        let interface = unsafe { &*current };
+        current = interface.ifa_next;
+        if interface.ifa_flags as libc::c_int & libc::IFF_UP == 0
+            || interface.ifa_flags as libc::c_int & libc::IFF_LOOPBACK != 0
+            || interface.ifa_addr.is_null() || interface.ifa_netmask.is_null() || interface.ifa_name.is_null()
+            || unsafe { (*interface.ifa_addr).sa_family as libc::c_int } != libc::AF_INET {
+            continue;
+        }
+        let addr = Ipv4Addr::from(u32::from_be(unsafe { (*interface.ifa_addr.cast::<libc::sockaddr_in>()).sin_addr.s_addr }));
+        let netmask = u32::from_be(unsafe { (*interface.ifa_netmask.cast::<libc::sockaddr_in>()).sin_addr.s_addr });
+        let Ok(name) = unsafe { CStr::from_ptr(interface.ifa_name) }.to_str() else { continue };
+        found.push((name.to_string(), addr, netmask));
+    }
+    unsafe { libc::freeifaddrs(head) };
+    found
+}
+
+/// A rede de uma interface, como `discovery.network` a diz: a da interface, reduzida a /24
+/// quando é maior, e só se é privada. Uma máscara que não é contígua, ou menor que /30, não serve.
+pub(super) fn network_of(interfaces: &[(String, Ipv4Addr, u32)], interface: &str) -> Option<(Ipv4Addr, u8)> {
+    let (_, addr, netmask) = interfaces.iter().find(|(name, _, _)| name == interface)?;
+    if netmask.leading_ones() + netmask.trailing_zeros() != 32 || !addr.is_private() {
+        return None;
+    }
+    let prefix = netmask.leading_ones().max(24);
+    if prefix > 30 {
+        return None;
+    }
+    let mask = u32::MAX << (32 - prefix);
+    Some((Ipv4Addr::from(u32::from(*addr) & mask), prefix as u8))
+}
+
+/// A interface da rota padrão na tabela de `/proc/net/route`: destino 0, de pé e com
+/// gateway, a de menor métrica.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) fn route_interface(table: &str) -> Option<String> {
+    table.lines().skip(1).filter_map(|line| {
+        let fields: Vec<_> = line.split_whitespace().collect();
+        if fields.len() < 8 || fields[1] != "00000000" || u16::from_str_radix(fields[3], 16).ok()? & 3 != 3 {
+            return None;
+        }
+        Some((fields[6].parse::<u32>().ok()?, fields[0].to_string()))
+    }).min_by_key(|(metric, _)| *metric).map(|(_, name)| name)
+}
+
+#[cfg(target_os = "linux")]
+fn default_interface() -> Option<String> {
+    route_interface(&std::fs::read_to_string("/proc/net/route").ok()?)
+}
+
+#[cfg(target_os = "macos")]
+fn default_interface() -> Option<String> {
+    mac::default_interface()
+}
+
+/// A rede local que se descobre sem ninguém dizer qual: a da interface da rota padrão.
+pub(super) fn default_network() -> Option<(Ipv4Addr, u8)> {
+    network_of(&interfaces(), &default_interface()?)
 }
 
 pub(super) struct Tables {
@@ -124,7 +194,9 @@ mod mac {
         Some(Ipv4Addr::from(octets))
     }
 
-    fn walk(mut data: &[u8], index: u32, mut use_row: impl FnMut(libc::c_int, Ipv4Addr, &[u8])) {
+    /// Cada rota de IPv4 da tabela, da interface dada ou de todas: a interface, as marcas, o
+    /// destino e o gateway.
+    fn walk(mut data: &[u8], index: Option<u32>, mut use_row: impl FnMut(u32, libc::c_int, Ipv4Addr, &[u8])) {
         let size = size_of::<libc::rt_msghdr>();
         while data.len() >= size {
             let header = unsafe { data.as_ptr().cast::<libc::rt_msghdr>().read_unaligned() };
@@ -132,10 +204,10 @@ mod mac {
             if length < size || length > data.len() {
                 break;
             }
-            if i32::from(header.rtm_version) == libc::RTM_VERSION && u32::from(header.rtm_index) == index {
+            if i32::from(header.rtm_version) == libc::RTM_VERSION && index.is_none_or(|i| i == u32::from(header.rtm_index)) {
                 if let Some((destination, gateway)) = addresses(&data[size..length], header.rtm_addrs) {
                     if let Some(destination) = ip(destination) {
-                        use_row(header.rtm_flags, destination, gateway);
+                        use_row(u32::from(header.rtm_index), header.rtm_flags, destination, gateway);
                     }
                 }
             }
@@ -146,7 +218,7 @@ mod mac {
     pub(super) fn tables(scope: &Scope) -> Tables {
         let neighbors = sysctl(libc::NET_RT_FLAGS, libc::RTF_LLINFO).map(|data| {
             let mut result = Vec::new();
-            walk(&data, scope.index, |_, destination, link| {
+            walk(&data, Some(scope.index), |_, _, destination, link| {
                 if let [_, family, _, _, _, name_len, 6, _, ..] = link {
                     if *family == libc::AF_LINK as u8 && result.len() < super::super::MAX_DEVICES {
                         let offset = 8 + usize::from(*name_len);
@@ -160,7 +232,7 @@ mod mac {
         });
         let mut gateway = None;
         if let Ok(data) = sysctl(libc::NET_RT_DUMP, 0) {
-            walk(&data, scope.index, |flags, destination, next| {
+            walk(&data, Some(scope.index), |_, flags, destination, next| {
                 if gateway.is_none() && destination.is_unspecified()
                     && flags & (libc::RTF_UP | libc::RTF_GATEWAY) == libc::RTF_UP | libc::RTF_GATEWAY {
                     gateway = ip(next);
@@ -169,9 +241,54 @@ mod mac {
         }
         Tables { gateway, neighbors }
     }
+
+    /// A interface da primeira rota padrão de pé e com gateway.
+    pub(super) fn default_interface() -> Option<String> {
+        let data = sysctl(libc::NET_RT_DUMP, 0).ok()?;
+        let mut found = None;
+        walk(&data, None, |index, flags, destination, _| {
+            if found.is_none() && destination.is_unspecified()
+                && flags & (libc::RTF_UP | libc::RTF_GATEWAY) == libc::RTF_UP | libc::RTF_GATEWAY {
+                found = Some(index);
+            }
+        });
+        let mut name = [0 as libc::c_char; libc::IF_NAMESIZE];
+        if unsafe { libc::if_indextoname(found?, name.as_mut_ptr()) }.is_null() {
+            return None;
+        }
+        unsafe { CStr::from_ptr(name.as_ptr()) }.to_str().ok().map(String::from)
+    }
 }
 
 #[cfg(target_os = "macos")]
 pub(super) fn tables(scope: &Scope) -> Tables {
     mac::tables(scope)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_default_network_is_that_of_the_default_routes_interface_at_most_a_24() {
+        let table = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n\
+                     wlan0\t00000000\t0101A8C0\t0003\t0\t0\t600\t00000000\t0\t0\t0\n\
+                     eth0\t00000000\t0100000A\t0003\t0\t0\t100\t00000000\t0\t0\t0\n\
+                     eth0\t0000000A\t00000000\t0001\t0\t0\t100\t0000FFFF\t0\t0\t0\n";
+        assert_eq!(route_interface(table).as_deref(), Some("eth0"));
+        assert_eq!(route_interface("Iface\tDestination\n"), None);
+        let interfaces = vec![
+            ("eth0".to_string(), Ipv4Addr::new(10, 1, 7, 9), 0xffff0000),
+            ("en0".to_string(), Ipv4Addr::new(192, 168, 0, 23), 0xffffff00),
+            ("en1".to_string(), Ipv4Addr::new(172, 16, 4, 130), 0xffffff80),
+            ("wan".to_string(), Ipv4Addr::new(200, 1, 2, 3), 0xffffff00),
+            ("ptp".to_string(), Ipv4Addr::new(192, 168, 9, 1), 0xffffffff),
+        ];
+        assert_eq!(network_of(&interfaces, "eth0"), Some((Ipv4Addr::new(10, 1, 7, 0), 24)));
+        assert_eq!(network_of(&interfaces, "en0"), Some((Ipv4Addr::new(192, 168, 0, 0), 24)));
+        assert_eq!(network_of(&interfaces, "en1"), Some((Ipv4Addr::new(172, 16, 4, 128), 25)));
+        for name in ["wan", "ptp", "nenhuma"] {
+            assert_eq!(network_of(&interfaces, name), None, "{name}");
+        }
+    }
 }

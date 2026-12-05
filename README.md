@@ -136,6 +136,17 @@ collector.key_file = /etc/vigia-coletor.key
 - As entradas do arquivo da máquina, se houver, valem só até a primeira versão chegar.
   `snmp.names_file` e `snmp.mibs_dir` da máquina continuam valendo.
 
+**Antes de ouvir qualquer coisa, o padrão.** Um coletor gerido que ainda não recebeu versão
+nenhuma e cujo arquivo da máquina não tem entradas (só `vigia`, `name`, `dir`, `log`, `proxy`,
+`ca_file` e `collector.*`, como o deixa o instalador) faz o que é seguro fazer sem ninguém
+pedir: `heartbeat.every = 30` (fonte `coletor`), `host_metrics.every = 60` e
+`discovery.every = 300` (fonte `observacao`) sobre a rede da interface da rota padrão,
+reduzida a `/24` quando é maior. Ele diz no log `running the defaults until told otherwise:
+host metrics and discovery of 192.168.0.0/24`; se a rede não se infere (sem rota padrão, ou
+uma rede que não é privada), roda sem a descoberta e diz isso. Assim que uma versão chega de
+longe, só ela vale. Quem não quer o padrão diz qualquer entrada no arquivo da máquina (até
+`heartbeat.off = yes`). No Windows, por ora, o padrão é só o sinal de vida.
+
 ## Limites
 
 - **A troca de configuração para e sobe as entradas.** A fila em disco não se perde, mas o
