@@ -886,9 +886,26 @@ pub fn start(config: &Config, sink: Arc<dyn Sink>, log: Arc<dyn Fn(&str) + Send 
     if let Some(apm) = config.apm.clone() {
         let spool = Spool::open(&config.dir.join("apm"), config.queue_bytes)?;
         let cluster = config.kubernetes.clone().or_else(|| crate::apm::in_cluster(&apm));
-        let mut monitor = crate::apm::Monitor::new(apm.clone(), cluster, shared.log.clone());
+        let mut monitor = crate::apm::Monitor::new(apm.clone(), cluster.clone(), shared.log.clone());
+        let local = monitor.local.clone();
         telemetry(&mut running, &sink, &shared, apm.input.clone(), spool, "vigia-apm", apm.every,
                   move |_, emit| monitor.cycle(SystemTime::now(), emit))?;
+        // O perfil sob demanda: um fio recebe do perfilador as pilhas; outro pergunta ao vigia,
+        // a cada 5 s, se há pedido, e manda os perfis que acabaram, pela sua fila.
+        if let Some(listen) = apm.profiles {
+            let profiles = Arc::new(Mutex::new(crate::apm::profile::Profiles::default()));
+            let listener = TcpListener::bind(listen)?;
+            let (into, stop, log) = (profiles.clone(), shared.stop.clone(), shared.log.clone());
+            running.threads.push(named("apm-profiles-in").spawn(move || crate::apm::profile::receive(listener, into, stop, log))?);
+            let api = cluster.as_ref().and_then(|k| crate::kubernetes::Api::new(k).ok());
+            let mut poller = crate::apm::profile::Poller {
+                name: shared.name.clone(), key: apm.input.key.clone(), cluster: apm.cluster.clone(), sink: sink.clone(), profiles,
+                local, api, log: shared.log.clone(), said: None,
+            };
+            let spool = Spool::open(&config.dir.join("apm-profiles"), config.queue_bytes)?;
+            telemetry(&mut running, &sink, &shared, apm.input.clone(), spool, "vigia-apm-profile", 5,
+                      move |_, emit| poller.cycle(SystemTime::now(), emit))?;
+        }
     }
 
     // As verificações sintéticas: um fio que as põe para rodar, cada uma no seu ritmo, com a

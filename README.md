@@ -338,20 +338,45 @@ a rota é generalizada de novo no coletor antes de sair da máquina: cada pedaç
 CPF, CEP, UUID, e-mail, hexadecimal longo ou token vira `{id}` (`/clientes/123.456.789-09` →
 `/clientes/{id}`), e a consulta (`?...`) nunca sai.
 
+**O perfil sob demanda.** Com `apm.enabled`, o coletor pergunta ao vigia a cada 5 s
+(`GET /collectors/<nome>/requests`, com a chave de `apm.key`) se há pedido de perfil de um
+serviço. Quem amostra as pilhas é o [perfilador eBPF do OpenTelemetry](https://github.com/open-telemetry/opentelemetry-ebpf-profiler)
+(Apache 2.0), que entende Python, Java, Go, Node.js, Ruby, PHP e .NET sem instrumentar e roda
+ao lado do Beyla, com as mesmas capacidades. Ele não sabe ser ligado por um pedido nem se
+limitar a um pod: roda o tempo todo, a 19 amostras por segundo, e manda as pilhas de todos os
+processos do nó, em OTLP/HTTP com JSON, só para o coletor (`apm.profiles_listen`,
+`127.0.0.1:9401` por omissão; só loopback). O coletor lê pela API do cluster os contêineres dos
+pods do serviço, junta as pilhas deles pelos segundos pedidos (de 5 a 300) numa árvore e manda
+o fato `apm.profile`: `request_id`, `cluster`, `namespace`, `service`, `at`, `seconds`,
+`samples`, `state` e `flame` (`{name, value, children}`, no máximo 2 000 quadros; os de menos
+amostras viram "outros"). Só nomes de função (ou, sem símbolo, o nome do arquivo); nunca
+argumentos ou variáveis. `state` é `done`; `unsupported` quando o perfilador não mandou nada
+durante o perfil (o kernel sem eBPF, sem as capacidades, o contêiner dele parado); `failed`
+quando o pedido é de outro cluster, o serviço não roda no nó deste coletor, ou os pods não
+puderam ser lidos. Um serviço que não usou CPU sai `done` com zero amostras e o motivo.
+`apm.profiles = no` desliga.
+
 **Instalar no Kubernetes.** [`packaging/kubernetes/vigia-coletor-apm.yaml`](packaging/kubernetes/vigia-coletor-apm.yaml)
-põe um pod por nó (DaemonSet) com dois contêineres: o coletor, só com `apm.*`, e o Beyla
+põe um pod por nó (DaemonSet) com três contêineres: o coletor, só com `apm.*`; o Beyla
 (`grafana/beyla:2.8.5`), com a descoberta pelos mesmos namespaces, as rotas pela heurística e
-as métricas `application` e `application_service_graph` na porta 9400. Vai ao lado de
-`vigia-coletor.yaml`, não no lugar dele.
+as métricas `application` e `application_service_graph` na porta 9400; e o perfilador
+(`otel/opentelemetry-collector-ebpf-profiler:0.166.0`). Vai ao lado de `vigia-coletor.yaml`,
+não no lugar dele.
 
 | Contêiner | Permissões | Para |
 |---|---|---|
 | coletor | nenhuma capacidade, usuário 65532, raiz só de leitura | ler `127.0.0.1:9400` e mandar ao vigia |
 | beyla | root sem `privileged`; só `BPF`, `PERFMON`, `SYS_PTRACE`, `NET_RAW`, `DAC_READ_SEARCH`, `CHECKPOINT_RESTORE`; `hostPID` no pod; `/sys/fs/cgroup` do nó, só leitura | carregar os programas eBPF, ver os processos do nó e ler os executáveis deles |
+| profiler | as mesmas do beyla | amostrar as pilhas dos processos do nó |
+
+O projeto do perfilador diz que ele pede também `SYS_ADMIN`, que aqui não se dá: se ele não
+subir só com estas, o log do contêiner `profiler` diz, e os perfis saem `unsupported`; as
+métricas seguem.
 
 O papel (`ClusterRole`) é de só leitura: `pods`, `services` e `nodes`, e os `replicasets`,
 para o Beyla pôr o namespace, a carga e o nó nas métricas; `deployments`, `statefulsets` e
-`daemonsets`, para o coletor ler o `app.kubernetes.io/part-of` que faltar. O Beyla não sabe
+`daemonsets`, para o coletor ler o `app.kubernetes.io/part-of` que faltar; `pods`, também para
+o coletor achar os contêineres do serviço de um perfil. O Beyla não sabe
 escutar só no loopback: a porta 9400 abre no pod, e uma `NetworkPolicy` fecha a entrada nele.
 
 ## Ler a ferramenta que o cliente já tem

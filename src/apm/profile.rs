@@ -1,0 +1,546 @@
+//! O perfil sob demanda: o gráfico de chamas de um serviço por N segundos.
+//!
+//! Quem amostra as pilhas é o perfilador eBPF do OpenTelemetry (`otelcol-ebpf-profiler`, Apache
+//! 2.0), num contêiner ao lado do Beyla, com as mesmas capacidades. Ele não sabe ser ligado por
+//! um pedido nem se limitar a um pod: roda o tempo todo, a poucas amostras por segundo, e manda
+//! as pilhas de todos os processos do nó, em OTLP/HTTP com JSON, para `127.0.0.1` (o
+//! `apm.profiles_listen` do coletor). O coletor só guarda o que um pedido aberto quer.
+//!
+//! A cada 5 s o coletor pergunta ao vigia (`GET /collectors/{name}/requests`) se há pedido de
+//! perfil. Para cada um, lê pela API do cluster os contêineres dos pods do serviço, junta por
+//! N segundos as pilhas deles numa árvore, e manda o fato `apm.profile` com a árvore
+//! (`{name, value, children}`, no máximo 2 000 quadros; o resto vira "outros"). Só nomes de
+//! função: o perfilador não lê argumentos nem variáveis.
+
+use crate::json::{Object, Value};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// O teto de quadros de uma árvore.
+pub(crate) const MAX_FRAMES: usize = 2000;
+/// O nome do quadro que junta o que passou do teto.
+pub(crate) const OTHERS: &str = "outros";
+/// Quanto se espera, depois do fim da janela, pelas pilhas que o perfilador ainda não mandou
+/// (ele manda a cada 5 s, com um desvio).
+pub(crate) const LAG: Duration = Duration::from_secs(12);
+/// Quantos perfis ao mesmo tempo, no máximo.
+const MAX_OPEN: usize = 4;
+/// O teto de um corpo recebido do perfilador.
+const MAX_BODY: usize = 64 << 20;
+/// Os segundos de um pedido: de 5 a 300.
+const SECONDS: (u64, u64) = (5, 300);
+
+/// Um quadro da árvore: o valor (amostras) e os filhos pelo nome.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct Node {
+    pub value: u64,
+    pub children: BTreeMap<String, Node>,
+}
+
+impl Node {
+    /// Soma uma pilha, da raiz (o quadro mais de fora) para a folha.
+    pub(crate) fn add(&mut self, frames: &[String], value: u64) {
+        self.value += value;
+        let mut node = self;
+        for frame in frames {
+            node = node.children.entry(frame.clone()).or_default();
+            node.value += value;
+        }
+    }
+
+    fn count(&self) -> usize {
+        1 + self.children.values().map(Node::count).sum::<usize>()
+    }
+
+    /// A árvore em JSON, com no máximo `limit` quadros: ficam os de maior valor (um pai vale
+    /// sempre ao menos o que o filho vale, e no empate fica o mais raso, então o pai de um
+    /// quadro que fica também fica); os filhos que saem viram um quadro "outros" no pai.
+    pub(crate) fn json(&self, name: &str, limit: usize) -> String {
+        let total = self.count();
+        if total <= limit {
+            return self.render(name, &mut |_| true);
+        }
+        // Os quadros por (valor, profundidade), cada um com o seu caminho.
+        let mut all: Vec<(u64, usize, Vec<String>)> = Vec::with_capacity(total);
+        fn walk(node: &Node, path: &mut Vec<String>, out: &mut Vec<(u64, usize, Vec<String>)>) {
+            out.push((node.value, path.len(), path.clone()));
+            for (name, child) in &node.children {
+                path.push(name.clone());
+                walk(child, path, out);
+                path.pop();
+            }
+        }
+        walk(self, &mut Vec::new(), &mut all);
+        all.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+        let mut keep = limit;
+        loop {
+            let kept: HashSet<&Vec<String>> = all.iter().take(keep).map(|(_, _, p)| p).collect();
+            // Um "outros" em cada quadro que fica e perde algum filho.
+            let others = all.iter().take(keep).filter(|(_, _, p)| self.at(p).is_some_and(|n| n.children.keys().any(|c| {
+                let mut q = p.clone();
+                q.push(c.clone());
+                !kept.contains(&q)
+            }))).count();
+            if keep + others <= limit || keep <= 1 {
+                let kept: HashSet<Vec<String>> = kept.into_iter().cloned().collect();
+                return self.render(name, &mut |p| kept.contains(p));
+            }
+            keep -= keep + others - limit;
+        }
+    }
+
+    fn at(&self, path: &[String]) -> Option<&Node> {
+        let mut node = self;
+        for p in path {
+            node = node.children.get(p)?;
+        }
+        Some(node)
+    }
+
+    fn render(&self, name: &str, keep: &mut dyn FnMut(&Vec<String>) -> bool) -> String {
+        fn go(node: &Node, name: &str, path: &mut Vec<String>, keep: &mut dyn FnMut(&Vec<String>) -> bool) -> String {
+            let mut children: Vec<(&String, &Node)> = node.children.iter().collect();
+            children.sort_by(|a, b| b.1.value.cmp(&a.1.value).then(a.0.cmp(b.0)));
+            let mut parts = Vec::new();
+            let mut folded = 0u64;
+            for (child_name, child) in children {
+                path.push(child_name.clone());
+                if keep(path) {
+                    parts.push(go(child, child_name, path, keep));
+                } else {
+                    folded += child.value;
+                }
+                path.pop();
+            }
+            if folded > 0 {
+                parts.push(format!(r#"{{"name":"{OTHERS}","value":{folded},"children":[]}}"#));
+            }
+            let mut o = Object::new();
+            o.str("name", name).uint("value", node.value).raw("children", &format!("[{}]", parts.join(",")));
+            o.finish()
+        }
+        go(self, name, &mut Vec::new(), keep)
+    }
+}
+
+/// Uma pilha recebida: de que contêiner e carga, quando, quantas vezes, e os quadros da raiz
+/// para a folha.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Stack {
+    pub container: String,
+    pub namespace: String,
+    /// Os nomes de carga que os atributos dizem (k8s.deployment.name, service.name, ...).
+    pub workloads: Vec<String>,
+    /// Os instantes de cada amostra (ns); vazio, `at` vale para `value` amostras.
+    pub timestamps: Vec<u64>,
+    pub at: u64,
+    pub value: u64,
+    pub frames: Vec<String>,
+}
+
+/// Um índice: o OTLP em JSON põe os inteiros de 64 bits como texto, e omite o zero.
+fn index(v: &Value) -> usize {
+    v.number().map(|n| n as usize).or_else(|| v.text().and_then(|t| t.parse().ok())).unwrap_or(0)
+}
+
+fn int(v: &Value) -> Option<u64> {
+    v.number().map(|n| n as u64).or_else(|| v.text().and_then(|t| t.parse().ok()))
+}
+
+/// Um campo pelo nome em camelCase ou em snake_case (os dois valem no OTLP em JSON).
+fn field<'a>(v: &'a Value, camel: &str, snake: &str) -> &'a Value {
+    let got = v.get(camel);
+    if got.is_null() { v.get(snake) } else { got }
+}
+
+fn any_text(v: &Value) -> Option<String> {
+    field(v, "stringValue", "string_value").text().map(str::to_string)
+        .or_else(|| int(field(v, "intValue", "int_value")).map(|n| n.to_string()))
+}
+
+/// As pilhas de um `ExportProfilesServiceRequest` em JSON (o formato do OTLP de perfis em
+/// desenvolvimento, com o dicionário e a tabela de pilhas).
+pub(crate) fn stacks(request: &Value) -> Vec<Stack> {
+    let dict = request.get("dictionary");
+    let strings: Vec<&str> = field(dict, "stringTable", "string_table").items().iter().map(|s| s.text().unwrap_or("")).collect();
+    let string = |i: usize| strings.get(i).copied().unwrap_or("");
+    let functions = field(dict, "functionTable", "function_table").items();
+    let locations = field(dict, "locationTable", "location_table").items();
+    let mappings = field(dict, "mappingTable", "mapping_table").items();
+    let stack_table = field(dict, "stackTable", "stack_table").items();
+    let attributes = field(dict, "attributeTable", "attribute_table").items();
+    let attribute = |i: usize| -> Option<(String, String)> {
+        let a = attributes.get(i)?;
+        let key = a.get("key").text().map(str::to_string).unwrap_or_else(|| string(index(field(a, "keyStrindex", "key_strindex"))).to_string());
+        Some((key, any_text(a.get("value"))?))
+    };
+    // O nome de um quadro: a função; sem ela (código nativo sem símbolos), o arquivo.
+    let frame_names = |location: usize| -> Vec<String> {
+        let Some(loc) = locations.get(location) else { return vec!["[desconhecido]".into()] };
+        let mut names: Vec<String> = loc.get("lines").items().iter().rev().map(|line| {
+            let f = functions.get(index(field(line, "functionIndex", "function_index")));
+            f.map(|f| string(index(field(f, "nameStrindex", "name_strindex"))).to_string()).unwrap_or_default()
+        }).filter(|n| !n.is_empty()).collect();
+        if names.is_empty() {
+            let file = mappings.get(index(field(loc, "mappingIndex", "mapping_index"))).map(|m| string(index(field(m, "filenameStrindex", "filename_strindex")))).unwrap_or("");
+            let base = file.rsplit('/').next().unwrap_or("");
+            names.push(if base.is_empty() { "[desconhecido]".into() } else { format!("[{base}]") });
+        }
+        names
+    };
+    let mut out = Vec::new();
+    for rp in field(request, "resourceProfiles", "resource_profiles").items() {
+        let mut resource: BTreeMap<String, String> = BTreeMap::new();
+        for kv in rp.get("resource").get("attributes").items() {
+            if let (Some(k), Some(v)) = (kv.get("key").text(), any_text(kv.get("value"))) {
+                resource.insert(k.to_string(), v);
+            }
+        }
+        for sp in field(rp, "scopeProfiles", "scope_profiles").items() {
+            for profile in sp.get("profiles").items() {
+                let time = int(field(profile, "timeUnixNano", "time_unix_nano")).unwrap_or(0);
+                for sample in profile.get("samples").items() {
+                    let mut attrs = resource.clone();
+                    for i in field(sample, "attributeIndices", "attribute_indices").items() {
+                        if let Some((k, v)) = attribute(index(i)) {
+                            attrs.insert(k, v);
+                        }
+                    }
+                    let Some(stack) = stack_table.get(index(field(sample, "stackIndex", "stack_index"))) else { continue };
+                    let ids = field(stack, "locationIndices", "location_indices").items();
+                    if ids.is_empty() {
+                        continue;
+                    }
+                    // A primeira localização é a folha: da raiz para a folha é de trás para a frente.
+                    let frames: Vec<String> = ids.iter().rev().flat_map(|l| frame_names(index(l))).collect();
+                    let timestamps: Vec<u64> = field(sample, "timestampsUnixNano", "timestamps_unix_nano").items().iter().filter_map(|t| int(t)).collect();
+                    let value = sample.get("values").items().first().and_then(|v| int(v)).unwrap_or(1).max(1);
+                    let a = |k: &str| attrs.get(k).cloned().unwrap_or_default();
+                    let workloads = ["k8s.deployment.name", "k8s.statefulset.name", "k8s.daemonset.name", "service.name"].iter().map(|k| a(k)).filter(|w| !w.is_empty()).collect();
+                    out.push(Stack { container: a("container.id"), namespace: a("k8s.namespace.name"), workloads, timestamps, at: time, value, frames });
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Um pedido de perfil, como o vigia o entrega.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Request {
+    pub id: String,
+    pub cluster: String,
+    pub namespace: String,
+    pub service: String,
+    pub seconds: u64,
+}
+
+/// Os pedidos de perfil de uma resposta de `/collectors/{name}/requests`: os que se leem, e
+/// os que não (com o id, para responder `failed`).
+pub(crate) fn requests(body: &str) -> (Vec<Request>, Vec<(String, String)>) {
+    let (mut ok, mut bad) = (Vec::new(), Vec::new());
+    let Some(v) = crate::json::parse(body) else { return (ok, bad) };
+    for r in v.get("requests").items() {
+        if r.get("kind").text() != Some("profile") {
+            continue;
+        }
+        let Some(id) = r.get("id").text().map(str::to_string).or_else(|| r.get("id").number().map(|n| (n as u64).to_string())) else { continue };
+        let text = |k: &str| r.get(k).text().unwrap_or("").to_string();
+        let seconds = r.get("seconds").number().unwrap_or(30.0);
+        let (namespace, service) = (text("namespace"), text("service"));
+        if service.is_empty() || namespace.is_empty() {
+            bad.push((id, "o pedido não diz o serviço e o namespace".into()));
+        } else if !(SECONDS.0 as f64..=SECONDS.1 as f64).contains(&seconds) {
+            bad.push((id, format!("{seconds} s está fora do que se pede: de {} a {} s", SECONDS.0, SECONDS.1)));
+        } else {
+            ok.push(Request { id, cluster: text("cluster"), namespace, service, seconds: seconds as u64 });
+        }
+    }
+    (ok, bad)
+}
+
+/// Um perfil aberto: o pedido, a janela, os contêineres do serviço e a árvore até agora.
+#[derive(Debug, Clone)]
+pub(crate) struct Window {
+    pub request: Request,
+    pub start: SystemTime,
+    pub end: SystemTime,
+    pub containers: HashSet<String>,
+    pub root: Node,
+    pub samples: u64,
+    /// Chegou alguma pilha do perfilador (de qualquer processo) durante a janela?
+    pub heard: bool,
+}
+
+fn nanos(t: SystemTime) -> u64 {
+    t.duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0)
+}
+
+impl Window {
+    fn wants(&self, s: &Stack) -> bool {
+        (!s.container.is_empty() && self.containers.contains(&s.container))
+            || (s.namespace == self.request.namespace && s.workloads.iter().any(|w| *w == self.request.service))
+    }
+
+    fn take(&mut self, s: &Stack) {
+        let (from, to) = (nanos(self.start), nanos(self.end));
+        let n = if s.timestamps.is_empty() {
+            if (from..=to).contains(&s.at) { s.value } else { 0 }
+        } else {
+            s.timestamps.iter().filter(|t| (from..=to).contains(*t)).count() as u64
+        };
+        if n > 0 {
+            self.root.add(&s.frames, n);
+            self.samples += n;
+        }
+    }
+}
+
+/// O que o receptor e quem pergunta ao vigia dividem: os perfis abertos.
+#[derive(Debug, Default)]
+pub(crate) struct Profiles {
+    pub open: Vec<Window>,
+}
+
+impl Profiles {
+    /// As pilhas que chegaram, em cada perfil aberto que as quer.
+    pub(crate) fn ingest(&mut self, stacks: &[Stack], now: SystemTime) {
+        for w in &mut self.open {
+            if now >= w.start && now <= w.end + LAG {
+                w.heard = true;
+            }
+            for s in stacks {
+                if w.wants(s) {
+                    w.take(s);
+                }
+            }
+        }
+    }
+
+    /// Os perfis cuja janela acabou (e a espera depois dela).
+    pub(crate) fn due(&mut self, now: SystemTime) -> Vec<Window> {
+        let (done, open): (Vec<Window>, Vec<Window>) = self.open.drain(..).partition(|w| now >= w.end + LAG);
+        self.open = open;
+        done
+    }
+}
+
+/// O fato `apm.profile`.
+pub(crate) fn fact(r: &Request, cluster: &str, at: SystemTime, samples: u64, state: &str, reason: Option<&str>, flame: &str) -> String {
+    let mut o = Object::new();
+    o.str("type", "apm.profile").uint("schema_version", 1).str("resource_id", &format!("apm:{cluster}:{}/{}", r.namespace, r.service))
+        .str("observed_at", &crate::event::rfc3339(SystemTime::now())).str("request_id", &r.id).str("cluster", cluster)
+        .str("namespace", &r.namespace).str("service", &r.service).str("at", &crate::event::rfc3339(at)).uint("seconds", r.seconds)
+        .uint("samples", samples).str("state", state);
+    if let Some(reason) = reason {
+        o.str("reason", reason);
+    }
+    o.raw("flame", flame);
+    o.finish()
+}
+
+/// A árvore vazia de um perfil que não deu nada.
+fn empty(service: &str) -> String {
+    Node::default().json(service, MAX_FRAMES)
+}
+
+/// O fato de um perfil que acabou: `done` com a árvore; `unsupported` quando o perfilador não
+/// mandou nada na janela (o kernel sem eBPF, sem as capacidades, ou o contêiner dele parado).
+pub(crate) fn finished(w: &Window, cluster: &str) -> String {
+    if !w.heard {
+        return fact(&w.request, cluster, w.start, 0, "unsupported",
+                    Some("o perfilador eBPF não mandou pilhas nesta máquina durante o perfil: o kernel sem eBPF, sem as capacidades, ou o contêiner dele parado"),
+                    &empty(&w.request.service));
+    }
+    let reason = (w.samples == 0).then_some(
+        "nenhuma amostra do serviço: ele não usou CPU nestes segundos, ou a linguagem dele não é entendida pelo perfilador");
+    fact(&w.request, cluster, w.start, w.samples, "done", reason, &w.root.json(&w.request.service, MAX_FRAMES))
+}
+
+/// Recebe do perfilador, em `listener`, os pedidos OTLP/HTTP de perfis em JSON, até `stop`.
+pub(crate) fn receive(listener: TcpListener, profiles: Arc<Mutex<Profiles>>, stop: Arc<AtomicBool>, log: Arc<dyn Fn(&str) + Send + Sync>) {
+    let _ = listener.set_nonblocking(true);
+    let mut said = false;
+    while !stop.load(Ordering::Relaxed) {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                let _ = stream.set_nonblocking(false);
+                if let Err(e) = one(stream, &profiles) {
+                    if !said {
+                        log(&format!("apm: a request from the profiler could not be read ({e})"));
+                        said = true;
+                    }
+                }
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(50)),
+        }
+    }
+}
+
+/// Um pedido HTTP: o corpo em JSON vira pilhas; responde `{}` (o OTLP sem recusa parcial).
+fn one(stream: TcpStream, profiles: &Mutex<Profiles>) -> Result<(), String> {
+    stream.set_read_timeout(Some(Duration::from_secs(10))).map_err(|e| e.to_string())?;
+    stream.set_write_timeout(Some(Duration::from_secs(10))).map_err(|e| e.to_string())?;
+    let mut reader = BufReader::new(stream);
+    let mut first = String::new();
+    reader.read_line(&mut first).map_err(|e| e.to_string())?;
+    let (mut length, mut json, mut plain) = (None, false, true);
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).map_err(|e| e.to_string())? == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+        let Some((name, value)) = line.split_once(':') else { continue };
+        let (name, value) = (name.trim().to_ascii_lowercase(), value.trim().to_ascii_lowercase());
+        match name.as_str() {
+            "content-length" => length = value.parse::<usize>().ok(),
+            "content-type" => json = value.starts_with("application/json"),
+            "content-encoding" => plain = value.is_empty() || value == "identity",
+            _ => {}
+        }
+    }
+    let mut out = reader.get_ref().try_clone().map_err(|e| e.to_string())?;
+    let reply = |out: &mut TcpStream, status: &str, body: &str| {
+        let _ = write!(out, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+    };
+    let path = first.split_whitespace().nth(1).unwrap_or("");
+    if !first.starts_with("POST ") || !(path.ends_with("/v1development/profiles") || path.ends_with("/v1/profiles")) {
+        reply(&mut out, "404 Not Found", "{}");
+        return Ok(());
+    }
+    if !json || !plain {
+        reply(&mut out, "415 Unsupported Media Type", r#"{"message":"only application/json without compression"}"#);
+        return Err("the profiler must send JSON without compression (encoding: json, compression: none)".into());
+    }
+    let Some(length) = length.filter(|n| *n <= MAX_BODY) else {
+        reply(&mut out, "413 Payload Too Large", "{}");
+        return Err("a body without Content-Length, or too large".into());
+    };
+    let mut body = vec![0u8; length];
+    reader.read_exact(&mut body).map_err(|e| e.to_string())?;
+    let parsed = std::str::from_utf8(&body).ok().and_then(crate::json::parse);
+    let Some(request) = parsed else {
+        reply(&mut out, "400 Bad Request", "{}");
+        return Err("the body is not JSON".into());
+    };
+    let stacks = stacks(&request);
+    profiles.lock().unwrap_or_else(|e| e.into_inner()).ingest(&stacks, SystemTime::now());
+    reply(&mut out, "200 OK", "{}");
+    Ok(())
+}
+
+/// Os contêineres dos pods de um serviço (a carga dona deles) num namespace, pela API do
+/// cluster: o id sem o prefixo do runtime (`containerd://`).
+pub(crate) fn containers(api: &crate::kubernetes::Api, namespace: &str, service: &str) -> Result<HashSet<String>, String> {
+    let path = format!("/api/v1/namespaces/{}/pods", crate::kubernetes::encode(namespace));
+    let pods = api.list(&path, std::time::Instant::now() + Duration::from_secs(15)).map_err(|e| format!("{path}: {e:?}"))?;
+    let mut out = HashSet::new();
+    for pod in pods {
+        let hash = pod.get("metadata").get("labels").get("pod-template-hash").text().unwrap_or("").to_string();
+        let owned = pod.get("metadata").get("ownerReferences").items().iter().any(|o| {
+            let name = o.get("name").text().unwrap_or("");
+            match o.get("kind").text() {
+                // O ReplicaSet de um Deployment chama-se `<deployment>-<pod-template-hash>`.
+                Some("ReplicaSet") => !hash.is_empty() && name == format!("{service}-{hash}"),
+                _ => name == service,
+            }
+        });
+        if !owned {
+            continue;
+        }
+        for status in pod.get("status").get("containerStatuses").items() {
+            if let Some(id) = status.get("containerID").text() {
+                let id = id.split_once("://").map(|(_, id)| id).unwrap_or(id);
+                if !id.is_empty() {
+                    out.insert(id.to_string());
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Quem pergunta ao vigia pelos pedidos, abre os perfis e manda os que acabaram.
+pub(crate) struct Poller {
+    pub name: String,
+    pub key: String,
+    pub cluster: String,
+    pub sink: Arc<dyn crate::sink::Sink>,
+    pub profiles: Arc<Mutex<Profiles>>,
+    /// Os serviços (namespace, nome) que o Beyla viu neste nó na última leitura.
+    pub local: Arc<Mutex<BTreeSet<(String, String)>>>,
+    pub api: Option<crate::kubernetes::Api>,
+    pub log: Arc<dyn Fn(&str) + Send + Sync>,
+    pub said: Option<String>,
+}
+
+impl Poller {
+    /// Um ciclo: os perfis que acabaram saem; os pedidos novos abrem perfis.
+    pub(crate) fn cycle(&mut self, now: SystemTime, emit: &mut dyn FnMut(String)) {
+        let done = self.profiles.lock().unwrap_or_else(|e| e.into_inner()).due(now);
+        for w in done {
+            emit(finished(&w, &self.cluster));
+        }
+        let path = format!("/collectors/{}/requests", crate::kubernetes::encode(&self.name));
+        let body = match self.sink.ask(&path, &self.key) {
+            Ok(body) => {
+                self.said = None;
+                body
+            }
+            Err(e) => {
+                let why = format!("apm: the profile requests could not be asked ({e})");
+                if self.said.as_deref() != Some(why.as_str()) {
+                    (self.log)(&why);
+                    self.said = Some(why);
+                }
+                return;
+            }
+        };
+        let (asked, bad) = requests(&body);
+        for (id, why) in bad {
+            let r = Request { id, cluster: self.cluster.clone(), namespace: String::new(), service: String::new(), seconds: 0 };
+            emit(fact(&r, &self.cluster, now, 0, "failed", Some(&why), &empty("")));
+        }
+        for r in asked {
+            if let Some(why) = self.refusal(&r) {
+                emit(fact(&r, &self.cluster, now, 0, "failed", Some(&why), &empty(&r.service)));
+                continue;
+            }
+            let containers = match &self.api {
+                Some(api) => match containers(api, &r.namespace, &r.service) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        emit(fact(&r, &self.cluster, now, 0, "failed", Some(&format!("os pods do serviço não puderam ser lidos pela API do cluster ({e})")), &empty(&r.service)));
+                        continue;
+                    }
+                },
+                None => HashSet::new(),
+            };
+            let end = now + Duration::from_secs(r.seconds);
+            self.profiles.lock().unwrap_or_else(|e| e.into_inner()).open.push(Window { request: r, start: now, end, containers, root: Node::default(), samples: 0, heard: false });
+        }
+    }
+
+    fn refusal(&self, r: &Request) -> Option<String> {
+        if !r.cluster.is_empty() && r.cluster != self.cluster {
+            return Some(format!("o pedido é do cluster {}, e este coletor é do {}", r.cluster, self.cluster));
+        }
+        let local = self.local.lock().unwrap_or_else(|e| e.into_inner());
+        if !local.is_empty() && !local.contains(&(r.namespace.clone(), r.service.clone())) {
+            return Some(format!("o serviço {}/{} não roda no nó deste coletor ({})", r.namespace, r.service, self.name));
+        }
+        drop(local);
+        if self.profiles.lock().unwrap_or_else(|e| e.into_inner()).open.len() >= MAX_OPEN {
+            return Some(format!("já há {MAX_OPEN} perfis abertos neste coletor"));
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+#[path = "profile_tests.rs"]
+mod tests;

@@ -13,6 +13,7 @@
 //! generalizada de novo aqui (`route`).
 
 pub(crate) mod expo;
+pub(crate) mod profile;
 pub(crate) mod route;
 
 use crate::checks::number;
@@ -490,6 +491,12 @@ pub(crate) fn facts(apm: &Apm, w: &Windowed, at: SystemTime, window: u64) -> Vec
     out
 }
 
+/// Os serviços que têm série de aplicação nesta leitura, os deste nó.
+fn local_services(s: &Scrape, part_of: &mut dyn PartOf) -> std::collections::BTreeSet<(String, String)> {
+    s.histograms.keys().filter(|(name, _)| SERVER.contains(&name.as_str()) || CLIENT_HTTP.contains(&name.as_str()) || name == CLIENT_DB || CLIENT_QUEUE.contains(&name.as_str()))
+        .filter_map(|(_, labels)| who(labels, part_of)).map(|w| (w.namespace, w.service)).collect()
+}
+
 /// A API do cluster pela conta de serviço do pod, quando o coletor roda dentro de um.
 pub(crate) fn in_cluster(apm: &Apm) -> Option<Kubernetes> {
     let account = std::path::Path::new(crate::config::SERVICE_ACCOUNT);
@@ -513,6 +520,9 @@ pub(crate) struct Monitor {
     part_of: Box<dyn PartOf + Send>,
     log: Arc<dyn Fn(&str) + Send + Sync>,
     said: Option<String>,
+    /// Os serviços (namespace, nome) vistos neste nó na última leitura: o perfil de um serviço
+    /// que não roda aqui não se abre aqui.
+    pub(crate) local: Arc<std::sync::Mutex<std::collections::BTreeSet<(String, String)>>>,
 }
 
 impl Monitor {
@@ -523,7 +533,7 @@ impl Monitor {
             Some(w) => Box::new(w),
             None => Box::new(NoCluster),
         };
-        Monitor { apm, agent, before: None, part_of, log, said: None }
+        Monitor { apm, agent, before: None, part_of, log, said: None, local: Arc::default() }
     }
 
     fn read(&self) -> Result<String, String> {
@@ -551,6 +561,8 @@ impl Monitor {
             (self.log)(&format!("apm: {} answers again", self.apm.metrics_url));
         }
         let now = Scrape::of(expo::parse(&text));
+        let seen = local_services(&now, self.part_of.as_mut());
+        *self.local.lock().unwrap_or_else(|e| e.into_inner()) = seen;
         if let Some((before, then)) = &self.before {
             let window = at.duration_since(*then).map(|d| d.as_secs_f64().round() as u64).unwrap_or(self.apm.every).max(1);
             let w = aggregate(&self.apm, &now, before, self.part_of.as_mut());

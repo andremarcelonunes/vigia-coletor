@@ -18,6 +18,12 @@ pub enum Outcome {
 pub trait Sink: Send + Sync {
     /// Entrega um lote de eventos, um JSON por linha, a uma fonte do vigia.
     fn send(&self, source: &str, key: &str, body: &[u8]) -> Outcome;
+
+    /// Pergunta ao vigia o que ele tem para este coletor (`GET <path>`, como os pedidos de
+    /// perfil). Quem não fala com um vigia de verdade não tem o que responder.
+    fn ask(&self, _path: &str, _key: &str) -> Result<String, String> {
+        Err("this destination does not answer questions".into())
+    }
 }
 
 /// O vigia, por HTTP ou HTTPS.
@@ -103,6 +109,28 @@ impl Sink for Http {
                 }
             }
             Err(other) => Outcome::Later(other.to_string()),
+        }
+    }
+
+    fn ask(&self, path: &str, key: &str) -> Result<String, String> {
+        self.asked(path, key)
+    }
+}
+
+impl Http {
+    fn asked(&self, path: &str, key: &str) -> Result<String, String> {
+        let url = format!("{}{path}", self.base);
+        let request = self.agent.get(&url).timeout(Duration::from_secs(10)).set("Authorization", &format!("Bearer {key}")).set("Accept", "application/json");
+        match request.call() {
+            Ok(response) if response.status() == 204 => Ok(String::new()),
+            Ok(response) => {
+                use std::io::Read;
+                let mut body = String::new();
+                response.into_reader().take(4 << 20).read_to_string(&mut body).map_err(|e| e.to_string())?;
+                Ok(body)
+            }
+            Err(ureq::Error::Status(code, response)) => Err(format!("HTTP {code}: {}", response.into_string().unwrap_or_default().trim().chars().take(200).collect::<String>())),
+            Err(other) => Err(other.to_string()),
         }
     }
 }

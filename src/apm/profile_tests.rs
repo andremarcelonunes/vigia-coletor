@@ -1,0 +1,274 @@
+use super::*;
+
+/// Um `ExportProfilesServiceRequest` como o `otelcol-ebpf-profiler` o manda pelo exportador
+/// otlphttp com `encoding: json`: o dicionário compartilhado, um recurso por contêiner, e as
+/// amostras com a pilha e os instantes. O frete é Python (CPython 3.12) num contêiner; o
+/// outro recurso é um processo de outro pod. A primeira localização de uma pilha é a folha.
+pub(crate) fn recorded(t0: u64) -> String {
+    format!(r#"{{
+  "resourceProfiles": [
+    {{
+      "resource": {{"attributes": [
+        {{"key": "telemetry.distro.name", "value": {{"stringValue": "opentelemetry-ebpf-profiler"}}}},
+        {{"key": "container.id", "value": {{"stringValue": "4f2a9c1be0d7a8f3c6e5b4a39281706f5e4d3c2b1a09f8e7d6c5b4a392817060"}}}},
+        {{"key": "process.pid", "value": {{"intValue": "48213"}}}},
+        {{"key": "process.executable.name", "value": {{"stringValue": "python3.12"}}}}
+      ]}},
+      "scopeProfiles": [{{
+        "scope": {{"name": "go.opentelemetry.io/ebpf-profiler"}},
+        "profiles": [{{
+          "sampleType": {{"typeStrindex": 1, "unitStrindex": 2}},
+          "timeUnixNano": "{t0}",
+          "durationNano": "5000000000",
+          "periodType": {{"typeStrindex": 3, "unitStrindex": 4}},
+          "period": "50000000",
+          "samples": [
+            {{"stackIndex": 1, "attributeIndices": [1], "timestampsUnixNano": ["{a}", "{b}", "{c}"]}},
+            {{"stackIndex": 2, "attributeIndices": [1], "timestampsUnixNano": ["{a}"]}},
+            {{"stackIndex": 3, "attributeIndices": [1], "timestampsUnixNano": ["{late}"]}}
+          ]
+        }}]
+      }}]
+    }},
+    {{
+      "resource": {{"attributes": [
+        {{"key": "container.id", "value": {{"stringValue": "aaaabbbbccccddddeeeeffff0000111122223333444455556666777788889999"}}}},
+        {{"key": "process.executable.name", "value": {{"stringValue": "java"}}}}
+      ]}},
+      "scopeProfiles": [{{"profiles": [{{"timeUnixNano": "{t0}", "samples": [{{"stackIndex": 2, "timestampsUnixNano": ["{a}"]}}]}}]}}]
+    }}
+  ],
+  "dictionary": {{
+    "mappingTable": [{{}}, {{"filenameStrindex": 13}}, {{"filenameStrindex": 14}}],
+    "locationTable": [
+      {{}},
+      {{"mappingIndex": 1, "address": "1234567", "lines": [{{"functionIndex": 1, "line": "12"}}]}},
+      {{"mappingIndex": 1, "lines": [{{"functionIndex": 2, "line": "88"}}]}},
+      {{"mappingIndex": 1, "lines": [{{"functionIndex": 3, "line": "40"}}, {{"functionIndex": 4, "line": "17"}}]}},
+      {{"mappingIndex": 2, "address": "991234"}},
+      {{"lines": [{{"functionIndex": 5}}]}}
+    ],
+    "functionTable": [
+      {{}},
+      {{"nameStrindex": 5, "filenameStrindex": 10}},
+      {{"nameStrindex": 6, "filenameStrindex": 11}},
+      {{"nameStrindex": 7, "filenameStrindex": 12}},
+      {{"nameStrindex": 8, "filenameStrindex": 12}},
+      {{"nameStrindex": 9}}
+    ],
+    "stackTable": [
+      {{}},
+      {{"locationIndices": [3, 2, 1]}},
+      {{"locationIndices": [5, 4, 2, 1]}},
+      {{"locationIndices": [2, 1]}}
+    ],
+    "attributeTable": [
+      {{}},
+      {{"keyStrindex": 15, "value": {{"stringValue": "gunicorn"}}}}
+    ],
+    "stringTable": ["", "samples", "count", "cpu", "nanoseconds",
+      "<module>", "handle_request", "consulta_correios", "calcular_frete", "do_syscall_64",
+      "/app/main.py", "/app/frete/views.py", "/app/frete/calculo.py",
+      "/usr/local/lib/libpython3.12.so.1.0", "/usr/lib/x86_64-linux-gnu/libc.so.6", "thread.name"]
+  }}
+}}"#, a = t0 + 1_000_000_000, b = t0 + 2_000_000_000, c = t0 + 3_000_000_000, late = t0 + 60_000_000_000)
+}
+
+const FRETE: &str = "4f2a9c1be0d7a8f3c6e5b4a39281706f5e4d3c2b1a09f8e7d6c5b4a392817060";
+
+fn t(secs: u64) -> SystemTime {
+    UNIX_EPOCH + Duration::from_secs(secs)
+}
+
+fn window(containers: &[&str], start: u64, seconds: u64) -> Window {
+    Window { request: Request { id: "p-1".into(), cluster: "lab".into(), namespace: "loja".into(), service: "frete".into(), seconds },
+             start: t(start), end: t(start + seconds), containers: containers.iter().map(|c| c.to_string()).collect(),
+             root: Node::default(), samples: 0, heard: false }
+}
+
+#[test]
+fn recorded_stacks_read_root_to_leaf() {
+    let v = crate::json::parse(&recorded(1_000_000_000_000)).unwrap();
+    let s = stacks(&v);
+    assert_eq!(s.len(), 4);
+    assert_eq!(s[0].container, FRETE);
+    // a localização 3 tem uma função posta dentro de outra: a de fora (a última linha) primeiro
+    assert_eq!(s[0].frames, ["<module>", "handle_request", "calcular_frete", "consulta_correios"]);
+    // sem símbolo, o nome do arquivo; o kernel, pelo nome
+    assert_eq!(s[1].frames, ["<module>", "handle_request", "[libc.so.6]", "do_syscall_64"]);
+    assert_eq!((s[0].timestamps.len(), s[0].at, s[0].value), (3, 1_000_000_000_000, 1));
+    assert_eq!(s[3].container, "aaaabbbbccccddddeeeeffff0000111122223333444455556666777788889999");
+}
+
+#[test]
+fn a_window_takes_only_its_service_and_its_seconds() {
+    let mut p = Profiles::default();
+    p.open.push(window(&[FRETE], 1000, 30));
+    let v = crate::json::parse(&recorded(1_000_000_000_000)).unwrap();
+    p.ingest(&stacks(&v), t(1010));
+    let w = &p.open[0];
+    // 3 + 1 amostras do frete dentro da janela; a de 60 s depois e a do outro contêiner, não
+    assert_eq!((w.samples, w.root.value, w.heard), (4, 4, true));
+    assert_eq!(w.root.children["<module>"].children["handle_request"].value, 4);
+    assert_eq!(w.root.children["<module>"].children["handle_request"].children["calcular_frete"].value, 3);
+    // ainda aberta antes do fim mais a espera; depois, sai
+    assert!(p.due(t(1035)).is_empty());
+    let done = p.due(t(1030) + LAG);
+    assert_eq!(done.len(), 1);
+    let f = crate::json::parse(&finished(&done[0], "lab")).unwrap();
+    assert_eq!((f.get("type").text(), f.get("state").text(), f.get("samples").number(), f.get("request_id").text()), (Some("apm.profile"), Some("done"), Some(4.0), Some("p-1")));
+    assert_eq!((f.get("resource_id").text(), f.get("seconds").number(), f.get("at").text()), (Some("apm:lab:loja/frete"), Some(30.0), Some("1970-01-01T00:16:40.000Z")));
+    assert!(f.get("reason").is_null());
+    let flame = f.get("flame");
+    assert_eq!((flame.get("name").text(), flame.get("value").number()), (Some("frete"), Some(4.0)));
+    let module = &flame.get("children").items()[0];
+    assert_eq!((module.get("name").text(), module.get("value").number()), (Some("<module>"), Some(4.0)));
+    // pelos atributos do Kubernetes também casa, sem o contêiner
+    let mut by_name = window(&[], 1000, 30);
+    let mut s = stacks(&v);
+    s[0].namespace = "loja".into();
+    s[0].workloads = vec!["frete".into()];
+    s[0].container.clear();
+    by_name.take(&s[0]);
+    assert!(by_name.wants(&s[0]) && by_name.samples == 3);
+}
+
+#[test]
+fn nothing_from_the_profiler_is_unsupported_and_an_idle_service_is_done_with_a_reason() {
+    let mut p = Profiles::default();
+    p.open.push(window(&[FRETE], 1000, 10));
+    let f = crate::json::parse(&finished(&p.due(t(1100)).remove(0), "lab")).unwrap();
+    assert_eq!((f.get("state").text(), f.get("samples").number()), (Some("unsupported"), Some(0.0)));
+    assert!(f.get("reason").text().unwrap().contains("perfilador eBPF não mandou"));
+    assert_eq!(f.get("flame").get("children").items().len(), 0);
+    let mut w = window(&["outro"], 1000, 10);
+    w.heard = true;
+    let f = crate::json::parse(&finished(&w, "lab")).unwrap();
+    assert_eq!(f.get("state").text(), Some("done"));
+    assert!(f.get("reason").text().unwrap().contains("não usou CPU"));
+}
+
+fn count(v: &crate::json::Value) -> usize {
+    1 + v.get("children").items().iter().map(|c| count(c)).sum::<usize>()
+}
+
+#[test]
+fn the_tree_keeps_the_heaviest_frames_and_folds_the_rest() {
+    let mut root = Node::default();
+    let f = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+    root.add(&f(&["main", "serve", "a"]), 50);
+    root.add(&f(&["main", "serve", "b"]), 30);
+    root.add(&f(&["main", "serve", "c"]), 3);
+    root.add(&f(&["main", "serve", "d"]), 2);
+    root.add(&f(&["main", "gc"]), 15);
+    let whole = crate::json::parse(&root.json("svc", 100)).unwrap();
+    assert_eq!(count(&whole), 8);
+    assert_eq!(whole.get("value").number(), Some(100.0));
+    let small = crate::json::parse(&root.json("svc", 6)).unwrap();
+    assert!(count(&small) <= 6, "{small:?}");
+    let main = &small.get("children").items()[0];
+    let serve = &main.get("children").items()[0];
+    let names: Vec<_> = serve.get("children").items().iter().map(|c| (c.get("name").text().unwrap().to_string(), c.get("value").number().unwrap())).collect();
+    assert_eq!(names[0], ("a".to_string(), 50.0));
+    // o que saiu soma no "outros" do pai: os valores fecham
+    let sum: f64 = serve.get("children").items().iter().map(|c| c.get("value").number().unwrap()).sum();
+    assert_eq!(sum, 85.0);
+    assert!(names.iter().any(|(n, _)| n == OTHERS));
+    // muitos quadros: nunca mais que o teto
+    let mut big = Node::default();
+    for i in 0..3000 {
+        big.add(&[format!("f{}", i % 97), format!("g{i}")], 1 + (i % 7) as u64);
+    }
+    let v = crate::json::parse(&big.json("svc", MAX_FRAMES)).unwrap();
+    assert!(count(&v) <= MAX_FRAMES);
+    assert_eq!(v.get("value").number(), Some(big.value as f64));
+}
+
+#[test]
+fn requests_are_read_and_bad_ones_answered() {
+    let (ok, bad) = requests(r#"{"requests":[
+        {"id":"p-1","kind":"profile","cluster":"lab","namespace":"loja","service":"frete","seconds":30},
+        {"id":"x","kind":"other"},
+        {"id":"p-2","kind":"profile","cluster":"lab","namespace":"loja","seconds":30},
+        {"id":"p-3","kind":"profile","cluster":"lab","namespace":"loja","service":"frete","seconds":3600}]}"#);
+    assert_eq!(ok, [Request { id: "p-1".into(), cluster: "lab".into(), namespace: "loja".into(), service: "frete".into(), seconds: 30 }]);
+    assert_eq!(bad.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["p-2", "p-3"]);
+    assert_eq!(requests("").0.len() + requests("{}").0.len(), 0);
+}
+
+/// O vigia de mentira: responde aos pedidos o texto dado, e aceita o resto.
+struct Vigia(Mutex<Vec<String>>, Mutex<Vec<String>>);
+
+impl crate::sink::Sink for Vigia {
+    fn send(&self, _: &str, _: &str, _: &[u8]) -> crate::sink::Outcome {
+        crate::sink::Outcome::Accepted
+    }
+    fn ask(&self, path: &str, key: &str) -> Result<String, String> {
+        self.1.lock().unwrap().push(format!("{path} {key}"));
+        let mut answers = self.0.lock().unwrap();
+        if answers.is_empty() { Ok(r#"{"requests":[]}"#.into()) } else { Ok(answers.remove(0)) }
+    }
+}
+
+#[test]
+fn the_poller_opens_profiles_from_the_requests_and_sends_them_when_done() {
+    use crate::kubernetes::tests::{cluster, fake_api, Answer};
+    let pods = format!(r#"{{"items":[
+        {{"metadata":{{"name":"frete-7c9f8d6b5-x2k4q","labels":{{"pod-template-hash":"7c9f8d6b5"}},"ownerReferences":[{{"kind":"ReplicaSet","name":"frete-7c9f8d6b5"}}]}},
+          "status":{{"containerStatuses":[{{"name":"frete","containerID":"containerd://{FRETE}"}}]}}}},
+        {{"metadata":{{"name":"fretex-1","labels":{{"pod-template-hash":"1"}},"ownerReferences":[{{"kind":"ReplicaSet","name":"fretex-1"}}]}},
+          "status":{{"containerStatuses":[{{"name":"x","containerID":"containerd://outro"}}]}}}}],"metadata":{{}}}}"#);
+    let (url, _) = fake_api(vec![("/api/v1/namespaces/loja/pods", Answer::Json(pods))]);
+    let vigia = Arc::new(Vigia(Mutex::new(vec![
+        r#"{"requests":[{"id":"p-1","kind":"profile","cluster":"lab","namespace":"loja","service":"frete","seconds":10},
+                        {"id":"p-2","kind":"profile","cluster":"outro","namespace":"loja","service":"frete","seconds":10},
+                        {"id":"p-3","kind":"profile","cluster":"lab","namespace":"loja","service":"catalogo","seconds":10}]}"#.into()]), Mutex::new(Vec::new())));
+    let profiles = Arc::new(Mutex::new(Profiles::default()));
+    let local: Arc<Mutex<BTreeSet<(String, String)>>> = Arc::new(Mutex::new([("loja".to_string(), "frete".to_string())].into()));
+    let mut poller = Poller { name: "k8s lab".into(), key: "k".into(), cluster: "lab".into(), sink: vigia.clone(), profiles: profiles.clone(), local,
+                              api: Some(crate::kubernetes::Api::new(&cluster(&url)).unwrap()), log: Arc::new(|_: &str| {}), said: None };
+    let mut out = Vec::new();
+    poller.cycle(t(1000), &mut |f| out.push(f));
+    assert_eq!(vigia.1.lock().unwrap()[0], "/collectors/k8s%20lab/requests k");
+    let failed: Vec<_> = out.iter().map(|f| crate::json::parse(f).unwrap()).collect();
+    assert_eq!(failed.len(), 2, "another cluster, and a service not on this node");
+    assert!(failed.iter().all(|f| f.get("state").text() == Some("failed")));
+    assert!(failed[1].get("reason").text().unwrap().contains("não roda no nó"));
+    assert_eq!(profiles.lock().unwrap().open[0].containers, [FRETE.to_string()].into_iter().collect());
+    // as pilhas chegam, e o perfil sai depois da janela e da espera
+    let v = crate::json::parse(&recorded(1_000_000_000_000)).unwrap();
+    profiles.lock().unwrap().ingest(&stacks(&v), t(1005));
+    out.clear();
+    poller.cycle(t(1005), &mut |f| out.push(f));
+    assert!(out.is_empty());
+    poller.cycle(t(1010) + LAG, &mut |f| out.push(f));
+    let f = crate::json::parse(&out[0]).unwrap();
+    assert_eq!((f.get("state").text(), f.get("samples").number()), (Some("done"), Some(4.0)));
+}
+
+#[test]
+fn the_receiver_takes_otlp_json_and_refuses_compressed_bodies() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let profiles = Arc::new(Mutex::new(Profiles::default()));
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+    profiles.lock().unwrap().open.push(window(&[FRETE], now - 5, 60));
+    let stop = Arc::new(AtomicBool::new(false));
+    let (p, s) = (profiles.clone(), stop.clone());
+    let thread = std::thread::spawn(move || receive(listener, p, s, Arc::new(|_: &str| {})));
+    let post = |headers: &str, body: &str| -> String {
+        let mut c = TcpStream::connect(address).unwrap();
+        write!(c, "POST /v1development/profiles HTTP/1.1\r\nHost: x\r\n{headers}Content-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        let mut answer = String::new();
+        c.read_to_string(&mut answer).unwrap();
+        answer
+    };
+    let body = recorded((now - 3) * 1_000_000_000);
+    assert!(post("Content-Type: application/json\r\n", &body).starts_with("HTTP/1.1 200"));
+    assert!(post("Content-Type: application/json\r\nContent-Encoding: gzip\r\n", "x").starts_with("HTTP/1.1 415"));
+    assert!(post("Content-Type: application/x-protobuf\r\n", "x").starts_with("HTTP/1.1 415"));
+    stop.store(true, Ordering::Relaxed);
+    thread.join().unwrap();
+    let w = &profiles.lock().unwrap().open[0];
+    assert_eq!((w.samples, w.heard), (4, true));
+}

@@ -3,6 +3,11 @@
 # cada processo do nó e expõe métricas Prometheus na porta 9400 do pod. O coletor lê essa porta
 # por 127.0.0.1 e manda ao vigia os fatos `apm.red` e `apm.edge`.
 #
+# E o perfilador eBPF do OpenTelemetry (otelcol-ebpf-profiler, Apache 2.0), noutro contêiner
+# ao lado, com as mesmas capacidades do Beyla: amostra as pilhas dos processos do nó a 19 por
+# segundo e as manda em OTLP/HTTP (JSON) para o coletor em 127.0.0.1:9401; o coletor só guarda
+# as do serviço de um pedido de perfil aberto, e manda `apm.profile` com o gráfico de chamas.
+#
 # Ao lado de vigia-coletor.yaml (o namespace `vigia` vem dele), e não no lugar: aquele lê o
 # cluster pela API, uma vez; este roda em cada nó, porque o Beyla só vê os processos do nó dele.
 #
@@ -11,10 +16,15 @@
 #   2. ponha a chave da fonte de observação no Secret;
 #   3. kubectl apply -f vigia-coletor-apm.yaml
 #
-# Permissões: o Beyla roda como root, mas sem `privileged`: só as capacidades que a
-# documentação dele pede para observar aplicações (BPF, PERFMON, SYS_PTRACE, NET_RAW,
+# Permissões: o Beyla e o perfilador rodam como root, mas sem `privileged`: só as capacidades
+# que a documentação do Beyla pede para observar aplicações (BPF, PERFMON, SYS_PTRACE, NET_RAW,
 # DAC_READ_SEARCH, CHECKPOINT_RESTORE), e `hostPID` para ver os processos do nó. O contêiner
 # do coletor não ganha capacidade nenhuma e não roda como root.
+#
+# O perfilador, segundo o projeto dele, pede também SYS_ADMIN, que aqui não se dá. Se ele não
+# subir com estas capacidades (o log do contêiner `profiler` diz), o perfil responde
+# `unsupported`: o resto segue. Num kernel com kernel.perf_event_paranoid acima de 2 (Debian),
+# nem o Beyla sobe sem SYS_ADMIN.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -78,6 +88,27 @@ data:
     apm.every = 60
     # vazio, todos menos os de sistema (kube-system, kube-public, kube-node-lease, *-system)
     apm.namespaces = loja, pagamentos
+  # O perfilador: as pilhas de todos os processos do nó, só para o coletor, sem compressão e
+  # em JSON. Ele não abre porta nenhuma (nem a das métricas dele).
+  profiler.yaml: |
+    receivers:
+      profiling:
+        samples_per_second: 19
+    exporters:
+      otlphttp/vigia:
+        endpoint: http://127.0.0.1:9401
+        encoding: json
+        compression: none
+    service:
+      telemetry:
+        logs:
+          level: warn
+        metrics:
+          level: none
+      pipelines:
+        profiles:
+          receivers: [profiling]
+          exporters: [otlphttp/vigia]
   # O Beyla. A descoberta é por namespace (a mesma lista de apm.namespaces); as rotas que a
   # aplicação não diz são generalizadas pela heurística (o que tem número vira `*`), e o
   # coletor generaliza de novo antes de mandar. A seção `routes` só se diz neste arquivo.
@@ -207,7 +238,38 @@ spec:
             - name: cgroup
               mountPath: /sys/fs/cgroup
               readOnly: true
+        - name: profiler
+          # O perfilador eBPF do OpenTelemetry, na distribuição do Collector feita para ele.
+          image: otel/opentelemetry-collector-ebpf-profiler:0.166.0
+          args:
+            - --config=/etc/vigia-profiler/profiler.yaml
+            - --feature-gates=+service.profilesSupport
+          terminationMessagePolicy: FallbackToLogsOnError
+          securityContext:
+            runAsUser: 0
+            readOnlyRootFilesystem: true
+            privileged: false
+            capabilities:
+              drop: ["ALL"]
+              add: ["BPF", "PERFMON", "SYS_PTRACE", "NET_RAW", "DAC_READ_SEARCH", "CHECKPOINT_RESTORE"]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          volumeMounts:
+            - name: profiler-config
+              mountPath: /etc/vigia-profiler
+              readOnly: true
       volumes:
+        - name: profiler-config
+          configMap:
+            name: vigia-coletor-apm
+            items:
+              - key: profiler.yaml
+                path: profiler.yaml
         - name: config
           configMap:
             name: vigia-coletor-apm
