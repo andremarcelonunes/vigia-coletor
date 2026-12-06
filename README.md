@@ -659,6 +659,16 @@ no arquivo da máquina, valem para a verificação de mesmo número que vier de 
 
 ## Instalar
 
+**O caminho curto.** Na console do vigia, no cliente, **Novo cliente** e depois **Instalar** dão uma linha de uso único (vale 1 hora e até 3 downloads), a colar no destino:
+
+```sh
+curl -fsSL https://<vigia>/i/<código>.sh | sudo sh      # Linux, com o APM da máquina se pedido
+kubectl apply -f https://<vigia>/i/<código>.yaml        # Kubernetes
+irm https://<vigia>/i/<código>.ps1 | iex                # Windows, num PowerShell de administrador
+```
+
+A linha já leva o endereço do vigia, a chave nova do coletor e a autoridade de certificados; o coletor se apresenta em segundos e o inventário aparece na tela. No Linux com APM, o script não carrega o Beyla e o perfilador (são centenas de megabytes): baixa-os do vigia com a chave do coletor, e o coletor confere o SHA-256 e a assinatura de cada um (`--verify-signature`) antes de instalar; na primeira vez, sobre Wi-Fi, isso leva alguns minutos. Medido num cliente novo, de ponta a ponta (coletor 0.9.2): cerca de 90 s até o inventário de uma máquina Linux e cerca de 2 min até as aplicações e o mapa no Kubernetes. Os pacotes abaixo servem a quem instala à mão.
+
 - **Linux:** os pacotes `.deb` e `.rpm` de cada versão instalam o programa, a unidade do systemd (com usuário próprio e só a permissão de abrir portas baixas), os conectores e um arquivo de configuração de exemplo. A rotina de build instala o `.deb`, sobe o serviço e manda uma mensagem por ele a cada versão.
 - **Contêiner:** `ghcr.io/andremarcelonunes/vigia-coletor`, para x86_64 e arm64, só com o binário. `packaging/Dockerfile` constrói a mesma imagem do código.
 - **Windows:** o `.msi` (ou o `.zip`) de cada versão traz o programa, os conectores e `instalar-windows.ps1`, que registra o coletor como serviço do sistema (`--service`), com reinício automático. A rotina de build instala o MSI e o serviço num Windows de verdade a cada versão.
@@ -741,6 +751,8 @@ versão. A cada configuração aplicada o log diz o que roda, por exemplo `runni
 alongside what was told: the heartbeat, host metrics, host inventory, host USB, host printers,
 discovery of 192.168.0.0/24`, e o que está desligado. Um coletor que não é gerido de longe não
 tem padrão: roda só o que o arquivo dele diz.
+
+A comunidade SNMP dita sozinha (`discovery.snmp_community`, sem rede nem ritmo) é aceita: vale sobre a rede inferida. No Linux o índice de cada interface vem de `/sys/class/net`, e não de uma chamada ao kernel que o `RestrictAddressFamilies` da unidade do systemd barra no binário estático (musl).
 
 ## Limites
 
