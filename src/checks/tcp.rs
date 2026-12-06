@@ -49,19 +49,33 @@ pub(crate) fn connect(target: &str, deadline: Instant) -> Result<TcpStream, Stri
 /// Os endereços de `host:porta`, pelo resolvedor do sistema, dentro do prazo. O resolvedor não
 /// tem prazo próprio: pergunta num fio à parte, que é largado se demora.
 pub(crate) fn resolve(target: &str, deadline: Instant) -> Result<Vec<std::net::SocketAddr>, String> {
+    lookup(target, deadline).map_err(|(_, reason)| reason)
+}
+
+/// O erro do sistema que diz que o resolvedor não foi alcançado (e não que o nome não existe).
+fn resolver_unreachable(e: &std::io::Error) -> bool {
+    let text = e.to_string().to_lowercase();
+    ["temporary failure in name resolution", "no servers could be reached", "no resolver", "resolv.conf"].iter().any(|m| text.contains(m))
+}
+
+/// Como `resolve`, dizendo também o estado: `Unknown` quando o resolvedor não foi alcançado
+/// (problema desta máquina), `Critical` quando o nome não resolve ou passou do prazo.
+pub(crate) fn lookup(target: &str, deadline: Instant) -> Result<Vec<std::net::SocketAddr>, (super::State, String)> {
+    use super::State;
     if let Ok(addr) = target.parse::<std::net::SocketAddr>() {
         return Ok(vec![addr]);
     }
     let (tx, rx) = std::sync::mpsc::channel();
     let name = target.to_string();
     std::thread::spawn(move || {
-        let _ = tx.send(name.to_socket_addrs().map(|a| a.collect::<Vec<_>>()));
+        let _ = tx.send(name.to_socket_addrs().map(|a| a.collect::<Vec<_>>()).map_err(|e| resolver_unreachable(&e)));
     });
     let left = deadline.checked_duration_since(Instant::now()).unwrap_or_default();
     match rx.recv_timeout(left) {
         Ok(Ok(addrs)) if !addrs.is_empty() => Ok(addrs),
-        Ok(_) => Err("dns não resolveu".into()),
-        Err(_) => Err("timeout".into()),
+        Ok(Err(true)) => Err((State::Unknown, format!("{}: sem resolvedor de DNS alcançável nesta máquina", super::UNMEASURED))),
+        Ok(_) => Err((State::Critical, "dns não resolveu".into())),
+        Err(_) => Err((State::Critical, "timeout".into())),
     }
 }
 

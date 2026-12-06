@@ -61,7 +61,7 @@ pub(crate) fn check(check: &Check) -> Outcome {
     let mut out = Outcome::ok();
     if implicit_tls(&check.target) {
         #[cfg(not(feature = "tls"))]
-        return Outcome::critical(super::tls::NO_TLS);
+        return Outcome::unknown(super::tls::NO_TLS);
         #[cfg(feature = "tls")]
         {
             let (mut stream, seen) = match super::tls::connect(check, deadline, super::tls::Mode::Record) {

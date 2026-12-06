@@ -86,7 +86,7 @@ pub(crate) fn check(check: &Check) -> Outcome {
     let https = check.target.to_ascii_lowercase().starts_with("https://");
     #[cfg(not(feature = "tls"))]
     if https {
-        return Outcome::critical(super::tls::NO_TLS);
+        return Outcome::unknown(super::tls::NO_TLS);
     }
     let seen = std::sync::Arc::new(std::sync::Mutex::new(super::tls::Seen::default()));
     // Direto, sem o proxy do coletor: a verificação é do caminho da filial até o alvo.
@@ -97,7 +97,7 @@ pub(crate) fn check(check: &Check) -> Outcome {
         let mode = if check.insecure { super::tls::Mode::Record } else { super::tls::Mode::Enforce };
         match super::tls::client_config(seen.clone(), check.ca_pem.as_deref(), check.expect_name.as_deref(), mode) {
             Ok(config) => builder.tls_config(config),
-            Err(e) => return Outcome::critical(format!("falha no TLS: {e}")),
+            Err(e) => return Outcome::unknown(format!("falha na configuração do TLS: {e}")),
         }
     };
     let agent = builder.build();

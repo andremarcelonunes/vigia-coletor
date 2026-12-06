@@ -240,7 +240,7 @@ pub(crate) const NO_TLS: &str = "TLS indisponível nesta compilação";
 
 #[cfg(not(feature = "tls"))]
 pub(crate) fn check(_: &Check) -> Outcome {
-    Outcome::critical(NO_TLS)
+    Outcome::unknown(NO_TLS)
 }
 
 #[cfg(feature = "tls")]

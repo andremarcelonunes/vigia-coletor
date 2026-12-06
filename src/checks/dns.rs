@@ -34,9 +34,13 @@ pub(crate) fn check(check: &Check) -> Outcome {
     let started = Instant::now();
     let deadline = started + Duration::from_secs(check.timeout);
     // A porta não importa: é só para o resolvedor.
-    let found = match super::tcp::resolve(&format!("{}:0", host_for_lookup(&check.target)), deadline) {
+    let found = match super::tcp::lookup(&format!("{}:0", host_for_lookup(&check.target)), deadline) {
         Ok(addrs) => addrs.into_iter().map(|a| a.ip()).collect::<Vec<_>>(),
-        Err(reason) => return Outcome::critical(reason),
+        Err((state, reason)) => {
+            let mut out = Outcome::ok();
+            out.fail(state, reason);
+            return out;
+        }
     };
     let got = of_record(&found, check.aaaa);
     let mut out = Outcome::ok();

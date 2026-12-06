@@ -29,15 +29,19 @@ use std::time::{Duration, Instant, SystemTime};
 pub(crate) const MAX_IN_FLIGHT: usize = 16;
 /// De quanto em quanto o laço olha o relógio e o pedido de parar.
 const TICK: Duration = Duration::from_millis(200);
+/// O começo do motivo de quem não pôde medir.
+pub(crate) const UNMEASURED: &str = "não deu para medir";
 /// O nome do arquivo com o último estado de cada verificação.
 pub(crate) const STATE_FILE: &str = "checks.state.json";
 
-/// O estado de uma verificação, do melhor para o pior.
+/// O estado de uma verificação, do melhor para o pior. `Unknown` é o de quem não conseguiu
+/// medir (a falha foi da máquina do coletor, não do alvo): não é queda do alvo.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum State {
     Ok,
     Warning,
     Critical,
+    Unknown,
 }
 
 impl State {
@@ -46,11 +50,12 @@ impl State {
             State::Ok => "ok",
             State::Warning => "warning",
             State::Critical => "critical",
+            State::Unknown => "unknown",
         }
     }
 
     fn parse(text: &str) -> Option<State> {
-        [State::Ok, State::Warning, State::Critical].into_iter().find(|s| s.name() == text)
+        [State::Ok, State::Warning, State::Critical, State::Unknown].into_iter().find(|s| s.name() == text)
     }
 }
 
@@ -72,6 +77,14 @@ impl Outcome {
     pub(crate) fn critical(reason: impl Into<String>) -> Outcome {
         let mut out = Outcome::ok();
         out.fail(State::Critical, reason);
+        out
+    }
+
+    /// A verificação não pôde ser feita nesta máquina (sem permissão, sem o programa, sem
+    /// resolvedor...): não diz nada do alvo. O motivo começa com "não deu para medir".
+    pub(crate) fn unknown(reason: impl Into<String>) -> Outcome {
+        let mut out = Outcome::ok();
+        out.fail(State::Unknown, format!("{UNMEASURED}: {}", reason.into()));
         out
     }
 
@@ -244,6 +257,7 @@ impl Scheduler {
         let (jobs, inbox) = mpsc::channel::<usize>();
         let inbox = Arc::new(Mutex::new(inbox));
         let (results, done) = mpsc::channel::<(usize, Outcome)>();
+        let mut workers = 0usize;
         for _ in 0..n.min(MAX_IN_FLIGHT) {
             let (inbox, results, checks) = (inbox.clone(), results.clone(), self.checks.clone());
             // Não são esperados ao parar: cada um sai ao fim da verificação que tem nas mãos,
@@ -251,15 +265,18 @@ impl Scheduler {
             let spawned = std::thread::Builder::new().name("check".into()).spawn(move || loop {
                 let job = inbox.lock().unwrap_or_else(|e| e.into_inner()).recv();
                 let Ok(i) = job else { break };
-                if results.send((i, run(&checks[i]))).is_err() {
+                let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&checks[i])))
+                    .unwrap_or_else(|_| Outcome::unknown("a verificação falhou por dentro (pânico do coletor)"));
+                if results.send((i, out)).is_err() {
                     break;
                 }
             });
-            if let Err(e) = spawned {
-                (self.log)(&format!("a thread for the checks could not be started: {e}"));
+            match spawned {
+                Ok(_) => workers += 1,
+                Err(e) => (self.log)(&format!("a thread for the checks could not be started: {e}")),
             }
         }
-        drop(results);
+        let result_tx = results;
         // A primeira vez de cada uma espalhada nos primeiros segundos (até 15 s, ou o ritmo dela).
         let start = Instant::now();
         let mut due: Vec<Instant> = self.checks.iter().enumerate()
@@ -284,7 +301,12 @@ impl Scheduler {
                 if !busy[i] && due[i] <= now {
                     busy[i] = true;
                     due[i] = now + Duration::from_secs(self.checks[i].every) + jitter(i, Duration::from_secs(1));
-                    let _ = jobs.send(i);
+                    if workers == 0 {
+                        // Ninguém para rodar: é falha da máquina, não do alvo.
+                        let _ = result_tx.send((i, Outcome::unknown("sem threads para rodar a verificação")));
+                    } else {
+                        let _ = jobs.send(i);
+                    }
                 }
             }
             std::thread::sleep(TICK);
@@ -315,6 +337,13 @@ mod tests {
         assert!(ok.get("reason").is_null() && ok.get("previous_state").is_null());
         assert_eq!((ok.get("ok").bool(), ok.get("changed").bool()), (Some(true), Some(false)));
         assert!(changed(None, State::Warning) && !changed(Some(State::Warning), State::Warning));
+        // unknown é um estado próprio: critical -> unknown muda, e a primeira vez já é mudança
+        assert!(changed(Some(State::Critical), State::Unknown) && changed(None, State::Unknown) && !changed(Some(State::Unknown), State::Unknown));
+        let out = Outcome::unknown("ping sem permissão (CAP_NET_RAW)");
+        let v = crate::json::parse(&super::fact(&check, &out, Some(State::Ok), SystemTime::UNIX_EPOCH)).unwrap();
+        assert_eq!((v.get("ok").bool(), v.get("state").text(), v.get("previous_state").text(), v.get("changed").bool()), (Some(false), Some("unknown"), Some("ok"), Some(true)));
+        assert_eq!(v.get("reason").text(), Some("não deu para medir: ping sem permissão (CAP_NET_RAW)"));
+        assert_eq!(State::parse("unknown"), Some(State::Unknown));
     }
 
     #[test]

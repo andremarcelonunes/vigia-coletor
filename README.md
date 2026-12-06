@@ -359,7 +359,7 @@ mesmo tempo. Uma verificação lenta não segura as outras, nem as demais entrad
 
 Cada vez que uma roda sai um fato `check.result` na fonte `observacao` (`check.source` muda;
 `check.key` é a chave, por omissão a do coletor), com `resource_id` `check:<name>` e: `name`,
-`check_type`, `target`, `ok`, `state` (`ok`, `warning` ou `critical`), `reason` quando não
+`check_type`, `target`, `ok`, `state` (`ok`, `warning`, `critical` ou `unknown`), `reason` quando não
 está ok ("status 503", "texto esperado ausente", "timeout", "certificado vence em 5 dias",
 "nome não confere", "cadeia inválida", "dns resolveu 1.2.3.4, esperado 5.6.7.8", "perda
 100%"...), `response_ms`, e, por tipo: `status`, `size_bytes`, `redirects`, `final_url` e,
@@ -367,9 +367,15 @@ em https, `days_left` e `not_after` (http); `days_left`, `not_after`, `issuer`, 
 `names`, `tls_version`, `chain_ok` (tls e e-mail sob TLS); `addresses` (dns); `loss_percent`,
 `rtt_ms` (ping); `banner` (tcp e e-mail, a primeira linha, até 200 caracteres).
 
+`critical` é resposta do alvo (recusou, timeout, status errado, nome dele não resolve, 100% de
+perda, certificado ruim). `unknown` (com `ok` falso e `reason` começando por "não deu para
+medir") é a verificação que não pôde rodar nesta máquina: `ping` sem permissão (CAP_NET_RAW) ou
+ausente, sem resolvedor de DNS, TLS indisponível ou mal configurado, falha interna do coletor.
+Não diz nada do alvo, e as regras não devem contá-lo como queda.
+
 O coletor não decide o que é incidente: são as regras do vigia. Para elas, o último estado
 de cada verificação fica em `<dir>/checks.state.json`, e o fato traz `previous_state` e
-`changed` (a primeira vez, sem estado anterior, `changed` é verdadeiro só quando não está ok).
+`changed` (`unknown` é um estado como os outros; a primeira vez, sem estado anterior, `changed` é verdadeiro só quando não está ok).
 
 ```
 # o site, com o texto da página de entrada
