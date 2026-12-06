@@ -428,6 +428,66 @@ contêineres do serviço de um perfil; `endpointslices`, para o coletor saber qu
 porta (sem a permissão, um papel antigo, ele avisa uma vez e resolve só pelo seletor). O Beyla não sabe
 escutar só no loopback: a porta 9400 abre no pod, e uma `NetworkPolicy` fecha a entrada nele.
 
+**Níveis de permissão.** O Beyla e o perfilador pedem o mínimo que o kernel deixa; o que passar
+disso é uma condição do nó, dita aqui e numa variante à parte do manifesto
+([`packaging/kubernetes/apm/`](packaging/kubernetes/apm), `kubectl apply -k <pasta>`). O
+contêiner do coletor nunca ganha nada disso: em todos os níveis ele roda sem capacidade nenhuma,
+usuário 65532, raiz só de leitura.
+
+| Nível | Pasta | Quando | O que dá ao Beyla e ao perfilador | Como saber que precisa |
+|---|---|---|---|---|
+| 0 (padrão) | `base` | kernel 5.8 ou mais novo, sem SELinux que barre: Ubuntu, Amazon Linux 2023, AL2 com kernel 5.10, o lab (kernel 7.0, `perf_event_paranoid = 4`) | sem `privileged`; só `BPF`, `PERFMON`, `SYS_PTRACE`, `NET_RAW`, `DAC_READ_SEARCH`, `CHECKPOINT_RESTORE` (o perfilador, mais `SYSLOG` e `SYS_RESOURCE`); `hostPID` no pod; tracefs e cgroup do nó só para ler | — |
+| 1 | `bottlerocket` | SELinux em modo enforcing que prende os contêineres no `container_t`: Bottlerocket, EKS Auto Mode | o nível 0 e o rótulo SELinux `super_t` (o de contêiner "com superpoderes" do Bottlerocket; `spc_t` num RHEL); sem `privileged` | o perfilador não sobe ("failed to load eBPF tracer: ... operation not permitted") ou o Beyla não instrumenta nada, com as capacidades certas; `avc: denied ... container_t` na auditoria do nó |
+| 2 | `sys-admin` | kernel anterior ao 5.8 (sem `CAP_BPF`/`CAP_PERFMON`), ou um que não honra o `CAP_PERFMON` com `perf_event_paranoid` acima de 2 | o nível 0 e `SYS_ADMIN` | Beyla: `Required system capabilities not present, Beyla may malfunction` com `the following capabilities are required: CAP_PERFMON, CAP_BPF`; perfilador: `failed to start "profiling" receiver: failed to load eBPF tracer: ... map create: operation not permitted` |
+| 3 | `privileged` | último recurso: um kernel ou runtime que recusa eBPF a quem não é privilegiado mesmo com `SYS_ADMIN` | `privileged: true` (todas as capacidades, sem seccomp nem SELinux/AppArmor) | o nível 2 aplicado e as mesmas linhas no log |
+
+As linhas do nível 2 são do lab, com as capacidades tiradas de propósito; a do nível 1 segue o
+que o Bottlerocket documenta e o que a Datadog usa nele, sem ter sido medida aqui. O estado que
+o coletor diz ao vigia mostra a falta sem abrir o log (abaixo). `no-profiler` é a variante sem
+o perfilador (sem os perfis sob demanda; as métricas e as ligações iguais).
+
+**O estado do APM no vigia.** O coletor diz ao vigia como estão o Beyla e o perfilador no campo
+`error` do estado que `GET /collectors` mostra (o mesmo `POST /collectors/<nome>/sync` dos
+coletores geridos; um coletor de APM avulso o manda a cada minuto com a chave de `apm.key`, sem
+aplicar o que o vigia responder, e precisa estar cadastrado lá com ela): "APM: Beyla sem
+resposta em http://127.0.0.1:9400/metrics (...)", ou "APM: perfilador nunca enviou pilhas" / "sem
+enviar pilhas há N min" (5 minutos sem nada, e ele manda a cada 5 s), cada um com o contêiner
+cujo log olhar e o nível que talvez falte. Vazio quando os dois servem.
+
+**No EKS.**
+
+- Nós: Amazon Linux 2023, Amazon Linux 2 (kernel 5.10) e Ubuntu, no nível 0; Bottlerocket,
+  no nível 1; EKS Auto Mode roda Bottlerocket com SELinux e raiz só de leitura, então nível 1, e
+  a AWS não diz se aceita `hostPID` e as capacidades num DaemonSet do cliente: teste num pool
+  antes. Graviton (arm64): a imagem do coletor tem as duas arquiteturas, a do Beyla e a do
+  perfilador também. Fargate não: não roda DaemonSet, nem pod privilegiado ou com rede/PID do
+  host, e cada pod tem o kernel dele. Nós Windows também não (o eBPF é do Linux). Nos dois, a
+  alternativa são os agentes de linguagem do OpenTelemetry na aplicação.
+- O namespace: o Pod Security Admission no nível `baseline` ou `restricted` recusa `hostPID`,
+  os volumes do nó e as capacidades além das padrão; o `vigia` precisa de
+  `pod-security.kubernetes.io/enforce: privileged` (o nome do perfil do PSA, não o modo dos
+  contêineres, que seguem sem `privileged` nos níveis 0 a 2):
+  `kubectl label namespace vigia pod-security.kubernetes.io/enforce=privileged`.
+- As imagens no ECR, quando o cluster não sai para a internet:
+
+  ```
+  aws ecr create-repository --repository-name vigia-coletor
+  aws ecr create-repository --repository-name beyla
+  aws ecr create-repository --repository-name opentelemetry-collector-ebpf-profiler
+  aws ecr get-login-password | docker login --username AWS --password-stdin <conta>.dkr.ecr.<região>.amazonaws.com
+  # as duas arquiteturas de uma vez, com o índice
+  docker buildx imagetools create -t <conta>.dkr.ecr.<região>.amazonaws.com/vigia-coletor:<versão> ghcr.io/andremarcelonunes/vigia-coletor:<versão>
+  docker buildx imagetools create -t <conta>.dkr.ecr.<região>.amazonaws.com/beyla:3.46.0 grafana/beyla:3.46.0
+  docker buildx imagetools create -t <conta>.dkr.ecr.<região>.amazonaws.com/opentelemetry-collector-ebpf-profiler:0.166.0 otel/opentelemetry-collector-ebpf-profiler:0.166.0
+  ```
+
+  e troque o `image:` dos três contêineres (num overlay, `images:` do kustomize).
+- A saída: o pod fala com o vigia (`vigia =`, HTTPS) e com a API do cluster; libere esse destino
+  no security group dos nós e numa `NetworkPolicy` de saída, se houver. Nada entra no pod.
+- `OTEL_EBPF_KUBE_CLUSTER_NAME` no Beyla, igual a `apm.cluster`: fora das nuvens que ele
+  reconhece ele não acha o nome sozinho, e no EKS ele pode demorar a perguntar aos metadados da
+  instância (o IMDSv2 com limite de 1 salto não responde ao pod): diga o nome.
+
 ## Ler a ferramenta que o cliente já tem
 
 Quando o cliente já tem um Zabbix, um PRTG, um Prometheus ou um Datadog, o coletor o lê pela

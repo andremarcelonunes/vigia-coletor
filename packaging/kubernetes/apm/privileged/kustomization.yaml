@@ -1,0 +1,28 @@
+# Nível 3, último recurso: o Beyla e o perfilador `privileged` (todas as capacidades, todos os
+# dispositivos, sem filtro do seccomp nem do AppArmor/SELinux): é o que a documentação do Beyla
+# dá como primeira opção, e o que este manifesto evita. Só quando os níveis 1 e 2 não bastam
+# (um kernel ou um runtime que recusa os programas eBPF a quem não é privilegiado: o log do
+# `beyla` segue com "operation not permitted" mesmo com SYS_ADMIN). O coletor continua sem
+# nenhuma permissão: ele só lê 127.0.0.1:9400 e recebe as pilhas em 127.0.0.1:9401.
+resources:
+  - ../base
+patches:
+  - target:
+      kind: DaemonSet
+      name: vigia-coletor-apm
+    patch: |-
+      apiVersion: apps/v1
+      kind: DaemonSet
+      metadata:
+        name: vigia-coletor-apm
+        namespace: vigia
+      spec:
+        template:
+          spec:
+            containers:
+              - name: beyla
+                securityContext:
+                  privileged: true
+              - name: profiler
+                securityContext:
+                  privileged: true

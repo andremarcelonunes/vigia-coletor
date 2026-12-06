@@ -1,0 +1,36 @@
+# Nível 1: nós com SELinux em modo enforcing que barram o rótulo padrão dos contêineres
+# (`container_t` no Bottlerocket, também no EKS Auto Mode, que roda Bottlerocket). O Beyla e o
+# perfilador ganham o rótulo `super_t`, o que o Bottlerocket dá aos contêineres "com superpoderes"
+# (o mesmo que a Datadog põe no system-probe no Bottlerocket); continuam sem `privileged` e com
+# as mesmas capacidades. O rótulo deixa o processo ler e escrever o que o SELinux do nó guarda
+# (os arquivos do host, o socket da API do Bottlerocket): dê-o só a estes dois contêineres. O
+# coletor fica como está, sem rótulo nem capacidade.
+#
+# Quando precisa: com as capacidades do nível 0 no lugar, o `profiler` não sobe ("failed to load
+# eBPF tracer: ... operation not permitted") ou o `beyla` não instrumenta nada, e no nó o log de
+# auditoria tem recusas do SELinux (`avc: denied ... scontext=...container_t`) para os dois.
+# Não medido no lab (Ubuntu, sem SELinux): o rótulo segue o que o Bottlerocket documenta
+# (SECURITY_GUIDANCE.md: `container_t`, `control_t`, `super_t`) e o que a Datadog usa nele.
+# Num nó RHEL/OpenShift com SELinux, o rótulo equivalente é `spc_t` (troque `super_t`).
+resources:
+  - ../base
+patches:
+  - target:
+      kind: DaemonSet
+      name: vigia-coletor-apm
+    patch: |-
+      apiVersion: apps/v1
+      kind: DaemonSet
+      metadata:
+        name: vigia-coletor-apm
+        namespace: vigia
+      spec:
+        template:
+          spec:
+            containers:
+              - name: beyla
+                securityContext:
+                  seLinuxOptions: {user: system_u, role: system_r, type: super_t, level: s0}
+              - name: profiler
+                securityContext:
+                  seLinuxOptions: {user: system_u, role: system_r, type: super_t, level: s0}

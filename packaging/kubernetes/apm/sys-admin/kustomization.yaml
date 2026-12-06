@@ -1,0 +1,31 @@
+# Nível 2: só onde o kernel exige. `SYS_ADMIN` no Beyla e no perfilador, além das capacidades do
+# nível 0 (o coletor continua sem nenhuma). Quando:
+#   - kernel anterior ao 5.8, que não conhece `CAP_BPF` nem `CAP_PERFMON` (ou um runtime que não
+#     os repassa). O log do `beyla` diz, ao subir:
+#       msg="Required system capabilities not present, Beyla may malfunction"
+#       error="the following capabilities are required: CAP_PERFMON, CAP_BPF"
+#     e o do `profiler` não sobe:
+#       Error: cannot start pipelines: failed to start "profiling" receiver: failed to load eBPF
+#       tracer: ... creating map: map create: operation not permitted
+#     (as duas linhas são do lab, com essas capacidades tiradas de propósito);
+#   - `kernel.perf_event_paranoid` acima de 2 num kernel que não honra `CAP_PERFMON` (o Ubuntu
+#     com 4 honra): os perfis saem `unsupported`. A alternativa sem SYS_ADMIN é pôr 2 no nó.
+# Nos dois casos o estado do coletor em `GET /collectors` diz "perfilador nunca enviou pilhas"
+# (ou "Beyla sem resposta") e aponta o nível 2. Com SYS_ADMIN o Beyla também propaga o contexto
+# entre chamadas Go e lê sockets de outro namespace de rede (sem ela, "join target netns:
+# operation not permitted" no log, o que não muda as métricas).
+# `SYS_ADMIN` é larga (montar, mexer em namespaces, quase root no nó): prefira o nível 0 ou 1.
+# Usa-se sobre o nível 0 (`../base`); sobre o 1, troque o recurso por `../bottlerocket`.
+resources:
+  - ../base
+patches:
+  - target:
+      kind: DaemonSet
+      name: vigia-coletor-apm
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/1/securityContext/capabilities/add/-
+        value: SYS_ADMIN
+      - op: add
+        path: /spec/template/spec/containers/2/securityContext/capabilities/add/-
+        value: SYS_ADMIN
