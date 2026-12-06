@@ -370,6 +370,11 @@ fn first<'a>(labels: &'a BTreeMap<String, String>, names: &[&str]) -> &'a str {
     names.iter().map(|n| label(labels, n)).find(|v| !v.is_empty()).unwrap_or("")
 }
 
+/// A série é de um processo em contêiner (rótulo `k8s_*` ou `container_*` com valor)?
+fn contained(labels: &BTreeMap<String, String>) -> bool {
+    labels.iter().any(|(k, v)| !v.is_empty() && (k.starts_with("k8s_") || k.starts_with("container_")))
+}
+
 /// Quem é o serviço de uma série das métricas de aplicação.
 fn who(labels: &BTreeMap<String, String>, part_of: &mut dyn PartOf) -> Option<Who> {
     if let Some((_, application)) = part_of.machine() {
@@ -479,6 +484,9 @@ pub(crate) fn aggregate(apm: &Apm, now: &Scrape, before: &Scrape, cluster: &mut 
         if !(SERVER.contains(&name.as_str()) || CLIENT_HTTP.contains(&name.as_str()) || name == CLIENT_DB || CLIENT_QUEUE.contains(&name.as_str())) {
             continue;
         }
+        if on_machine.is_some() && !apm.include_containers && contained(labels) {
+            continue;
+        }
         if let Some(me) = who(labels, cluster) {
             known.entry((label(labels, "service_name").to_string(), label(labels, "service_namespace").to_string())).or_insert_with(|| me.clone());
             by_workload.entry((me.namespace.clone(), me.service.clone())).or_insert(me);
@@ -498,6 +506,9 @@ pub(crate) fn aggregate(apm: &Apm, now: &Scrape, before: &Scrape, cluster: &mut 
         let db = name == CLIENT_DB;
         let queue = CLIENT_QUEUE.contains(&name.as_str());
         if !(server || client_http || db || queue) {
+            continue;
+        }
+        if on_machine.is_some() && !apm.include_containers && contained(labels) {
             continue;
         }
         let Some(me) = who(labels, cluster) else { continue };

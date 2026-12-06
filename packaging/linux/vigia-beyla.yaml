@@ -3,6 +3,10 @@
 # dá (o nome do executável, ou o OTEL_SERVICE_NAME do processo), e o coletor põe a aplicação (o
 # nome da máquina, ou `apm.application`) e deixa o namespace vazio. Os destinos das chamadas
 # ficam como o processo os chamou (`host:porta`): não há API de cluster para resolvê-los.
+# Os processos em contêineres (Docker, containerd, pods do k3s) ficam de fora, para não contarem
+# duas vezes numa máquina que também roda o APM do Kubernetes: o cluster os vê como pods. Para
+# incluí-los, apague a entrada `containers_only` abaixo e ponha `apm.include_containers = yes`
+# no arquivo do coletor.
 discovery:
   instrument:
     - exe_path: "*"
@@ -23,6 +27,9 @@ discovery:
     - exe_path: "*/k3s"
     - exe_path: "*/kubelet"
     - exe_path: "*/vigia-*"
+    # Qualquer processo dentro de um contêiner OCI (`containers_only`, Beyla 3).
+    - exe_path: "*"
+      containers_only: true
 routes:
   unmatched: heuristic
 name_resolver:

@@ -86,7 +86,7 @@ fn second_scrape() -> String {
 }
 
 pub(crate) fn apm() -> Apm {
-    Apm { every: 60, metrics_url: "http://127.0.0.1:9400/metrics".into(), namespaces: vec![], exclude_namespaces: vec![], cluster: "lab".into(), application: None, profiles: None,
+    Apm { every: 60, metrics_url: "http://127.0.0.1:9400/metrics".into(), namespaces: vec![], exclude_namespaces: vec![], cluster: "lab".into(), application: None, include_containers: false, profiles: None,
           input: Input { udp: None, tcp: None, source: "observacao".into(), key: "k".into() } }
 }
 
@@ -507,4 +507,32 @@ fn on_a_machine_the_service_is_the_process_the_application_the_machine_and_peers
     assert!(c.is_err());
     #[cfg(not(windows))]
     assert!(crate::config::parse("vigia = https://v\ndir = /q\napm.key = k\napm.enabled = yes\napm.application = um erp\n", &|_: &str| None).unwrap_err().0.contains("`apm.application`"));
+}
+
+#[test]
+fn a_machine_skips_containerised_series_unless_asked() {
+    let mut lines = String::new();
+    for (labels, calls) in [("service_name=\"loja\"", 10), ("service_name=\"pod\",k8s_namespace_name=\"x\",k8s_pod_name=\"p\"", 7), ("service_name=\"dock\",container_id=\"abc\"", 5)] {
+        for (le, n) in [("0.1", calls), ("+Inf", calls)] {
+            lines.push_str(&format!("http_server_request_duration_seconds_bucket{{{labels},http_route=\"/a\",http_request_method=\"GET\",http_response_status_code=\"200\",le=\"{le}\"}} {n}\n"));
+        }
+        lines.push_str(&format!("http_server_request_duration_seconds_sum{{{labels},http_route=\"/a\",http_request_method=\"GET\",http_response_status_code=\"200\"}} 1\n"));
+        lines.push_str(&format!("http_server_request_duration_seconds_count{{{labels},http_route=\"/a\",http_request_method=\"GET\",http_response_status_code=\"200\"}} {calls}\n"));
+    }
+    let services = |include: bool| {
+        let mut a = apm();
+        a.include_containers = include;
+        let mut machine = Machine { name: "vm-1".into(), application: "vm-1".into() };
+        let w = aggregate(&a, &scrape(&lines), &Scrape::default(), &mut machine);
+        w.red.keys().map(|(who, _, _)| who.service.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(services(false), vec!["loja"]);
+    assert_eq!(services(true), vec!["dock", "loja", "pod"]);
+    let c = |extra: &str| crate::config::parse(&format!("vigia = https://v\ndir = /q\napm.key = k\napm.enabled = yes\n{extra}"), &|_: &str| None);
+    #[cfg(not(windows))]
+    {
+        assert!(!c("").unwrap().apm.unwrap().include_containers);
+        assert!(c("apm.include_containers = yes\n").unwrap().apm.unwrap().include_containers);
+        assert!(c("apm.include_containers = talvez\n").unwrap_err().0.contains("`apm.include_containers`"));
+    }
 }

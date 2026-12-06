@@ -337,6 +337,7 @@ apm.namespaces = loja, pag*                        # vazio, todos menos os de si
 apm.exclude_namespaces = *-test
 apm.cluster = prd                                  # por omissão o site, senão o nome do coletor
 apm.application = erp                              # só fora do Kubernetes; por omissão o nome da máquina
+apm.include_containers = no                        # só fora do Kubernetes; yes inclui os processos em contêineres
 ```
 
 Os namespaces de sistema (`kube-system`, `kube-public`, `kube-node-lease` e `*-system`) ficam
@@ -481,6 +482,11 @@ copia), lê o Beyla em `127.0.0.1:9400` e recebe o perfilador em `127.0.0.1:9401
 cluster. Sem API de cluster (sem conta de serviço nem `kubernetes.*`), o serviço é o
 `service_name` do Beyla (o executável, ou o `OTEL_SERVICE_NAME` do processo), o namespace fica
 vazio, a aplicação é o nome da máquina (ou `apm.application`), e `apm.namespaces` não se aplica.
+Os processos em contêineres (Docker, containerd, pods do k3s) ficam de fora por omissão, para o
+mesmo pod não contar duas vezes numa máquina que também roda o APM do Kubernetes: o Beyla os
+exclui (`containers_only` em `exclude_instrument`) e, por garantia, o coletor descarta toda
+série com rótulo `k8s_*` ou `container_*`. `apm.include_containers = yes` os inclui (e se tira
+a entrada `containers_only` do `vigia-beyla.yaml`).
 O destino de uma chamada fica pelo endereço, `host:porta` (o loopback com o nome da máquina:
 `localhost:6379` vira `<máquina>:6379`); o de fora segue `external`. Um pedido de perfil diz só o
 serviço, e as pilhas que valem são as dos processos com esse executável, esse `service.name`, ou
