@@ -327,7 +327,17 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         drop(listener);
-        assert_eq!(check(&http(port, "/")).reason, "conexão recusada");
+        let out = check(&http(port, "/"));
+        assert_eq!(out.state, State::Critical, "{out:?}");
+        if cfg!(windows) {
+            // O Windows repete o SYN contra porta fechada por ~2 s antes de
+            // devolver a recusa; com o prazo curto do teste, "timeout" é a
+            // resposta verdadeira e igualmente crítica.
+            assert!(matches!(out.reason.as_str(), "conexão recusada" | "timeout"), "{out:?}");
+        } else {
+            assert_eq!(out.reason, "conexão recusada");
+        }
+        // `.invalid` é reservado (RFC 6761): nunca resolve, em nenhuma plataforma.
         let mut c = Check::new("site", CheckKind::Http, "http://nao-existe.invalid/");
         c.timeout = 5;
         assert_eq!(check(&c).state, State::Critical);
