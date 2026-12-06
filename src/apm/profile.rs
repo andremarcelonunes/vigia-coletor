@@ -450,13 +450,13 @@ pub(crate) struct OffCpu<'a> {
     pub tree: String,
 }
 
-/// O fato `apm.profile`; `offcpu` só num perfil que aconteceu (`done` ou `unsupported`).
-pub(crate) fn fact(r: &Request, cluster: &str, at: SystemTime, samples: u64, state: &str, reason: Option<&str>, flame: &str, offcpu: Option<OffCpu>) -> String {
+/// O fato `apm.profile`; `hz` é a taxa de amostragem de CPU do perfilador (`apm.profiles_hz`); `offcpu` só num perfil que aconteceu (`done` ou `unsupported`).
+pub(crate) fn fact(r: &Request, cluster: &str, hz: u32, at: SystemTime, samples: u64, state: &str, reason: Option<&str>, flame: &str, offcpu: Option<OffCpu>) -> String {
     let mut o = Object::new();
     o.str("type", "apm.profile").uint("schema_version", 1).str("resource_id", &format!("apm:{cluster}:{}/{}", r.namespace, r.service))
         .str("observed_at", &crate::event::rfc3339(SystemTime::now())).str("request_id", &r.id).str("cluster", cluster)
         .str("namespace", &r.namespace).str("service", &r.service).str("at", &crate::event::rfc3339(at)).uint("seconds", r.seconds)
-        .uint("samples", samples).str("state", state);
+        .uint("samples", samples).uint("hz", u64::from(hz)).str("state", state);
     if let Some(reason) = reason {
         o.str("reason", reason);
     }
@@ -494,11 +494,11 @@ const NO_OFFCPU: &str = "o perfilador não mandou tempo fora da CPU nesta máqui
 /// O fato de um perfil que acabou: `done` com a árvore; `unsupported` quando o perfilador não
 /// mandou nada na janela (o kernel sem eBPF, sem as capacidades, ou o contêiner dele parado).
 /// A espera vai ao lado: `done` com a árvore em milissegundos, ou `unsupported` com o motivo.
-pub(crate) fn finished(w: &Window, cluster: &str) -> String {
+pub(crate) fn finished(w: &Window, cluster: &str, hz: u32) -> String {
     let service = &w.request.service;
     if !w.heard {
         let why = "o perfilador eBPF não mandou pilhas nesta máquina durante o perfil: o kernel sem eBPF, sem as capacidades, ou o contêiner dele parado";
-        return fact(&w.request, cluster, w.start, 0, "unsupported", Some(why), &empty(service),
+        return fact(&w.request, cluster, hz, w.start, 0, "unsupported", Some(why), &empty(service),
                     Some(OffCpu { state: "unsupported", reason: Some(why), tree: empty(service) }));
     }
     let reason = (w.samples == 0).then_some(
@@ -509,7 +509,7 @@ pub(crate) fn finished(w: &Window, cluster: &str) -> String {
         let reason = (w.waited == 0).then_some("nenhuma espera do serviço amostrada nestes segundos: o perfilador guarda só uma parte das saídas da CPU (offcpu.threshold)");
         OffCpu { state: "done", reason, tree: millis(&w.offcpu).json(service, MAX_FRAMES) }
     };
-    fact(&w.request, cluster, w.start, w.samples, "done", reason, &w.root.json(service, MAX_FRAMES), Some(offcpu))
+    fact(&w.request, cluster, hz, w.start, w.samples, "done", reason, &w.root.json(service, MAX_FRAMES), Some(offcpu))
 }
 
 /// Recebe do perfilador, em `listener`, os pedidos OTLP/HTTP de perfis em JSON, até `stop`.
@@ -632,6 +632,8 @@ pub(crate) struct Poller {
     pub name: String,
     pub key: String,
     pub cluster: String,
+    /// A taxa de amostragem de CPU do perfilador (`apm.profiles_hz`), dita em cada fato.
+    pub hz: u32,
     pub sink: Arc<dyn crate::sink::Sink>,
     pub profiles: Arc<Mutex<Profiles>>,
     /// Os serviços (namespace, nome) que o Beyla viu neste nó na última leitura.
@@ -648,7 +650,7 @@ impl Poller {
     pub(crate) fn cycle(&mut self, now: SystemTime, emit: &mut dyn FnMut(String)) {
         let done = self.profiles.lock().unwrap_or_else(|e| e.into_inner()).due(now);
         for w in done {
-            let fact = finished(&w, &self.cluster);
+            let fact = finished(&w, &self.cluster, self.hz);
             (self.log)(&format!("apm: profile {} of {}/{} finished: {} samples and {} ms waiting from {} containers, {} bytes",
                                 w.request.id, w.request.namespace, w.request.service, w.samples, w.waited / 1_000_000, w.containers.len(), fact.len()));
             emit(fact);
@@ -671,23 +673,23 @@ impl Poller {
         let (asked, bad) = requests(&body, self.machine);
         for (id, why) in bad {
             let r = Request { id, cluster: self.cluster.clone(), namespace: String::new(), service: String::new(), seconds: 0 };
-            emit(fact(&r, &self.cluster, now, 0, "failed", Some(&why), &empty(""), None));
+            emit(fact(&r, &self.cluster, self.hz, now, 0, "failed", Some(&why), &empty(""), None));
         }
         for r in asked {
             // O serviço roda noutro nó: o vigia oferece o pedido a outro coletor do cluster.
             if self.elsewhere(&r) {
-                emit(fact(&r, &self.cluster, now, 0, "elsewhere", Some("não roda neste nó"), &empty(&r.service), None));
+                emit(fact(&r, &self.cluster, self.hz, now, 0, "elsewhere", Some("não roda neste nó"), &empty(&r.service), None));
                 continue;
             }
             if let Some(why) = self.refusal(&r) {
-                emit(fact(&r, &self.cluster, now, 0, "failed", Some(&why), &empty(&r.service), None));
+                emit(fact(&r, &self.cluster, self.hz, now, 0, "failed", Some(&why), &empty(&r.service), None));
                 continue;
             }
             let containers = match &self.api {
                 Some(api) => match containers(api, &r.namespace, &r.service) {
                     Ok(c) => c,
                     Err(e) => {
-                        emit(fact(&r, &self.cluster, now, 0, "failed", Some(&format!("os pods do serviço não puderam ser lidos pela API do cluster ({e})")), &empty(&r.service), None));
+                        emit(fact(&r, &self.cluster, self.hz, now, 0, "failed", Some(&format!("os pods do serviço não puderam ser lidos pela API do cluster ({e})")), &empty(&r.service), None));
                         continue;
                     }
                 },

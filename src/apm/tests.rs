@@ -86,7 +86,7 @@ fn second_scrape() -> String {
 }
 
 pub(crate) fn apm() -> Apm {
-    Apm { every: 60, metrics_url: "http://127.0.0.1:9400/metrics".into(), namespaces: vec![], exclude_namespaces: vec![], cluster: "lab".into(), application: None, include_containers: false, profiles: None,
+    Apm { every: 60, metrics_url: "http://127.0.0.1:9400/metrics".into(), namespaces: vec![], exclude_namespaces: vec![], cluster: "lab".into(), application: None, include_containers: false, profiles: None, profiles_hz: 19,
           input: Input { udp: None, tcp: None, source: "observacao".into(), key: "k".into() } }
 }
 
@@ -396,6 +396,9 @@ fn config_reads_and_validates_apm() {
     let a = c.apm.unwrap();
     assert_eq!((a.every, a.metrics_url.as_str(), a.cluster.as_str(), a.input.source.as_str()), (60, "http://127.0.0.1:9400/metrics", "k8s-lab", "observacao"));
     assert_eq!(a.profiles, Some("127.0.0.1:9401".parse().unwrap()));
+    assert_eq!(a.profiles_hz, 19, "the manifests sample at 19 samples per second");
+    let hz = crate::config::parse(&format!("{base}apm.enabled = yes\napm.profiles_hz = 97\n"), &none).unwrap();
+    assert_eq!(hz.apm.unwrap().profiles_hz, 97);
     let off = crate::config::parse(&format!("{base}apm.enabled = yes\napm.profiles = no\n"), &none).unwrap();
     assert_eq!(off.apm.unwrap().profiles, None);
     let c = crate::config::parse(&format!("{base}site = loja-42\napm.enabled = yes\napm.every = 15\napm.namespaces = loja, pag*\napm.exclude_namespaces = *-test\napm.metrics_url = http://[::1]:9400/metrics\n"), &none).unwrap();
@@ -417,6 +420,8 @@ fn config_reads_and_validates_apm() {
         ("apm.enabled = yes\napm.profiles_listen = 0.0.0.0:9401", "loopback"),
         ("apm.enabled = yes\napm.profiles_listen = 9401", "not an address"),
         ("apm.enabled = yes\napm.profiles = talvez", "yes or no"),
+        ("apm.enabled = yes\napm.profiles_hz = 0", "samples per second"),
+        ("apm.enabled = yes\napm.profiles_hz = muito", "samples per second"),
     ] {
         let e = crate::config::parse(&format!("{base}{bad}\n"), &none).unwrap_err();
         assert!(e.0.contains(says), "{bad}: {e}");

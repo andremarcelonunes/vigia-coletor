@@ -919,7 +919,7 @@ pub fn start(config: &Config, sink: Arc<dyn Sink>, log: Arc<dyn Fn(&str) + Send 
             running.threads.push(named("apm-profiles-in").spawn(move || crate::apm::profile::receive(listener, into, health, stop, log))?);
             let api = cluster.as_ref().and_then(|k| crate::kubernetes::Api::new(k).ok());
             let mut poller = crate::apm::profile::Poller {
-                name: shared.name.clone(), key: apm.input.key.clone(), cluster: apm.cluster.clone(), sink: sink.clone(), profiles,
+                name: shared.name.clone(), key: apm.input.key.clone(), cluster: apm.cluster.clone(), hz: apm.profiles_hz, sink: sink.clone(), profiles,
                 local, api, log: shared.log.clone(), said: None, machine: cluster.is_none(),
             };
             let spool = Spool::open(&config.dir.join("apm-profiles"), config.queue_bytes)?;

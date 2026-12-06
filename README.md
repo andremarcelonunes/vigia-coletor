@@ -365,10 +365,13 @@ serviço. Quem amostra as pilhas é o [perfilador eBPF do OpenTelemetry](https:/
 ao lado do Beyla, com as mesmas capacidades. Ele não sabe ser ligado por um pedido nem se
 limitar a um pod: roda o tempo todo, a 19 amostras por segundo, e manda as pilhas de todos os
 processos do nó, em OTLP/HTTP com JSON, só para o coletor (`apm.profiles_listen`,
-`127.0.0.1:9401` por omissão; só loopback). O coletor lê pela API do cluster os contêineres dos
+`127.0.0.1:9401` por omissão; só loopback). O fato leva `hz`, a taxa de amostragem de CPU do
+perfilador, que o coletor não mede: lê de `apm.profiles_hz` (19 por omissão). Ela e o
+`samples_per_second` do perfilador nos manifestos (`packaging/`, 19) têm de andar juntas: se um
+muda, mude o outro. O coletor lê pela API do cluster os contêineres dos
 pods do serviço, junta as pilhas deles pelos segundos pedidos (de 5 a 300) numa árvore e manda
 o fato `apm.profile`: `request_id`, `cluster`, `namespace`, `service`, `at`, `seconds`,
-`samples`, `state` e `flame` (`{name, value, children}`, no máximo 2 000 quadros; os de menos
+`samples`, `hz`, `state` e `flame` (`{name, value, children}`, no máximo 2 000 quadros; os de menos
 amostras viram "outros"; uma pilha com mais de 100 quadros fica com os 99 mais perto da folha,
 abaixo de um quadro "[mais fundo]"). As pilhas casam com o serviço pelo `container.id` que o
 perfilador põe no recurso (o 0.166 o põe pelo índice no dicionário, `keyStrindex` e
