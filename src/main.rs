@@ -139,6 +139,7 @@ fn serve(ready: Ready, stop: &AtomicBool) -> Result<bool, String> {
             continue;
         }
         last = std::time::Instant::now();
+        manager.report_apm();
         let Some(running) = manager.running() else { continue };
         let s = &running.stats;
         let (dropped, pending) = running.queue();

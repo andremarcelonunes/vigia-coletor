@@ -16,6 +16,7 @@
 //! generalizada de novo aqui (`route`).
 
 pub(crate) mod expo;
+pub(crate) mod health;
 pub(crate) mod peers;
 pub(crate) mod profile;
 pub(crate) mod route;
@@ -630,6 +631,8 @@ pub(crate) struct Monitor {
     /// Os serviços (namespace, nome) vistos neste nó na última leitura: o perfil de um serviço
     /// que não roda aqui não se abre aqui.
     pub(crate) local: Arc<std::sync::Mutex<std::collections::BTreeSet<(String, String)>>>,
+    /// Como estão o Beyla e o perfilador, para o estado que o coletor diz ao vigia.
+    pub(crate) health: Arc<health::Health>,
 }
 
 impl Monitor {
@@ -640,7 +643,8 @@ impl Monitor {
             Some(w) => Box::new(w),
             None => Box::new(NoCluster),
         };
-        Monitor { apm, agent, before: None, part_of, log, said: None, local: Arc::default() }
+        let health = Arc::new(health::Health::new(apm.profiles.is_some(), std::time::Instant::now()));
+        Monitor { apm, agent, before: None, part_of, log, said: None, local: Arc::default(), health }
     }
 
     fn read(&self) -> Result<String, String> {
@@ -656,6 +660,7 @@ impl Monitor {
         let text = match self.read() {
             Ok(text) => text,
             Err(e) => {
+                self.health.beyla(Err(format!("Beyla sem resposta em {} ({e})", self.apm.metrics_url)), std::time::Instant::now());
                 let why = format!("apm: {} could not be read ({e}); is Beyla running beside the collector?", self.apm.metrics_url);
                 if self.said.as_deref() != Some(why.as_str()) {
                     (self.log)(&why);
@@ -664,6 +669,7 @@ impl Monitor {
                 return;
             }
         };
+        self.health.beyla(Ok(()), std::time::Instant::now());
         if self.said.take().is_some() {
             (self.log)(&format!("apm: {} answers again", self.apm.metrics_url));
         }

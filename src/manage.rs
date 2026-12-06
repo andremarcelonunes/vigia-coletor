@@ -378,12 +378,39 @@ impl Manager {
         let [received, sent, dropped, queued] = self.counted();
         let mut o = Object::new();
         o.str("app_version", env!("CARGO_PKG_VERSION")).uint("applied", self.applied);
-        let error = [self.error.as_str(), self.program_error.as_str()].iter().filter(|e| !e.is_empty()).copied().collect::<Vec<_>>().join("; ");
+        // O APM que não serve (o Beyla sem resposta, o perfilador calado) vai junto: é o campo
+        // que o vigia guarda e mostra em `GET /collectors`.
+        let apm = self.running.as_ref().and_then(|r| r.apm_health.as_ref()).and_then(|h| h.problem(std::time::Instant::now())).unwrap_or_default();
+        let error = [self.error.as_str(), self.program_error.as_str(), apm.as_str()].iter().filter(|e| !e.is_empty()).copied().collect::<Vec<_>>().join("; ");
         if !error.is_empty() {
             o.str("error", &error);
         }
         o.uint("received", received).uint("sent", sent).uint("dropped", dropped).uint("queued_bytes", queued);
         o.finish()
+    }
+
+    /// Sem ser gerido de longe, mas com `apm.*`: diz ao vigia como está, com a chave do APM (a
+    /// mesma com que pergunta pelos perfis), e não faz nada do que ele responder. Assim o estado
+    /// do Beyla e do perfilador aparece em `GET /collectors` também num coletor de APM avulso.
+    pub fn report_apm(&mut self) {
+        if self.config.remote.is_some() {
+            return;
+        }
+        let Some(key) = self.config.apm.as_ref().map(|a| a.input.key.clone()).filter(|k| !k.is_empty()) else { return };
+        match self.control.sync(&self.config.name, &key, &self.status()) {
+            Ok(_) => {
+                if !self.said.is_empty() {
+                    (self.log)("apm: reporting in to vigia again");
+                    self.said.clear();
+                }
+            }
+            Err(e) => {
+                if self.said != e {
+                    (self.log)(&format!("apm: the state of Beyla and the profiler could not be reported to vigia ({e}); is the collector registered there with the apm key?"));
+                    self.said = e;
+                }
+            }
+        }
     }
 
     /// Apresenta-se ao vigia uma vez e, se ele disser outra coisa a fazer, passa a fazê-la.
@@ -638,6 +665,41 @@ mod tests {
         // e, ao subir de novo com a versão guardada, o padrão não volta
         let m = Manager::begin(&local, Box::new(|_: &str| None), Arc::new(Quiet), Arc::new(Says(told.into())), Arc::new(|_: &str| {}), &|| None).unwrap();
         assert!(m.applied() == 4 && m.config().host_metrics.is_none());
+        m.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Quem guarda o que o coletor disse de si e com que chave.
+    struct Hears(Arc<std::sync::Mutex<Vec<(String, String, String)>>>);
+    impl Control for Hears {
+        fn sync(&self, name: &str, key: &str, status: &str) -> Result<Told, String> {
+            self.0.lock().unwrap().push((name.into(), key.into(), status.into()));
+            Ok(Told { version: 9, config: Some("syslog.udp = 127.0.0.1:0\n".into()), program: None })
+        }
+        fn program(&self, _: &str, _: &str, _: &str, _: &str) -> Result<Program, String> {
+            Err("no".into())
+        }
+    }
+
+    #[test]
+    fn an_apm_collector_not_managed_reports_its_state_with_the_apm_key_and_does_nothing_told() {
+        let dir = std::env::temp_dir().join(format!("vigia-coletor-apm-estado-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let local = format!("vigia = https://v\nname = k8s-apm\ndir = {}\napm.enabled = yes\napm.key = vgk_apm\napm.profiles = no\napm.metrics_url = http://127.0.0.1:1/metrics\n", dir.display());
+        let heard = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut m = Manager::begin(&local, Box::new(|_: &str| None), Arc::new(Quiet), Arc::new(Hears(heard.clone())), Arc::new(|_: &str| {}), &|| None).unwrap();
+        m.running.as_ref().unwrap().apm_health.as_ref().unwrap().beyla(Err("Beyla sem resposta em http://127.0.0.1:1/metrics (refused)".into()), std::time::Instant::now().checked_sub(crate::apm::health::BEYLA_QUIET).expect("the machine is up for more than two minutes"));
+        m.report_apm();
+        {
+            let heard = heard.lock().unwrap();
+            let (name, key, status) = &heard[0];
+            assert_eq!((name.as_str(), key.as_str()), ("k8s-apm", "vgk_apm"));
+            let status = crate::json::parse(status).unwrap();
+            assert!(status.get("error").text().unwrap().starts_with("APM: Beyla sem resposta em http://127.0.0.1:1/metrics"), "{status:?}");
+        }
+        // o que o vigia respondeu não é aplicado: o coletor não é gerido de longe
+        assert!(m.applied() == 0 && m.config().syslog.is_none());
+        // gerido de longe, quem diz o estado é o sync de sempre
         m.stop();
         let _ = std::fs::remove_dir_all(&dir);
     }

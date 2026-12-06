@@ -390,18 +390,20 @@ pub(crate) fn finished(w: &Window, cluster: &str) -> String {
 }
 
 /// Recebe do perfilador, em `listener`, os pedidos OTLP/HTTP de perfis em JSON, até `stop`.
-pub(crate) fn receive(listener: TcpListener, profiles: Arc<Mutex<Profiles>>, stop: Arc<AtomicBool>, log: Arc<dyn Fn(&str) + Send + Sync>) {
+pub(crate) fn receive(listener: TcpListener, profiles: Arc<Mutex<Profiles>>, health: Arc<super::health::Health>, stop: Arc<AtomicBool>, log: Arc<dyn Fn(&str) + Send + Sync>) {
     let _ = listener.set_nonblocking(true);
     let mut said = false;
     while !stop.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok((stream, _)) => {
                 let _ = stream.set_nonblocking(false);
-                if let Err(e) = one(stream, &profiles) {
-                    if !said {
+                match one(stream, &profiles) {
+                    Ok(()) => health.stacks(std::time::Instant::now()),
+                    Err(e) if !said => {
                         log(&format!("apm: a request from the profiler could not be read ({e})"));
                         said = true;
                     }
+                    Err(_) => {}
                 }
             }
             Err(_) => std::thread::sleep(Duration::from_millis(50)),

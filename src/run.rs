@@ -47,6 +47,8 @@ pub struct Running {
     pub snmp_udp: Option<SocketAddr>,
     pub email_smtp: Option<SocketAddr>,
     pub stats: Arc<Stats>,
+    /// Como estão o Beyla e o perfilador, quando há `apm.*`.
+    pub(crate) apm_health: Option<Arc<crate::apm::health::Health>>,
     spools: Vec<Arc<Mutex<Spool>>>,
     stop: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
@@ -392,7 +394,7 @@ pub fn start(config: &Config, sink: Arc<dyn Sink>, log: Arc<dyn Fn(&str) + Send 
     let stats = Arc::new(Stats::default());
     let stop = Arc::new(AtomicBool::new(false));
     let shared = Arc::new(Shared { name: config.name.clone(), site: config.site.clone(), stats: stats.clone(), stop: stop.clone(), log });
-    let mut running = Running { syslog_udp: None, syslog_tcp: None, syslog_tls: None, snmp_udp: None, email_smtp: None, stats, spools: Vec::new(), stop, threads: Vec::new() };
+    let mut running = Running { syslog_udp: None, syslog_tcp: None, syslog_tls: None, snmp_udp: None, email_smtp: None, stats, apm_health: None, spools: Vec::new(), stop, threads: Vec::new() };
     let whole = Arc::new(config.clone());
     // O certificado do coletor, para o syslog sob TLS e o STARTTLS do e-mail.
     let acceptor = match &config.tls {
@@ -888,6 +890,8 @@ pub fn start(config: &Config, sink: Arc<dyn Sink>, log: Arc<dyn Fn(&str) + Send 
         let cluster = config.kubernetes.clone().or_else(|| crate::apm::in_cluster(&apm));
         let mut monitor = crate::apm::Monitor::new(apm.clone(), cluster.clone(), shared.log.clone());
         let local = monitor.local.clone();
+        let health = monitor.health.clone();
+        running.apm_health = Some(health.clone());
         telemetry(&mut running, &sink, &shared, apm.input.clone(), spool, "vigia-apm", apm.every,
                   move |_, emit| monitor.cycle(SystemTime::now(), emit))?;
         // O perfil sob demanda: um fio recebe do perfilador as pilhas; outro pergunta ao vigia,
@@ -896,7 +900,7 @@ pub fn start(config: &Config, sink: Arc<dyn Sink>, log: Arc<dyn Fn(&str) + Send 
             let profiles = Arc::new(Mutex::new(crate::apm::profile::Profiles::default()));
             let listener = TcpListener::bind(listen)?;
             let (into, stop, log) = (profiles.clone(), shared.stop.clone(), shared.log.clone());
-            running.threads.push(named("apm-profiles-in").spawn(move || crate::apm::profile::receive(listener, into, stop, log))?);
+            running.threads.push(named("apm-profiles-in").spawn(move || crate::apm::profile::receive(listener, into, health, stop, log))?);
             let api = cluster.as_ref().and_then(|k| crate::kubernetes::Api::new(k).ok());
             let mut poller = crate::apm::profile::Poller {
                 name: shared.name.clone(), key: apm.input.key.clone(), cluster: apm.cluster.clone(), sink: sink.clone(), profiles,

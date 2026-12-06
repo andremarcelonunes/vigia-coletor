@@ -314,7 +314,12 @@ fn the_receiver_takes_otlp_json_and_refuses_compressed_bodies() {
     profiles.lock().unwrap().open.push(window(&[FRETE], now - 5, 60));
     let stop = Arc::new(AtomicBool::new(false));
     let (p, s) = (profiles.clone(), stop.clone());
-    let thread = std::thread::spawn(move || receive(listener, p, s, Arc::new(|_: &str| {})));
+    // o perfilador calado desde muito antes: a primeira pilha que chega o tira do estado
+    let long_ago = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(3600)).unwrap();
+    let health = Arc::new(crate::apm::health::Health::new(true, long_ago));
+    let h = health.clone();
+    assert!(health.problem(std::time::Instant::now()).is_some());
+    let thread = std::thread::spawn(move || receive(listener, p, h, s, Arc::new(|_: &str| {})));
     let post = |headers: &str, body: &str| -> String {
         let mut c = TcpStream::connect(address).unwrap();
         write!(c, "POST /v1development/profiles HTTP/1.1\r\nHost: x\r\n{headers}Content-Length: {}\r\n\r\n{body}", body.len()).unwrap();
@@ -330,4 +335,5 @@ fn the_receiver_takes_otlp_json_and_refuses_compressed_bodies() {
     thread.join().unwrap();
     let w = &profiles.lock().unwrap().open[0];
     assert_eq!((w.samples, w.heard), (4, true));
+    assert_eq!(health.problem(std::time::Instant::now()), None);
 }
