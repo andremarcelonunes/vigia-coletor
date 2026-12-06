@@ -175,6 +175,23 @@ pub(crate) fn workload(kind: &str, item: &Value, h: &Header) -> String {
     let mut fact = h.start("k8s.workload", &format!("{}:{namespace}/{name}", kind.to_lowercase()), state);
     fact.str("kind", kind).str("namespace", namespace).str("name", name).uint("desired", desired).uint("ready", ready)
         .uint("available", available).uint("updated", updated).uint("unavailable", unavailable).raw("paused", if paused { "true" } else { "false" });
+    // As imagens dos contêineres do modelo do pod, na ordem dele e sem repetir: o vigia marca
+    // a troca de uma delas como implantação.
+    let mut images: Vec<&str> = Vec::new();
+    for c in spec.get("template").get("spec").get("containers").items() {
+        if let Some(image) = c.get("image").text().filter(|i| !i.is_empty() && !images.contains(i)) {
+            images.push(image);
+        }
+    }
+    let mut list = String::from("[");
+    for (i, image) in images.iter().enumerate() {
+        if i > 0 {
+            list.push(',');
+        }
+        crate::json::text(&mut list, image);
+    }
+    list.push(']');
+    fact.raw("images", &list);
     fact.finish()
 }
 
@@ -283,7 +300,8 @@ pub(crate) mod tests {
     pub(crate) const REPLICASETS: &str = r#"{"kind":"ReplicaSetList","items":[{"metadata":{"name":"web-7d9c5b","namespace":"shop","ownerReferences":[{"kind":"Deployment","name":"web","controller":true}]}}]}"#;
 
     pub(crate) const DEPLOYMENTS: &str = r#"{"kind":"DeploymentList","apiVersion":"apps/v1","metadata":{},"items":[
-      {"metadata":{"name":"web","namespace":"shop","generation":4},"spec":{"replicas":3,"selector":{"matchLabels":{"app":"web"}}},
+      {"metadata":{"name":"web","namespace":"shop","generation":4},"spec":{"replicas":3,"selector":{"matchLabels":{"app":"web"}},
+       "template":{"spec":{"containers":[{"name":"web","image":"shop/web:1.4"},{"name":"proxy","image":"envoyproxy/envoy:v1.31"},{"name":"web-copy","image":"shop/web:1.4"}]}}},
        "status":{"observedGeneration":4,"replicas":3,"updatedReplicas":3,"readyReplicas":1,"availableReplicas":1,"unavailableReplicas":2,
         "conditions":[{"type":"Available","status":"False","reason":"MinimumReplicasUnavailable"}]}},
       {"metadata":{"name":"api","namespace":"shop"},"spec":{"paused":true},"status":{"replicas":1,"updatedReplicas":1,"readyReplicas":1,"availableReplicas":1}}]}"#;
@@ -348,8 +366,8 @@ pub(crate) mod tests {
         let deployments = items(DEPLOYMENTS);
         assert_eq!(workload("Deployment", &deployments[0], &header()), concat!(
             r#"{"type":"k8s.workload","schema_version":1,"resource_id":"k8s:prod:deployment:shop/web","observed_at":"2026-12-05T10:00:00.000Z","ttl_seconds":180,"method":"kubernetes","cluster":"prod","status":"warning","#,
-            r#""kind":"Deployment","namespace":"shop","name":"web","desired":3,"ready":1,"available":1,"updated":3,"unavailable":2,"paused":false}"#));
-        assert!(workload("Deployment", &deployments[1], &header()).contains(r#""status":"ok","kind":"Deployment","namespace":"shop","name":"api","desired":1,"ready":1,"available":1,"updated":1,"unavailable":0,"paused":true}"#));
+            r#""kind":"Deployment","namespace":"shop","name":"web","desired":3,"ready":1,"available":1,"updated":3,"unavailable":2,"paused":false,"images":["shop/web:1.4","envoyproxy/envoy:v1.31"]}"#));
+        assert!(workload("Deployment", &deployments[1], &header()).contains(r#""status":"ok","kind":"Deployment","namespace":"shop","name":"api","desired":1,"ready":1,"available":1,"updated":1,"unavailable":0,"paused":true,"images":[]}"#));
         let ds = crate::json::parse(r#"{"metadata":{"name":"agent","namespace":"ops"},"status":{"desiredNumberScheduled":3,"numberReady":0,"numberAvailable":0,"updatedNumberScheduled":3}}"#).unwrap();
         assert!(workload("DaemonSet", &ds, &header()).contains(r#""resource_id":"k8s:prod:daemonset:ops/agent""#) && workload("DaemonSet", &ds, &header()).contains(r#""status":"error""#));
     }
