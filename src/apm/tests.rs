@@ -280,6 +280,83 @@ fn edge_kinds_and_destinations() {
     assert!(http_error(&http("503"), false) && !http_error(&http("404"), false) && http_error(&http("0"), true) && !http_error(&http("0"), false));
 }
 
+/// Uma leitura real do Beyla 3.46 num k3s (cinco séries, com os nomes trocados): o Beyla 3 não
+/// expõe o grafo de serviços pelo Prometheus, põe `service_name` igual em todos os pods de uma
+/// aplicação (o rótulo dela) e, nas chamadas de cliente, o destino como o processo o chamou: o
+/// nome do Service (`app-b`), o IP do pod (`10.42.0.59`), ou o próprio pod (`127.0.0.1`).
+const BEYLA_3_46: &str = include_str!("fixtures/beyla-3.46.prom");
+
+/// O cluster daquela leitura, pela API: o app-b atrás do Service `app-b` e no pod 10.42.0.59;
+/// o banco do app-d num StatefulSet atrás do Service `app-d-db`; o redis no pod do app-a.
+struct Lab(peers::Directory);
+
+impl PartOf for Lab {
+    fn part_of(&mut self, _: &str, _: &str, _: &str) -> Option<String> {
+        None
+    }
+
+    fn peer(&mut self, namespace: &str, host: &str, port: Option<u16>) -> Peer {
+        self.0.resolve(namespace, host, port)
+    }
+}
+
+fn lab() -> Lab {
+    let items = |t: &str| crate::json::parse(t).unwrap().get("items").items().into_iter().cloned().collect::<Vec<_>>();
+    let pods = items(r#"{"items":[
+      {"metadata":{"name":"app-b-5f6679c7c4-v8cj4","namespace":"loja","labels":{"app":"app-b","pod-template-hash":"5f6679c7c4"},
+        "ownerReferences":[{"kind":"ReplicaSet","name":"app-b-5f6679c7c4","controller":true}]},"spec":{},"status":{"podIP":"10.42.0.59"}},
+      {"metadata":{"name":"app-a-86c9d95bdd-n7574","namespace":"loja","labels":{"app":"app-a","pod-template-hash":"86c9d95bdd"},
+        "ownerReferences":[{"kind":"ReplicaSet","name":"app-a-86c9d95bdd","controller":true}]},"spec":{},"status":{"podIP":"10.42.0.60"}},
+      {"metadata":{"name":"app-d-db-0","namespace":"loja","labels":{"app":"app-d-db"},
+        "ownerReferences":[{"kind":"StatefulSet","name":"app-d-db","controller":true}]},"spec":{},"status":{"podIP":"10.42.0.61"}}]}"#);
+    let services = items(r#"{"items":[
+      {"metadata":{"name":"app-b","namespace":"loja"},"spec":{"selector":{"app":"app-b"},"clusterIP":"10.43.1.1"}},
+      {"metadata":{"name":"app-d-db","namespace":"loja"},"spec":{"selector":{"app":"app-d-db"},"clusterIP":"10.43.1.2"}}]}"#);
+    Lab(peers::Directory::of(&pods, &services))
+}
+
+#[test]
+fn beyla_3_client_calls_become_edges_through_the_cluster_api() {
+    let w = aggregate(&apm(), &scrape(BEYLA_3_46), &Scrape::default(), &mut lab());
+    let facts: Vec<Value> = facts(&apm(), &w, SystemTime::UNIX_EPOCH, 60).iter().map(|f| crate::json::parse(f).unwrap()).collect();
+    // o serviço é a carga, não o service_name (que é "shop" em todos); a aplicação, o
+    // service_namespace
+    let red = find(&facts, "apm.red", "apm:lab:loja/app-b", Some("/"));
+    assert_eq!((red.get("application").text(), red.get("method").text()), (Some("loja"), Some("GET")));
+    // pelo nome do Service e pelo IP do pod: o app-b
+    let by_name = find(&facts, "apm.edge", "apm-edge:lab:loja/app-a->loja/app-b", None);
+    assert_eq!((by_name.get("to").get("kind").text(), by_name.get("to").get("application").text()), (Some("service"), Some("loja")));
+    assert!(by_name.get("calls").number().unwrap() > 0.0);
+    let by_ip = find(&facts, "apm.edge", "apm-edge:lab:loja/app-c->loja/app-b", None);
+    assert_eq!(by_ip.get("to").get("kind").text(), Some("service"));
+    // o banco: o StatefulSet atrás do Service, com o namespace
+    let db = find(&facts, "apm.edge", "apm-edge:lab:loja/app-d->loja/app-d-db", None);
+    assert_eq!(db.get("to").get("kind").text(), Some("database"));
+    // o gRPC para 127.0.0.1 é o próprio pod: não é ligação
+    assert!(!facts.iter().any(|f| f.get("from").get("service").text() == Some("app-e")), "{facts:#?}");
+    assert_eq!(facts.iter().filter(|f| f.get("type").text() == Some("apm.edge")).count(), 3, "{facts:#?}");
+    // sem a API do cluster, o mesmo texto não dá ligação de serviço nenhuma (só o banco, pelo nome)
+    let w = aggregate(&apm(), &scrape(BEYLA_3_46), &Scrape::default(), &mut NoCluster);
+    assert!(w.edges.keys().all(|e| e.kind != "service"), "{:?}", w.edges.keys().collect::<Vec<_>>());
+}
+
+#[test]
+fn a_database_beside_the_service_is_its_system_and_client_edges_win_over_the_graph() {
+    let redis = |host: &str| format!("{},db_operation_name=\"GET\",db_system_name=\"redis\",error_type=\"\",server_address=\"{host}\",server_port=\"6379\"", pod("app-a", "loja", "loja"));
+    let mut t = hist("db_client_operation_duration_seconds", &redis("localhost"), [0, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5], 0.01);
+    // o Beyla resolveu o IP do redis para o nome da carga de quem chama: o mesmo
+    t += &hist("db_client_operation_duration_seconds", &redis("app-a"), [0, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2], 0.01);
+    // e uma chamada ao app-b que vem também pelo grafo (Beyla 2): conta só a de quem chama
+    t += &hist("http_client_request_duration_seconds", &format!("{},http_request_method=\"GET\",http_response_status_code=\"200\",server_address=\"app-b\",server_port=\"80\"", pod("app-a", "loja", "loja")),
+               [0, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7], 0.02);
+    let graph = "client=\"app-a\",client_service_namespace=\"loja\",server=\"app-b\",server_service_namespace=\"loja\",source=\"beyla\"";
+    t += &hist("traces_service_graph_request_server_seconds", graph, [0, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9], 0.02);
+    let mut cluster = lab();
+    let w = aggregate(&apm(), &scrape(&t), &Scrape::default(), &mut cluster);
+    let edges: Vec<(String, Option<String>, &str, f64)> = w.edges.iter().map(|(e, t)| (e.to_service.clone(), e.to_namespace.clone(), e.kind, t.calls)).collect();
+    assert_eq!(edges, vec![("app-b".to_string(), Some("loja".to_string()), "service", 7.0), ("redis".to_string(), None, "database", 7.0)], "{edges:?}");
+}
+
 /// Um endpoint `/metrics` de mentira: responde o texto de agora.
 fn serve() -> (String, Arc<std::sync::Mutex<String>>) {
     use std::io::{BufRead, BufReader, Write};

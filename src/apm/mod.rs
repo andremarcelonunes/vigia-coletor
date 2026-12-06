@@ -4,8 +4,11 @@
 //!
 //! - `apm.red`: por serviço, rota e método, do lado de quem atende (`http_server_*`,
 //!   `rpc_server_*`): chamadas, erros, soma dos tempos e as faixas da janela;
-//! - `apm.edge`: por ligação: o grafo de serviços do Beyla (`traces_service_graph_*`, do lado de
-//!   quem atende) e as chamadas de cliente a banco, fila e HTTP/gRPC fora do cluster.
+//! - `apm.edge`: por ligação, do lado de quem chama: as chamadas de cliente (HTTP, gRPC, banco,
+//!   fila) com o destino resolvido pela API do cluster até a carga que atende (`peers`); o que
+//!   não é do cluster vai como `external`. O grafo de serviços do Beyla 2.x
+//!   (`traces_service_graph_*`, do lado de quem atende) entra só nas ligações que as chamadas de
+//!   cliente não deram (o Beyla 3 não o expõe pelo Prometheus).
 //!
 //! A primeira leitura só serve de base. Um contador que volta para trás (o Beyla reiniciou)
 //! conta do zero; uma série nova conta inteira; uma que some é esquecida. Nunca sai corpo,
@@ -13,6 +16,7 @@
 //! generalizada de novo aqui (`route`).
 
 pub(crate) mod expo;
+pub(crate) mod peers;
 pub(crate) mod profile;
 pub(crate) mod route;
 
@@ -21,6 +25,7 @@ use crate::config::{Apm, Kubernetes};
 use crate::event::rfc3339;
 use crate::json::Object;
 use expo::Line;
+use peers::{Directory, Peer};
 use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 use std::sync::Arc;
@@ -32,6 +37,8 @@ const REQUEST: Duration = Duration::from_secs(10);
 const MAX_BODY: u64 = 64 << 20;
 /// Por quanto tempo vale o rótulo `app.kubernetes.io/part-of` lido de uma carga.
 const LABEL_TTL: Duration = Duration::from_secs(600);
+/// De quanto em quanto tempo se relê a lista de pods e Services que resolve os destinos.
+const PEERS_TTL: Duration = Duration::from_secs(120);
 
 /// Os namespaces de sistema, fora por omissão.
 pub(crate) const SYSTEM_NAMESPACES: &[&str] = &["kube-system", "kube-public", "kube-node-lease", "*-system"];
@@ -194,17 +201,27 @@ pub(crate) struct Who {
     pub application: String,
 }
 
-/// Onde se lê o rótulo `app.kubernetes.io/part-of` de uma carga, quando o Beyla não o deu.
+/// O que se lê do cluster: o rótulo `app.kubernetes.io/part-of` de uma carga, quando o Beyla
+/// não o deu, e para quem vai o endereço de uma chamada de cliente.
 pub(crate) trait PartOf {
     fn part_of(&mut self, namespace: &str, kind: &str, name: &str) -> Option<String>;
+
+    /// O destino `host` (na porta `port`) de uma chamada de um processo do namespace `namespace`.
+    fn peer(&mut self, _namespace: &str, _host: &str, _port: Option<u16>) -> Peer {
+        Peer::Unknown
+    }
 }
 
-/// Sem API do cluster: a aplicação é o namespace.
+/// Sem API do cluster: a aplicação é o namespace, e só `localhost` se resolve.
 pub(crate) struct NoCluster;
 
 impl PartOf for NoCluster {
     fn part_of(&mut self, _: &str, _: &str, _: &str) -> Option<String> {
         None
+    }
+
+    fn peer(&mut self, namespace: &str, host: &str, port: Option<u16>) -> Peer {
+        Directory::default().resolve(namespace, host, port)
     }
 }
 
@@ -212,14 +229,17 @@ impl PartOf for NoCluster {
 pub(crate) struct Workloads {
     api: crate::kubernetes::Api,
     cache: HashMap<(String, String, String), (Instant, Option<String>)>,
+    /// Os pods e Services do cluster, e quando foram lidos.
+    directory: Option<(Instant, Directory)>,
     log: Arc<dyn Fn(&str) + Send + Sync>,
     said: bool,
+    said_peers: bool,
 }
 
 impl Workloads {
     pub(crate) fn new(k: &Kubernetes, log: Arc<dyn Fn(&str) + Send + Sync>) -> Option<Workloads> {
         match crate::kubernetes::Api::new(k) {
-            Ok(api) => Some(Workloads { api, cache: HashMap::new(), log, said: false }),
+            Ok(api) => Some(Workloads { api, cache: HashMap::new(), directory: None, log, said: false, said_peers: false }),
             Err(e) => {
                 log(&format!("apm: the cluster API cannot be used to read app.kubernetes.io/part-of ({e}); the namespace is the application"));
                 None
@@ -252,6 +272,33 @@ impl PartOf for Workloads {
         };
         self.cache.insert(key, (Instant::now(), value.clone()));
         value
+    }
+
+    fn peer(&mut self, namespace: &str, host: &str, port: Option<u16>) -> Peer {
+        if self.directory.as_ref().is_none_or(|(at, _)| at.elapsed() >= PEERS_TTL) {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let read = self.api.list("/api/v1/pods?fieldSelector=status.phase%3DRunning", deadline)
+                .and_then(|pods| Ok((pods, self.api.list("/api/v1/services", deadline)?)));
+            match read {
+                Ok((pods, services)) => {
+                    if self.said_peers {
+                        (self.log)("apm: the pods and services are read again; calls inside the cluster become edges");
+                        self.said_peers = false;
+                    }
+                    self.directory = Some((Instant::now(), Directory::of(&pods, &services)));
+                }
+                Err(e) => {
+                    if !self.said_peers {
+                        (self.log)(&format!("apm: the pods and services of the cluster could not be listed ({e:?}); calls inside the cluster give no edge until they can"));
+                        self.said_peers = true;
+                    }
+                    // Tenta de novo no próximo prazo, com o que já se sabia.
+                    let old = self.directory.take().map(|(_, d)| d).unwrap_or_default();
+                    self.directory = Some((Instant::now(), old));
+                }
+            }
+        }
+        self.directory.as_ref().map(|(_, d)| d.resolve(namespace, host, port)).unwrap_or(Peer::Unknown)
     }
 }
 
@@ -355,11 +402,29 @@ pub(crate) struct Windowed {
 }
 
 /// Junta a janela entre duas leituras nos fatos que ela dá.
-pub(crate) fn aggregate(apm: &Apm, now: &Scrape, before: &Scrape, part_of: &mut dyn PartOf) -> Windowed {
+pub(crate) fn aggregate(apm: &Apm, now: &Scrape, before: &Scrape, cluster: &mut dyn PartOf) -> Windowed {
     let mut out = Windowed::default();
     // Quem é cada serviço pelo nome que o Beyla dá no grafo (`service_name` e
-    // `service_namespace`): a carga, o namespace e a aplicação.
+    // `service_namespace`), e pela carga (namespace e nome): a carga, o namespace e a aplicação.
     let mut known: HashMap<(String, String), Who> = HashMap::new();
+    let mut by_workload: HashMap<(String, String), Who> = HashMap::new();
+    for (name, labels) in now.histograms.keys() {
+        if !(SERVER.contains(&name.as_str()) || CLIENT_HTTP.contains(&name.as_str()) || name == CLIENT_DB || CLIENT_QUEUE.contains(&name.as_str())) {
+            continue;
+        }
+        if let Some(me) = who(labels, cluster) {
+            known.entry((label(labels, "service_name").to_string(), label(labels, "service_namespace").to_string())).or_insert_with(|| me.clone());
+            by_workload.entry((me.namespace.clone(), me.service.clone())).or_insert(me);
+        }
+    }
+    // A carga de destino como um serviço: a aplicação que as métricas dela dizem, senão o
+    // rótulo part-of dela, senão o namespace.
+    let target_who = |t: &peers::Target, cluster: &mut dyn PartOf| -> Who {
+        by_workload.get(&(t.namespace.clone(), t.name.clone())).cloned().unwrap_or_else(|| {
+            let application = (!t.kind.is_empty()).then(|| cluster.part_of(&t.namespace, t.kind, &t.name)).flatten().unwrap_or_else(|| t.namespace.clone());
+            Who { service: t.name.clone(), namespace: t.namespace.clone(), application }
+        })
+    };
     for ((name, labels), h) in &now.histograms {
         let server = SERVER.contains(&name.as_str());
         let client_http = CLIENT_HTTP.contains(&name.as_str());
@@ -368,8 +433,7 @@ pub(crate) fn aggregate(apm: &Apm, now: &Scrape, before: &Scrape, part_of: &mut 
         if !(server || client_http || db || queue) {
             continue;
         }
-        let Some(me) = who(labels, part_of) else { continue };
-        known.entry((label(labels, "service_name").to_string(), label(labels, "service_namespace").to_string())).or_insert_with(|| me.clone());
+        let Some(me) = who(labels, cluster) else { continue };
         if !watched(apm, &me.namespace) {
             continue;
         }
@@ -386,29 +450,50 @@ pub(crate) fn aggregate(apm: &Apm, now: &Scrape, before: &Scrape, part_of: &mut 
             out.red.entry((me, route, method)).or_default().add(&w, error);
             continue;
         }
-        let (to, to_namespace, kind, error) = if db {
-            let system = first(labels, &["db_system_name", "db_system"]);
-            let (to, ns) = destination(label(labels, "server_address"), if system.is_empty() { "database" } else { system });
-            (to, ns, "database", !label(labels, "error_type").is_empty())
+        let host = label(labels, "server_address");
+        let (kind, error) = if db {
+            ("database", !label(labels, "error_type").is_empty())
         } else if queue {
-            let system = first(labels, &["messaging_system"]);
-            let (to, ns) = destination(label(labels, "server_address"), if system.is_empty() { "queue" } else { system });
-            (to, ns, "queue", !label(labels, "error_type").is_empty())
+            ("queue", !label(labels, "error_type").is_empty())
         } else {
-            // HTTP e gRPC de cliente só para fora do cluster: dentro, a ligação vem do grafo,
-            // do lado de quem atende, e não se conta duas vezes.
-            let host = label(labels, "server_address");
-            if host.is_empty() || internal(host) {
-                continue;
-            }
-            (host.to_ascii_lowercase(), None, "external", if rpc { grpc_error(labels, true) } else { http_error(labels, true) })
+            ("service", if rpc { grpc_error(labels, true) } else { http_error(labels, true) })
         };
-        let to_application = to_namespace.clone();
-        out.edges.entry(Edge { from: me, to_service: to, to_namespace, to_application, kind }).or_default().add(&w, error);
+        let port = label(labels, "server_port").parse::<u16>().ok().filter(|p| *p > 0);
+        let edge = match cluster.peer(&me.namespace, host, port) {
+            // O destino é uma carga do cluster: a ligação vai para ela (o próprio serviço não).
+            Peer::Workload(t) if !(t.namespace == me.namespace && t.name == me.service) => {
+                let to = target_who(&t, cluster);
+                Edge { from: me, to_service: to.service, to_namespace: Some(to.namespace), to_application: Some(to.application), kind }
+            }
+            // O próprio pod ou a própria carga: um banco ou fila ao lado vira o sistema dele
+            // (`redis`); HTTP e gRPC para si mesmo não são ligação.
+            Peer::Local | Peer::Workload(_) if db || queue => {
+                let system = first(labels, if db { &["db_system_name", "db_system"] } else { &["messaging_system"] });
+                Edge { from: me, to_service: if system.is_empty() { kind.to_string() } else { system.to_string() }, to_namespace: None, to_application: None, kind }
+            }
+            Peer::Local | Peer::Workload(_) => continue,
+            Peer::Unknown if db || queue => {
+                let system = first(labels, if db { &["db_system_name", "db_system"] } else { &["messaging_system"] });
+                let (to, ns) = destination(host, if system.is_empty() { kind } else { system });
+                Edge { from: me, to_service: to, to_application: ns.clone(), to_namespace: ns, kind }
+            }
+            // HTTP e gRPC que não se resolvem: de fora do cluster, `external`; dentro, sem
+            // ligação (um nome que a API não conhece não vira nó).
+            Peer::Unknown => {
+                if host.is_empty() || internal(host) {
+                    continue;
+                }
+                Edge { from: me, to_service: host.to_ascii_lowercase(), to_namespace: None, to_application: None, kind: "external" }
+            }
+        };
+        out.edges.entry(edge).or_default().add(&w, error);
     }
-    // O grafo de serviços, do lado de quem atende: as chamadas e o tempo pelo histograma do
-    // servidor, os erros pelo contador de falhas (que o lado de quem chama também conta: os
-    // erros nunca passam das chamadas).
+    // O grafo de serviços do Beyla 2.x, do lado de quem atende: as chamadas e o tempo pelo
+    // histograma do servidor, os erros pelo contador de falhas (que o lado de quem chama também
+    // conta: os erros nunca passam das chamadas). Só onde as chamadas de cliente não deram a
+    // ligação: a mesma chamada não se conta duas vezes.
+    let from_clients: std::collections::BTreeSet<(Who, String, Option<String>)> = out.edges.keys()
+        .map(|e| (e.from.clone(), e.to_service.clone(), e.to_namespace.clone())).collect();
     for ((name, labels), h) in &now.histograms {
         if name != GRAPH_SERVER {
             continue;
@@ -428,7 +513,7 @@ pub(crate) fn aggregate(apm: &Apm, now: &Scrape, before: &Scrape, part_of: &mut 
         }
         let from = resolve(client, "client_service_namespace");
         let to = resolve(server, "server_service_namespace");
-        if from == to || !watched(apm, &to.namespace) {
+        if from == to || !watched(apm, &to.namespace) || from_clients.contains(&(from.clone(), to.service.clone(), Some(to.namespace.clone()))) {
             continue;
         }
         let failed_key = (GRAPH_FAILED.to_string(), labels.clone());

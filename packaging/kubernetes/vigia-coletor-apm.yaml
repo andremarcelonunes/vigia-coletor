@@ -3,28 +3,34 @@
 # cada processo do nó e expõe métricas Prometheus na porta 9400 do pod. O coletor lê essa porta
 # por 127.0.0.1 e manda ao vigia os fatos `apm.red` e `apm.edge`.
 #
+# As ligações entre serviços saem das chamadas de cliente: o Beyla diz para onde cada processo
+# chamou (o nome do Service, o IP do pod, o ClusterIP), e o coletor resolve isso pela API do
+# cluster até a carga que atende. O Beyla 3 não expõe o grafo de serviços pelo Prometheus.
+#
 # E o perfilador eBPF do OpenTelemetry (otelcol-ebpf-profiler, Apache 2.0), noutro contêiner
-# ao lado, com as mesmas capacidades do Beyla: amostra as pilhas dos processos do nó a 19 por
-# segundo e as manda em OTLP/HTTP (JSON) para o coletor em 127.0.0.1:9401; o coletor só guarda
-# as do serviço de um pedido de perfil aberto, e manda `apm.profile` com o gráfico de chamas.
+# ao lado: amostra as pilhas dos processos do nó a 19 por segundo e as manda em OTLP/HTTP (JSON)
+# para o coletor em 127.0.0.1:9401; o coletor só guarda as do serviço de um pedido de perfil
+# aberto, e manda `apm.profile` com o gráfico de chamas.
 #
 # Ao lado de vigia-coletor.yaml (o namespace `vigia` vem dele), e não no lugar: aquele lê o
 # cluster pela API, uma vez; este roda em cada nó, porque o Beyla só vê os processos do nó dele.
 #
-#   1. troque o endereço do vigia, o nome do cluster e os namespaces nos dois ConfigMaps
-#      (`apm.namespaces` no do coletor e `discovery.instrument` no do Beyla dizem o mesmo);
+#   1. troque o endereço do vigia, o nome do cluster e os namespaces no ConfigMap
+#      (`apm.namespaces` no do coletor e `discovery.instrument` no do Beyla dizem o mesmo) e o
+#      nome do cluster também em OTEL_EBPF_KUBE_CLUSTER_NAME, no contêiner do Beyla;
 #   2. ponha a chave da fonte de observação no Secret;
 #   3. kubectl apply -f vigia-coletor-apm.yaml
 #
-# Permissões: o Beyla e o perfilador rodam como root, mas sem `privileged`: só as capacidades
-# que a documentação do Beyla pede para observar aplicações (BPF, PERFMON, SYS_PTRACE, NET_RAW,
-# DAC_READ_SEARCH, CHECKPOINT_RESTORE), e `hostPID` para ver os processos do nó. O contêiner
-# do coletor não ganha capacidade nenhuma e não roda como root.
-#
-# O perfilador, segundo o projeto dele, pede também SYS_ADMIN, que aqui não se dá. Se ele não
-# subir com estas capacidades (o log do contêiner `profiler` diz), o perfil responde
-# `unsupported`: o resto segue. Num kernel com kernel.perf_event_paranoid acima de 2 (Debian),
-# nem o Beyla sobe sem SYS_ADMIN.
+# Permissões: o Beyla e o perfilador rodam como root, mas sem `privileged` e sem SYS_ADMIN: só
+# as capacidades que a documentação do Beyla pede para observar aplicações (BPF, PERFMON,
+# SYS_PTRACE, NET_RAW, DAC_READ_SEARCH, CHECKPOINT_RESTORE), e `hostPID` para ver os processos
+# do nó. O perfilador ganha mais duas, SYSLOG (ler os endereços de /proc/kallsyms, para dar nome
+# aos quadros do kernel) e SYS_RESOURCE (subir o limite de memória travada dos mapas eBPF), e
+# lê o tracefs do nó, só leitura. O contêiner do coletor não ganha capacidade nenhuma e não roda
+# como root. Testado num Ubuntu com kernel 7.0 e kernel.perf_event_paranoid = 4: com estas, o
+# Beyla mede e o perfilador amostra; sem SYS_ADMIN o Beyla só não junta o contexto entre
+# chamadas Go nem lê os sockets já abertos de outro namespace de rede (o log diz "join target
+# netns: operation not permitted"), o que não muda as métricas.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -38,7 +44,9 @@ metadata:
   name: vigia-coletor-apm
 rules:
   # o Beyla: os pods, os serviços e os nós, para pôr nas métricas o namespace, a carga e o
-  # nó de cada processo (k8s_namespace_name, k8s_deployment_name, ...).
+  # nó de cada processo (k8s_namespace_name, k8s_deployment_name, ...). O coletor: os pods e os
+  # serviços, para resolver o destino de uma chamada até a carga que atende (a cada 2 minutos),
+  # e os contêineres do serviço de um perfil.
   - apiGroups: [""]
     resources: ["pods", "services", "nodes"]
     verbs: ["get", "list", "watch"]
@@ -109,9 +117,14 @@ data:
         profiles:
           receivers: [profiling]
           exporters: [otlphttp/vigia]
-  # O Beyla. A descoberta é por namespace (a mesma lista de apm.namespaces); as rotas que a
+  # O Beyla 3. A descoberta é por namespace (a mesma lista de apm.namespaces); as rotas que a
   # aplicação não diz são generalizadas pela heurística (o que tem número vira `*`), e o
   # coletor generaliza de novo antes de mandar. A seção `routes` só se diz neste arquivo.
+  #
+  # `name_resolver` só pelo DNS que o processo consultou (`rdns`), sem o `k8s`: com ele, o Beyla
+  # troca o IP de destino pelo `service_name` do pod de destino, que é o mesmo para todos os pods
+  # de uma aplicação (o rótulo dela), e o coletor não saberia qual carga foi chamada. Sem ele, o
+  # destino fica como o processo o chamou (o nome do Service) ou como o IP, e o coletor resolve.
   beyla.yaml: |
     discovery:
       instrument:
@@ -121,14 +134,16 @@ data:
         - k8s_namespace: vigia
     routes:
       unmatched: heuristic
+    name_resolver:
+      sources: [rdns]
     attributes:
       kubernetes:
         enable: true
-    prometheus_export:
-      port: 9400
+    metrics:
       features:
         - application
-        - application_service_graph
+    prometheus_export:
+      port: 9400
 ---
 # A porta das métricas do Beyla abre em todas as interfaces do pod (ele não sabe escutar só em
 # 127.0.0.1): nada de fora entra no pod. O coletor a lê por dentro, pelo loopback.
@@ -200,19 +215,26 @@ spec:
         # bpf() sem SYS_ADMIN); o Beyla só mostra perfis próprios, pelo Security Profiles
         # Operator. O coletor, que não precisa de nada disso, fica com o RuntimeDefault.
         - name: beyla
-          # Beyla 2.8.5 (o ramo 2.x). Troque com cuidado: os nomes das métricas mudam entre as
-          # versões grandes, e o coletor lê os do 2.x.
-          image: grafana/beyla:2.8.5
+          # Beyla 3.46.0. O 2.8.5 não carrega num kernel 7.0 (o verificador recusa os programas
+          # dele: "invalid read from stack R1 off=0 size=4"). O coletor lê os nomes do 3.x e os
+          # do 2.x; troque de versão grande com cuidado.
+          image: grafana/beyla:3.46.0
           terminationMessagePolicy: FallbackToLogsOnError
           env:
             - name: BEYLA_CONFIG_PATH
               value: /etc/beyla/beyla.yaml
             - name: BEYLA_PROMETHEUS_PORT
               value: "9400"
-            - name: BEYLA_PROMETHEUS_FEATURES
-              value: application,application_service_graph
+            # No 3.x as métricas se escolhem em `metrics.features` (o `prometheus_export.features`
+            # ficou para trás).
+            - name: BEYLA_METRICS_FEATURES
+              value: application
             - name: BEYLA_KUBE_METADATA_ENABLE
               value: "true"
+            # O nome do cluster em k8s_cluster_name: o Beyla não o acha sozinho fora das nuvens.
+            # O mesmo de apm.cluster.
+            - name: OTEL_EBPF_KUBE_CLUSTER_NAME
+              value: prd
           securityContext:
             runAsUser: 0
             readOnlyRootFilesystem: true
@@ -226,13 +248,15 @@ spec:
                 - NET_RAW             # os filtros de socket que leem o HTTP
                 - DAC_READ_SEARCH     # abrir os executáveis (ELF) dos processos
                 - CHECKPOINT_RESTORE  # idem, por /proc/<pid>/map_files
+          # Num nó com umas 50 cargas instrumentadas, o Beyla 3 fica em ~550 Mi; com 512 Mi de
+          # limite ele é morto (OOMKilled) ao subir.
           resources:
             requests:
               cpu: 50m
-              memory: 128Mi
+              memory: 512Mi
             limits:
               cpu: 500m
-              memory: 512Mi
+              memory: 1536Mi
           volumeMounts:
             - name: beyla-config
               mountPath: /etc/beyla
@@ -255,17 +279,29 @@ spec:
             privileged: false
             capabilities:
               drop: ["ALL"]
-              add: ["BPF", "PERFMON", "SYS_PTRACE", "NET_RAW", "DAC_READ_SEARCH", "CHECKPOINT_RESTORE"]
+              add:
+                - BPF
+                - PERFMON
+                - SYS_PTRACE
+                - NET_RAW
+                - DAC_READ_SEARCH
+                - CHECKPOINT_RESTORE
+                - SYSLOG              # ler /proc/kallsyms com os endereços (kptr_restrict = 1)
+                - SYS_RESOURCE        # subir o RLIMIT_MEMLOCK dos mapas eBPF
           resources:
             requests:
               cpu: 50m
-              memory: 128Mi
+              memory: 256Mi
             limits:
               cpu: 500m
               memory: 512Mi
           volumeMounts:
             - name: profiler-config
               mountPath: /etc/vigia-profiler
+              readOnly: true
+            # Sem ele: "neither debugfs nor tracefs are mounted" (os tracepoints do kernel).
+            - name: tracefs
+              mountPath: /sys/kernel/tracing
               readOnly: true
       volumes:
         - name: profiler-config
@@ -295,6 +331,9 @@ spec:
         - name: cgroup
           hostPath:
             path: /sys/fs/cgroup
+        - name: tracefs
+          hostPath:
+            path: /sys/kernel/tracing
         # A fila em disco; troque por um volume persistente para não perder o que estava na
         # fila quando o pod é recriado.
         - name: state

@@ -223,7 +223,8 @@ objeto para a fonte `observacao`, com `resource_id` `k8s:<cluster>:...`:
   os limites de CPU e memória, `memory_used_percent_of_limit`, `age_seconds`. Um pod que
   terminou bem há mais de uma hora não é mais dito.
 - `k8s.workload`: cada Deployment, StatefulSet e DaemonSet, com `desired`, `ready`,
-  `available`, `updated`, `unavailable` e `paused`.
+  `available`, `updated`, `unavailable`, `paused` e `images` (as imagens dos contêineres do
+  modelo do pod, sem repetir: o vigia marca a troca de uma delas como implantação).
 - `k8s.event`: os avisos (`Warning`) novos desde o ciclo anterior, com `involved`, `reason`,
   `message` (até 500 caracteres) e `count`.
 
@@ -300,12 +301,19 @@ diferença entre duas leituras e manda, por janela, dois fatos para a fonte `obs
 - `apm.edge`, um por ligação, com `resource_id` `apm-edge:<cluster>:<de>-><para>`: `from`
   (`service`, `namespace`, `application`), `to` (`service`, `namespace` e `application` quando
   se sabem, `kind`: `service`, `database`, `queue` ou `external`) e as mesmas somas. As
-  ligações entre serviços vêm do grafo de serviços do Beyla, do lado de quem atende; as
-  chamadas a banco (`db_client_*`), a fila (`messaging_*`) e a HTTP ou gRPC fora do cluster, do
-  lado de quem chama. Uma chamada HTTP de um serviço a outro do cluster não é contada duas vezes.
+  ligações vêm das chamadas de cliente (HTTP, gRPC, `db_client_*`, `messaging_*`), do lado de
+  quem chama: o destino que o Beyla põe em `server_address` (o nome do Service como o processo
+  o chamou, `frete`, `frete.loja` ou `frete.loja.svc.cluster.local`; o ClusterIP; o IP do pod;
+  o nome da carga) é resolvido pela API do cluster até a carga que atende (o Service pelo
+  seletor; com cargas demais atrás dele, pela porta chamada). `localhost` é o próprio pod: um
+  banco ou fila ali vira o sistema dele (`redis`), e HTTP para si mesmo não é ligação. O que não
+  se resolve e é de fora do cluster sai `external`; banco e fila, pelo nome que vieram. O grafo
+  de serviços do Beyla 2.x (`traces_service_graph_*`, do lado de quem atende) entra só onde as
+  chamadas de cliente não deram a ligação: a mesma chamada não é contada duas vezes.
 
 O serviço é a carga do Kubernetes (o Deployment, o StatefulSet, o DaemonSet ou o dono do pod),
-senão o `service_name` do Beyla. A aplicação é o rótulo `app.kubernetes.io/part-of` do pod
+senão o `service_name` do Beyla (que no Beyla 3 é muitas vezes o mesmo para todos os pods de
+uma aplicação). A aplicação é o rótulo `app.kubernetes.io/part-of` do pod
 (que o Beyla põe em `service_namespace`; quando não põe, o coletor o lê da carga pela API do
 cluster e guarda por 10 minutos), senão o namespace. Erro é status HTTP 500 ou mais, gRPC com
 erro do servidor (UNKNOWN, DEADLINE_EXCEEDED, UNIMPLEMENTED, INTERNAL, UNAVAILABLE, DATA_LOSS),
@@ -349,7 +357,10 @@ processos do nó, em OTLP/HTTP com JSON, só para o coletor (`apm.profiles_liste
 pods do serviço, junta as pilhas deles pelos segundos pedidos (de 5 a 300) numa árvore e manda
 o fato `apm.profile`: `request_id`, `cluster`, `namespace`, `service`, `at`, `seconds`,
 `samples`, `state` e `flame` (`{name, value, children}`, no máximo 2 000 quadros; os de menos
-amostras viram "outros"). Só nomes de função (ou, sem símbolo, o nome do arquivo); nunca
+amostras viram "outros"; uma pilha com mais de 100 quadros fica com os 99 mais perto da folha,
+abaixo de um quadro "[mais fundo]"). As pilhas casam com o serviço pelo `container.id` que o
+perfilador põe no recurso (o 0.166 o põe pelo índice no dicionário, `keyStrindex` e
+`stringValueStrindex`). Só nomes de função (ou, sem símbolo, o nome do arquivo); nunca
 argumentos ou variáveis. `state` é `done`; `unsupported` quando o perfilador não mandou nada
 durante o perfil (o kernel sem eBPF, sem as capacidades, o contêiner dele parado);
 `elsewhere` ("não roda neste nó") quando o serviço não tem contêiner no nó deste coletor, e o
@@ -359,25 +370,33 @@ cluster, malformado, ou os pods não puderam ser lidos. Um serviço que não uso
 
 **Instalar no Kubernetes.** [`packaging/kubernetes/vigia-coletor-apm.yaml`](packaging/kubernetes/vigia-coletor-apm.yaml)
 põe um pod por nó (DaemonSet) com três contêineres: o coletor, só com `apm.*`; o Beyla
-(`grafana/beyla:2.8.5`), com a descoberta pelos mesmos namespaces, as rotas pela heurística e
-as métricas `application` e `application_service_graph` na porta 9400; e o perfilador
+(`grafana/beyla:3.46.0`; o 2.8.5 não carrega num kernel 7.0), com a descoberta pelos mesmos
+namespaces, as rotas pela heurística, as métricas `application` (`metrics.features`, no 3.x) na
+porta 9400, o nome do cluster em `OTEL_EBPF_KUBE_CLUSTER_NAME` e a resolução de nomes só pelo
+DNS (`name_resolver.sources: [rdns]`: com a fonte `k8s`, o Beyla troca o IP de destino pelo
+`service_name`, que não diz a carga); e o perfilador
 (`otel/opentelemetry-collector-ebpf-profiler:0.166.0`). Vai ao lado de `vigia-coletor.yaml`,
-não no lugar dele.
+não no lugar dele. Memória: o Beyla 3 fica em ~550 Mi num nó com umas 50 cargas (limite de
+1 536 Mi; com 512 Mi é morto ao subir); o perfilador, em ~280 Mi.
 
 | Contêiner | Permissões | Para |
 |---|---|---|
 | coletor | nenhuma capacidade, usuário 65532, raiz só de leitura | ler `127.0.0.1:9400` e mandar ao vigia |
 | beyla | root sem `privileged`; só `BPF`, `PERFMON`, `SYS_PTRACE`, `NET_RAW`, `DAC_READ_SEARCH`, `CHECKPOINT_RESTORE`; `hostPID` no pod; `/sys/fs/cgroup` do nó, só leitura | carregar os programas eBPF, ver os processos do nó e ler os executáveis deles |
-| profiler | as mesmas do beyla | amostrar as pilhas dos processos do nó |
+| profiler | as mesmas do beyla, mais `SYSLOG` (os endereços de `/proc/kallsyms`) e `SYS_RESOURCE` (o limite de memória travada dos mapas eBPF); `/sys/kernel/tracing` do nó, só leitura | amostrar as pilhas dos processos do nó |
 
-O projeto do perfilador diz que ele pede também `SYS_ADMIN`, que aqui não se dá: se ele não
-subir só com estas, o log do contêiner `profiler` diz, e os perfis saem `unsupported`; as
+Nenhum dos dois ganha `SYS_ADMIN`. Testado num Ubuntu com kernel 7.0 e
+`kernel.perf_event_paranoid = 4`: o Beyla mede e o perfilador amostra. Sem `SYS_ADMIN` o Beyla
+só não propaga o contexto entre chamadas Go nem lê os sockets já abertos de outro namespace de
+rede ("join target netns: operation not permitted" no log), o que não muda as métricas. Se o
+perfilador não subir, o log do contêiner `profiler` diz, e os perfis saem `unsupported`; as
 métricas seguem.
 
 O papel (`ClusterRole`) é de só leitura: `pods`, `services` e `nodes`, e os `replicasets`,
 para o Beyla pôr o namespace, a carga e o nó nas métricas; `deployments`, `statefulsets` e
-`daemonsets`, para o coletor ler o `app.kubernetes.io/part-of` que faltar; `pods`, também para
-o coletor achar os contêineres do serviço de um perfil. O Beyla não sabe
+`daemonsets`, para o coletor ler o `app.kubernetes.io/part-of` que faltar; `pods` e `services`,
+também para o coletor resolver o destino das chamadas (relidos a cada 2 minutos) e achar os
+contêineres do serviço de um perfil. O Beyla não sabe
 escutar só no loopback: a porta 9400 abre no pod, e uma `NetworkPolicy` fecha a entrada nele.
 
 ## Ler a ferramenta que o cliente já tem
