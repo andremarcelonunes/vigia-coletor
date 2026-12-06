@@ -298,7 +298,14 @@ jobs:
               docker buildx build --platform linux/$arch --load -t vigia-coletor:sbom-$arch imagem
               source="docker:vigia-coletor:sbom-$arch"
             fi
-            syft scan "$source" --platform linux/$arch -o cyclonedx-json@1.5=sbom/vigia-coletor-image-$arch.cdx.json
+            syft scan "$source" --platform linux/$arch -o cyclonedx-json@1.5=syft-$arch.cdx.json
+            # A imagem é só o binário estático, e o syft não lê as dependências de Rust dentro
+            # dele: a lista dela é a do programa (cargo-cyclonedx), com o que o syft achar a mais.
+            case $arch in amd64) bin=x86_64 ;; *) bin=$arch ;; esac
+            jq --slurpfile s syft-$arch.cdx.json --arg tag "$tag" \
+              '.metadata.component.name = "vigia-coletor (imagem de contêiner)" | .metadata.component.version = $tag | .components += ($s[0].components // [])' \
+              baixados/vigia-coletor-linux-$bin/vigia-coletor-linux-$bin.cdx.json > sbom/vigia-coletor-image-$arch.cdx.json
+            test "$(jq '.components | length' sbom/vigia-coletor-image-$arch.cdx.json)" -gt 0
             for ref in $(grep -oE 'image: (grafana/beyla|otel/opentelemetry-collector-ebpf-profiler):[0-9.]+' packaging/kubernetes/apm/base/vigia-coletor-apm.yaml | cut -d' ' -f2 | sort -u); do
               nome=$(echo "$ref" | sed -e 's|.*/||' -e 's|:|-|')
               syft scan "registry:$ref" --platform linux/$arch -o cyclonedx-json@1.5=sbom/$nome-$arch.cdx.json
