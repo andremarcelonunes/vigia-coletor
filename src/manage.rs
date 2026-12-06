@@ -136,7 +136,12 @@ pub fn effective(local: &str, told: &str) -> String {
     for line in local.lines() {
         if let Some(key) = setting(line) {
             // Os nomes das traps, o certificado e o token do Kubernetes são arquivos da máquina: ficam, se de longe não veio outro.
-            if of_the_machine(key) || (matches!(key, "snmp.names_file" | "snmp.mibs_dir" | "tls.cert_file" | "tls.key_file" | "tls.client_ca_file" | "kubernetes.token_file" | "kubernetes.ca_file") && !said.contains(&key)) {
+            // E os segredos de uma ferramenta lida pela API (`pull.1.token_file`), quando de longe
+            // veio essa mesma ferramenta, e não o arquivo: o segredo fica na máquina.
+            let pull_secret = key.strip_prefix("pull.").and_then(|r| r.split_once('.'))
+                .filter(|(_, field)| field.ends_with("_file"))
+                .is_some_and(|(n, _)| said.iter().any(|s| s.strip_prefix("pull.").and_then(|r| r.split_once('.')).is_some_and(|(m, _)| m == n)));
+            if of_the_machine(key) || ((pull_secret || matches!(key, "snmp.names_file" | "snmp.mibs_dir" | "tls.cert_file" | "tls.key_file" | "tls.client_ca_file" | "kubernetes.token_file" | "kubernetes.ca_file")) && !said.contains(&key)) {
                 out.push_str(line.trim());
                 out.push('\n');
             }
@@ -511,6 +516,20 @@ mod tests {
         assert_eq!(refusal("kubernetes.every = 60\nkubernetes.api = https://k8s:6443\nkubernetes.namespaces = shop\nkubernetes.logs.1.namespace = shop\nkubernetes.logs.1.selector = app=web", &remote(false, false)), None);
         let local = "vigia = https://v\ndir = /q\ncollector.key = k\nkubernetes.token_file = /t\n";
         assert_eq!(effective(local, "kubernetes.every = 60\n"), "vigia = https://v\ndir = /q\ncollector.key = k\nkubernetes.token_file = /t\nkubernetes.every = 60\n");
+    }
+
+    #[test]
+    fn a_tool_is_read_from_afar_but_its_secret_files_stay_on_the_machine() {
+        // de longe, a ferramenta inteira, com o token na linha
+        assert_eq!(refusal("pull.1.tool = zabbix\npull.1.url = https://zbx/zabbix\npull.1.token = t\npull.1.metrics_every = 0", &remote(false, false)), None);
+        // os arquivos não: são da máquina
+        for key in ["pull.1.token_file", "pull.1.passhash_file", "pull.1.api_key_file", "pull.1.app_key_file", "pull.1.ca_file", "pull.1.key_file"] {
+            assert!(refusal(&format!("pull.1.tool = prtg\n{key} = /etc/x"), &remote(false, false)).unwrap().contains("collector.allow = file"), "{key}");
+        }
+        // o arquivo do segredo dito na máquina vale quando de longe vem a mesma ferramenta
+        let local = "vigia = https://v\ndir = /q\ncollector.key = k\npull.1.token_file = /t\npull.2.token_file = /u\n";
+        assert_eq!(effective(local, "pull.1.tool = zabbix\npull.1.url = https://zbx\n"),
+                   "vigia = https://v\ndir = /q\ncollector.key = k\npull.1.token_file = /t\npull.1.tool = zabbix\npull.1.url = https://zbx\n");
     }
 
     #[test]

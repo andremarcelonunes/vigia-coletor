@@ -852,6 +852,34 @@ pub fn start(config: &Config, sink: Arc<dyn Sink>, log: Arc<dyn Fn(&str) + Send 
         }
     }
 
+    // As ferramentas que o cliente já tem, lidas pela API: os alertas vão à fonte da
+    // ferramenta, tal como o webhook dela os mandaria; os fatos, à de observação. Cada uma com
+    // a sua fila, e um fio que lê a ferramenta no ritmo de cada ciclo.
+    for pull in config.pulls.clone() {
+        let alerts = Arc::new(Mutex::new(Spool::open(&config.dir.join(&pull.name), config.queue_bytes)?));
+        let facts = Arc::new(Mutex::new(Spool::open(&config.dir.join(format!("{}-facts", pull.name)), config.queue_bytes)?));
+        for (spool, input) in [(&alerts, pull.alerts.clone()), (&facts, pull.facts.clone())] {
+            running.spools.push(spool.clone());
+            let (spool, sink, shared) = (spool.clone(), sink.clone(), shared.clone());
+            running.threads.push(named("pull-out").spawn(move || deliver(input, spool, sink, shared))?);
+        }
+        std::fs::create_dir_all(&config.dir)?;
+        let (worker, name) = (shared.clone(), pull.name.clone());
+        let mut puller = crate::pull::Puller::new(pull, &config.dir, shared.log.clone());
+        running.threads.push(named("pull").spawn(move || {
+            while !worker.stop.load(Ordering::Relaxed) {
+                puller.tick(&worker.stop, &mut |out| {
+                    worker.stats.received.fetch_add(1, Ordering::Relaxed);
+                    match out {
+                        crate::pull::Out::Alert(body) => keep(&alerts, &worker, &body),
+                        crate::pull::Out::Fact(fact) => keep(&facts, &worker, &event::exec(&worker.name, &name, &fact, "", "info", SystemTime::now())),
+                    }
+                });
+                thread::sleep(TICK);
+            }
+        })?);
+    }
+
     // O sinal de vida não passa pela fila: um sinal de vida de ontem não diz nada de hoje.
     if let Some(input) = &config.heartbeat {
         let (input, sink, shared, every, spools) = (input.clone(), sink.clone(), shared.clone(), Duration::from_secs(config.heartbeat_secs), running.spools.clone());

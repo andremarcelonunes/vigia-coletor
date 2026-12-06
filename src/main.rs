@@ -69,6 +69,9 @@ fn listening(manager: &manage::Manager) {
     for poll in &manager.config().snmp_polls {
         log(&format!("asking {} by SNMP every {} s", poll.destination, poll.every));
     }
+    for pull in &manager.config().pulls {
+        log(&format!("reading {} at {} by its API every {} s", pull.tool.name(), pull.url, pull.state_every));
+    }
     for poll in &manager.config().printer_polls {
         log(&format!("asking the printer {} by SNMP every {} s", poll.destination, poll.every));
     }

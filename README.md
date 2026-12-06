@@ -284,6 +284,60 @@ O que cada permissão do papel é para (o `watch` não é usado hoje: o coletor 
 A fila fica num `emptyDir`: some com o pod. Para não perder o que está na fila quando o pod é
 recriado, troque-o por um volume persistente.
 
+## Ler a ferramenta que o cliente já tem
+
+Quando o cliente já tem um Zabbix, um PRTG, um Prometheus ou um Datadog, o coletor o lê pela
+API, com uma conta que só lê: nada é instalado nem mudado na ferramenta, nem um webhook. É
+nativo (sem Python nem script), e roda também no Windows de uma filial. Três ciclos:
+
+- **Os problemas** (`pull.N.state_every`, 60 s): o conjunto dos abertos fica em
+  `<dir>/pull-N.state.json`, e só o que muda sai: um problema novo vira um alerta, um que
+  sumiu vira uma recuperação, um que mudou de severidade sai de novo. O corpo é o que o
+  webhook da ferramenta mandaria, e vai para a fonte da biblioteca dela (`zabbix`, `prtg`,
+  `alertmanager`, `datadog`), que lhe dá forma. A primeira vez, sem estado guardado, saem os
+  abertos como alertas (o vigia descarta os repetidos), nunca recuperações. Uma leitura que
+  falha não diz que os problemas sumiram: nada sai, e o estado fica.
+- **As medidas** (`pull.N.metrics_every`, 300 s; 0 desliga): um fato `metric.sample` por host
+  e medida, na fonte `observacao`, com `resource_id` `<ferramenta>:<host>` e `tool`, `host`,
+  `metric`, `value`, `unit`. Só as essenciais, com o nome normalizado: `cpu_percent`,
+  `memory_used_percent`, `disk_used_percent` (com `mount`), `ping_ok`, `ping_ms`, `if_up`,
+  `if_in_bps` e `if_out_bps` (com `interface`); e `agent_ok` (o `agent.ping` do Zabbix) e
+  `target_up` (o `up` do Prometheus).
+- **O inventário** (`pull.N.inventory_every`, 3600 s; 0 desliga): o fato `tool.inventory`,
+  com os hosts que a ferramenta vê (`host`, `ip`, `groups`, `tags`, os modelos, os tipos de
+  sensor, os jobs ou as aplicações, e `status`), em pedaços de 200 hosts (`part`, `parts`).
+
+Cada pedido tem 15 s de prazo, e cada ciclo também tem o seu; as listas grandes vêm em
+páginas. Uma ferramenta fora do ar, ou uma permissão que falta, é dita uma vez no log por
+motivo, e o coletor segue com o resto.
+
+```
+pull.1.tool            = zabbix                 # zabbix, prtg, prometheus ou datadog
+pull.1.url             = https://zabbix.cliente.com/zabbix
+pull.1.token_file      = /etc/vigia-coletor/zabbix-token   # ou pull.1.token
+pull.1.ca_file         = /etc/vigia-coletor/cliente-ca.pem # a autoridade da casa, se há
+pull.1.state_every     = 60
+pull.1.metrics_every   = 300                    # 0 desliga
+pull.1.inventory_every = 3600                   # 0 desliga
+pull.1.source          = zabbix                 # por omissão, a fonte da ferramenta
+pull.1.facts_source    = observacao
+```
+
+Tudo se diz também de longe, pela tela do vigia, menos os `*_file` (os segredos e as
+autoridades ficam na máquina; ditos no arquivo dela, valem para a ferramenta de mesmo número
+que vier de longe).
+
+| Ferramenta | O que se lê | A conta |
+|---|---|---|
+| Zabbix (5.0 em diante) | `problem.get` e `event.get` (os problemas e o host de cada um), `host.get` (os hosts sem resposta, `available`/`active_available`/interface = 2, viram o problema "host sem resposta"; e o inventário), `item.get` com as chaves `system.cpu.util`, `vm.memory.utilization`, `vfs.fs.size[*,pused]`, `icmpping`, `icmppingsec`, `net.if.in/out`, `net.if.status`, `agent.ping`, de 100 em 100 hosts | Um usuário do tipo *User* num grupo com permissão de **leitura** nos grupos de hosts a ver, e um **token de API** dele (`pull.N.token`). O token vai no cabeçalho `Authorization: Bearer` (6.4 em diante); um Zabbix mais velho o recebe no corpo (`auth`), o que o coletor percebe sozinho. |
+| PRTG | `/api/table.json?content=sensors` com `filter_status` 5, 4, 10, 13 e 14 (fora do ar, aviso, incomum, fora do ar reconhecido, parcial); os sensores de ping, CPU, memória, disco e tráfego, e os canais destes três últimos (até 300 sensores por ciclo); `content=devices` para o inventário | Um usuário **read-only** com acesso de leitura aos grupos, e o **API token** dele (`pull.N.token`, vai como `apitoken`), ou `pull.N.user` e `pull.N.passhash` (ou `passhash_file`) nas versões sem token. |
+| Prometheus | `/api/v1/alerts` (os que estão `firing`), `/api/v1/rules?type=alert` e, sem regra de alerta nenhuma, `up == 0` como o alerta "alvo fora do ar"; consultas instantâneas do node_exporter (CPU, memória, sistema de arquivos, rede, `up`); `/api/v1/targets` para o inventário | Nenhuma: a API só lê. `pull.N.token` é um bearer opcional, para um proxy com autenticação na frente. |
+| Datadog | `/api/v1/monitor?group_states=alert,warn,no data` (os monitores em Alert, Warn ou No Data, um alerta por grupo); `/api/v1/query`, uma consulta por medida (`system.cpu.user`+`system.cpu.system`, `system.mem.pct_usable`, `system.disk.in_use`, por host), dos últimos 10 minutos; `/api/v1/hosts` para o inventário | A **API key** (`pull.N.api_key`) e uma **application key** com os escopos `monitors_read`, `metrics_read` e `hosts_read` (`pull.N.app_key`); `pull.N.site` é o do Datadog (`datadoghq.com` por omissão; `datadoghq.eu`, `us3.datadoghq.com`...). As medidas, no máximo a cada 5 minutos: o Datadog limita as consultas por hora. |
+
+Sem as ferramentas de verdade, foi conferido contra servidores de mentira que respondem como
+a documentação de cada API diz; os valores do PRTG lidos pelos canais (a memória e o disco em
+porcentagem livre, o tráfego pelo valor mostrado) são os pontos a conferir num PRTG real.
+
 ## Instalar
 
 - **Linux:** os pacotes `.deb` e `.rpm` de cada versão instalam o programa, a unidade do systemd (com usuário próprio e só a permissão de abrir portas baixas), os conectores e um arquivo de configuração de exemplo. A rotina de build instala o `.deb`, sobe o serviço e manda uma mensagem por ele a cada versão.

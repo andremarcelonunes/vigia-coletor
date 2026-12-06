@@ -92,6 +92,75 @@ pub struct Config {
     /// Um cluster Kubernetes visto de dentro (`kubernetes.*`): os nós, os pods, as cargas e os
     /// avisos, e as linhas de log dos pods pedidos.
     pub kubernetes: Option<Kubernetes>,
+    /// As ferramentas de monitoramento que o cliente já tem, lidas pela API delas (`pull.N.*`).
+    pub pulls: Vec<Pull>,
+}
+
+/// Qual ferramenta se lê.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tool {
+    Zabbix,
+    Prtg,
+    Prometheus,
+    Datadog,
+}
+
+impl Tool {
+    /// O nome na configuração, nos fatos e no `resource_id`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Tool::Zabbix => "zabbix",
+            Tool::Prtg => "prtg",
+            Tool::Prometheus => "prometheus",
+            Tool::Datadog => "datadog",
+        }
+    }
+
+    /// A fonte da biblioteca do vigia que dá forma ao que o webhook da ferramenta manda.
+    pub fn source(self) -> &'static str {
+        match self {
+            Tool::Prometheus => "alertmanager",
+            other => other.name(),
+        }
+    }
+}
+
+/// Uma ferramenta de monitoramento do cliente, lida pela API com uma conta de só leitura:
+/// `pull.1.tool`, `.url`, as credenciais, os ritmos e para onde vai o que se lê.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Pull {
+    /// O nome na fila e no arquivo de estado: `pull-1`.
+    pub name: String,
+    pub tool: Tool,
+    /// O endereço da ferramenta (no Datadog, `https://api.<site>` quando não dito).
+    pub url: String,
+    /// O token da API (Zabbix, PRTG `apitoken`, o bearer do Prometheus).
+    pub token: Option<String>,
+    /// O PRTG sem token: usuário e passhash.
+    pub user: Option<String>,
+    pub passhash: Option<String>,
+    /// O Datadog: as duas chaves.
+    pub api_key: Option<String>,
+    pub app_key: Option<String>,
+    /// As autoridades que assinam o certificado da ferramenta, em PEM.
+    pub ca_pem: Option<String>,
+    /// De quantos em quantos segundos: os problemas abertos, as medidas (0 desliga) e o
+    /// inventário (0 desliga).
+    pub state_every: u64,
+    pub metrics_every: u64,
+    pub inventory_every: u64,
+    /// Para onde vão os alertas (a fonte da ferramenta) e os fatos (`observacao`).
+    pub alerts: Input,
+    pub facts: Input,
+}
+
+impl std::fmt::Debug for Pull {
+    // As credenciais não aparecem num Debug: vão para o log quando algo dá errado.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Pull").field("name", &self.name).field("tool", &self.tool).field("url", &self.url)
+            .field("state_every", &self.state_every).field("metrics_every", &self.metrics_every)
+            .field("inventory_every", &self.inventory_every).finish_non_exhaustive()
+    }
 }
 
 /// O cluster Kubernetes que o coletor observa, e como chega à API dele.
@@ -212,6 +281,7 @@ impl Config {
             remote: None,
             update_key: None,
             kubernetes: None,
+            pulls: Vec::new(),
         }
     }
 }
@@ -391,7 +461,11 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
         let printer = key.strip_prefix("printer_poll.").and_then(|r| r.split_once('.')).is_some_and(|(n, f)| n.parse::<u32>().is_ok() && matches!(f, "target" | "community" | "every" | "source" | "key" | "key_file"));
         // E as linhas de log de pods: kubernetes.logs.1.namespace, .selector, .container, .match, .exclude, .severity, .source, .key, .key_file.
         let pod_logs = key.strip_prefix("kubernetes.logs.").and_then(|r| r.split_once('.')).is_some_and(|(n, f)| n.parse::<u32>().is_ok() && matches!(f, "namespace" | "selector" | "container" | "match" | "exclude" | "severity" | "source" | "key" | "key_file"));
-        if !KNOWN.contains(&key) && !numbered && !user && !exec && !poll && !printer && !pod_logs {
+        // E as ferramentas lidas pela API: pull.1.tool, .url, .token, .token_file, ...
+        let pull = key.strip_prefix("pull.").and_then(|r| r.split_once('.')).is_some_and(|(n, f)| n.parse::<u32>().is_ok() && matches!(f,
+            "tool" | "url" | "token" | "token_file" | "user" | "passhash" | "passhash_file" | "api_key" | "api_key_file" | "app_key" | "app_key_file" | "site"
+            | "ca_file" | "state_every" | "metrics_every" | "inventory_every" | "source" | "facts_source" | "key" | "key_file"));
+        if !KNOWN.contains(&key) && !numbered && !user && !exec && !poll && !printer && !pod_logs && !pull {
             return Err(Invalid(format!("line {}: `{key}` is not a setting of the collector", n + 1)));
         }
         if seen.insert(key.to_string(), value.to_string()).is_some() {
@@ -831,7 +905,86 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
             Some(Kubernetes { every, api, token_file, ca_file, namespaces, cluster, input, logs })
         }
     } else { None };
-    if syslog.is_none() && snmp.is_none() && email.is_none() && file.is_none() && execs.is_empty() && kubernetes.is_none()
+    // As ferramentas do cliente, lidas pela API: o que muda nos problemas vira alerta na fonte
+    // da ferramenta; as medidas e o inventário viram fatos.
+    let mut pulls = Vec::new();
+    let mut numbers: Vec<u32> = seen.keys().filter_map(|k| k.strip_prefix("pull.")?.split_once('.')?.0.parse().ok()).collect();
+    numbers.sort_unstable();
+    numbers.dedup();
+    for n in numbers {
+        let prefix = format!("pull.{n}");
+        let tool = match need(&format!("{prefix}.tool"))?.as_str() {
+            "zabbix" => Tool::Zabbix,
+            "prtg" => Tool::Prtg,
+            "prometheus" => Tool::Prometheus,
+            "datadog" => Tool::Datadog,
+            other => return Err(Invalid(format!("`{prefix}.tool`: {other:?} is not zabbix, prtg, prometheus or datadog"))),
+        };
+        // Um segredo dito na linha ou num arquivo da máquina, nunca os dois.
+        let secret = |field: &str| -> Result<Option<String>, Invalid> {
+            match (get(&format!("{prefix}.{field}")), get(&format!("{prefix}.{field}_file"))) {
+                (Some(_), Some(_)) => Err(Invalid(format!("`{prefix}.{field}` and `{prefix}.{field}_file`: give one of them"))),
+                (Some(v), None) => Ok(Some(v)),
+                (None, Some(path)) => read(&path).map(|v| v.trim().to_string()).filter(|v| !v.is_empty()).map(Some)
+                    .ok_or_else(|| Invalid(format!("`{prefix}.{field}_file`: {path} could not be read, or is empty"))),
+                (None, None) => Ok(None),
+            }
+        };
+        let (token, passhash, api_key, app_key) = (secret("token")?, secret("passhash")?, secret("api_key")?, secret("app_key")?);
+        let user = get(&format!("{prefix}.user"));
+        if [&token, &passhash, &api_key, &app_key, &user].iter().any(|v| v.as_deref().is_some_and(|v| v.chars().any(char::is_control))) {
+            return Err(Invalid(format!("`{prefix}`: a credential has a control character")));
+        }
+        let site = get(&format!("{prefix}.site")).unwrap_or_else(|| "datadoghq.com".into());
+        if !site.chars().all(|c| c.is_ascii_alphanumeric() || "-.".contains(c)) || site.is_empty() {
+            return Err(Invalid(format!("`{prefix}.site`: {site:?} is not a Datadog site like datadoghq.com or datadoghq.eu")));
+        }
+        let url = match (get(&format!("{prefix}.url")), tool) {
+            (Some(url), _) => url,
+            (None, Tool::Datadog) => format!("https://api.{site}"),
+            (None, _) => return Err(Invalid(format!("`{prefix}.url` is required: the address of the {} server", tool.name()))),
+        };
+        let url = url.trim_end_matches('/').to_string();
+        if !(url.starts_with("https://") || url.starts_with("http://")) || url.contains(char::is_whitespace) {
+            return Err(Invalid(format!("`{prefix}.url`: {url:?} is an address starting with https://")));
+        }
+        match tool {
+            Tool::Zabbix if token.is_none() => return Err(Invalid(format!("`{prefix}.token` is required: an API token of a Zabbix user that only reads (or `{prefix}.token_file`)"))),
+            Tool::Prtg if token.is_none() && (user.is_none() || passhash.is_none()) =>
+                return Err(Invalid(format!("`{prefix}.token` is required: the API token of a PRTG user that only reads (or `{prefix}.user` and `{prefix}.passhash`)"))),
+            Tool::Datadog if api_key.is_none() || app_key.is_none() =>
+                return Err(Invalid(format!("`{prefix}.api_key` and `{prefix}.app_key` are required: the API key and an application key with read scopes"))),
+            _ => {}
+        }
+        let ca_pem = match get(&format!("{prefix}.ca_file")) {
+            Some(path) => {
+                let pem = read(&path).ok_or_else(|| Invalid(format!("`{prefix}.ca_file`: {path} could not be read")))?;
+                crate::sink::certificates(&pem).map_err(|e| Invalid(format!("`{prefix}.ca_file`: {e}")))?;
+                Some(pem)
+            }
+            None => None,
+        };
+        let state_every = number(&format!("{prefix}.state_every"), 60, 15, 3600)?;
+        // O Datadog conta os pedidos de medidas por hora: menos de 5 minutos não se pede.
+        let least = if tool == Tool::Datadog { 300 } else { 60 };
+        let metrics_every = number(&format!("{prefix}.metrics_every"), 300, 0, 86_400)?;
+        if metrics_every != 0 && metrics_every < least {
+            return Err(Invalid(format!("`{prefix}.metrics_every`: {metrics_every} is not 0 (off) or a number between {least} and 86400")));
+        }
+        let inventory_every = number(&format!("{prefix}.inventory_every"), 3600, 0, 86_400)?;
+        if inventory_every != 0 && inventory_every < 300 {
+            return Err(Invalid(format!("`{prefix}.inventory_every`: {inventory_every} is not 0 (off) or a number between 300 and 86400")));
+        }
+        let key = key_of(&prefix)?.ok_or_else(|| Invalid(format!("`{prefix}.key` is required: the key of the sources in vigia")))?;
+        let facts_source = get(&format!("{prefix}.facts_source")).unwrap_or_else(|| "observacao".into());
+        if facts_source.contains('/') || facts_source.contains(' ') || facts_source.contains('?') {
+            return Err(Invalid(format!("`{prefix}.facts_source`: {facts_source:?} is not the name of a source")));
+        }
+        pulls.push(Pull { name: format!("pull-{n}"), tool, url, token, user, passhash, api_key, app_key, ca_pem, state_every, metrics_every, inventory_every,
+                          alerts: Input { udp: None, tcp: None, source: source_of(&prefix, tool.source())?, key: key.clone() },
+                          facts: Input { udp: None, tcp: None, source: facts_source, key } });
+    }
+    if syslog.is_none() && snmp.is_none() && email.is_none() && file.is_none() && execs.is_empty() && kubernetes.is_none() && pulls.is_empty()
         && winlog.is_none() && remote.is_none() && snmp_polls.is_empty() && printer_polls.is_empty() && host_metrics.is_none() && host_inventory.is_none() && discovery.is_none() {
         return Err(Invalid("nothing to listen to: configure an input or native telemetry".into()));
     }
@@ -881,6 +1034,7 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
         remote,
         update_key,
         kubernetes,
+        pulls,
     })
 }
 
@@ -890,6 +1044,52 @@ mod tests {
 
     fn no_files(_: &str) -> Option<String> {
         None
+    }
+
+    #[test]
+    fn a_tool_the_customer_has_is_read_by_its_api() {
+        let read = |file: &str| match file {
+            "/zbx-token" => Some("zbx-secret\n".into()),
+            "/hash" => Some("1234567890".into()),
+            "/empty" => Some("  ".into()),
+            _ => None,
+        };
+        let base = "vigia = https://v\ndir = /q\ncollector.key = own\n";
+        let c = parse(&format!("{base}pull.1.tool = zabbix\npull.1.url = https://zbx.cliente/zabbix/\npull.1.token_file = /zbx-token\n\
+            pull.2.tool = prtg\npull.2.url = https://prtg.cliente\npull.2.user = vigia\npull.2.passhash_file = /hash\npull.2.metrics_every = 0\npull.2.inventory_every = 0\n\
+            pull.3.tool = prometheus\npull.3.url = http://10.0.0.5:9090\npull.3.state_every = 30\npull.3.source = prom\npull.3.facts_source = fatos\npull.3.key = k3\n\
+            pull.4.tool = datadog\npull.4.api_key = a\npull.4.app_key = b\npull.4.site = datadoghq.eu\n"), &read).unwrap();
+        let summary: Vec<_> = c.pulls.iter().map(|p| (p.name.as_str(), p.tool, p.url.as_str(), p.state_every, p.metrics_every, p.inventory_every, p.alerts.source.as_str(), p.facts.source.as_str(), p.alerts.key.as_str())).collect();
+        assert_eq!(summary, [
+            ("pull-1", Tool::Zabbix, "https://zbx.cliente/zabbix", 60, 300, 3600, "zabbix", "observacao", "own"),
+            ("pull-2", Tool::Prtg, "https://prtg.cliente", 60, 0, 0, "prtg", "observacao", "own"),
+            ("pull-3", Tool::Prometheus, "http://10.0.0.5:9090", 30, 300, 3600, "prom", "fatos", "k3"),
+            ("pull-4", Tool::Datadog, "https://api.datadoghq.eu", 60, 300, 3600, "datadog", "observacao", "own"),
+        ]);
+        assert_eq!(c.pulls[0].token.as_deref(), Some("zbx-secret"));
+        assert_eq!((c.pulls[1].user.as_deref(), c.pulls[1].passhash.as_deref()), (Some("vigia"), Some("1234567890")));
+        assert_eq!((c.pulls[3].api_key.as_deref(), c.pulls[3].app_key.as_deref()), (Some("a"), Some("b")));
+        // as credenciais não vão a um Debug
+        let shown = format!("{:?}", c.pulls);
+        assert!(!shown.contains("zbx-secret") && !shown.contains("1234567890"), "{shown}");
+        // só com as credenciais, e cada uma de um jeito
+        for bad in ["pull.1.tool = nagios\npull.1.url = https://n", "pull.1.tool = zabbix\npull.1.token = t", "pull.1.tool = zabbix\npull.1.url = https://z",
+                    "pull.1.tool = zabbix\npull.1.url = zbx.cliente\npull.1.token = t", "pull.1.tool = zabbix\npull.1.url = https://z\npull.1.token = t\npull.1.token_file = /zbx-token",
+                    "pull.1.tool = zabbix\npull.1.url = https://z\npull.1.token_file = /empty", "pull.1.tool = zabbix\npull.1.url = https://z\npull.1.token_file = /missing",
+                    "pull.1.tool = prtg\npull.1.url = https://p\npull.1.user = vigia", "pull.1.tool = datadog\npull.1.api_key = a",
+                    "pull.1.tool = datadog\npull.1.api_key = a\npull.1.app_key = b\npull.1.metrics_every = 120",
+                    "pull.1.tool = prometheus\npull.1.url = http://p\npull.1.state_every = 5", "pull.1.tool = prometheus\npull.1.url = http://p\npull.1.metrics_every = 30",
+                    "pull.1.tool = prometheus\npull.1.url = http://p\npull.1.inventory_every = 60", "pull.1.tool = prometheus\npull.1.url = http://p\npull.1.ca_file = /missing",
+                    "pull.1.tool = prometheus\npull.1.url = http://p\npull.1.password = x", "pull.tool = zabbix"] {
+            assert!(parse(&format!("{base}{bad}"), &read).is_err(), "{bad}");
+        }
+        // sem a chave do coletor, a da ferramenta é pedida; com ela, só a ferramenta basta
+        assert!(parse("vigia = https://v\ndir = /q\npull.1.tool = prometheus\npull.1.url = http://p", &read).is_err());
+        assert_eq!(parse("vigia = https://v\ndir = /q\npull.1.tool = prometheus\npull.1.url = http://p\npull.1.key = k", &read).unwrap().pulls.len(), 1);
+        // de longe, a ferramenta sim, os arquivos dos segredos não
+        let remote = Remote { key: "k".into(), every: 30, allow_file: false, allow_exec: false, allow_update: false };
+        assert_eq!(crate::manage::refusal("pull.1.tool = zabbix\npull.1.url = https://z\npull.1.token = t", &remote), None);
+        assert!(crate::manage::refusal("pull.1.tool = zabbix\npull.1.url = https://z\npull.1.token_file = /t", &remote).is_some());
     }
 
     #[test]

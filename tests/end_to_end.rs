@@ -501,6 +501,62 @@ fn the_output_of_a_command_becomes_events() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// Um Prometheus de mentira: um alerta disparando, a CPU de um alvo e o alvo.
+fn prometheus() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut reader = BufReader::new(stream);
+            let mut first = String::new();
+            let _ = reader.read_line(&mut first);
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            let target = first.split(' ').nth(1).unwrap_or("").to_string();
+            let data = match target.split('?').next().unwrap_or("") {
+                "/api/v1/alerts" => r#"{"alerts":[{"labels":{"alertname":"TaxaDeErroAlta","severity":"critical","instance":"app-0:9100"},"annotations":{},"state":"firing","activeAt":"2026-12-01T10:00:00Z","value":"1"}]}"#,
+                "/api/v1/rules" => r#"{"groups":[{"name":"app","rules":[{"name":"TaxaDeErroAlta","type":"alerting"}]}]}"#,
+                "/api/v1/targets" => r#"{"activeTargets":[{"labels":{"instance":"app-0:9100","job":"node"},"scrapeUrl":"http://10.0.0.10:9100/metrics","health":"up"}]}"#,
+                _ if target.contains("node_cpu") => r#"{"resultType":"vector","result":[{"metric":{"instance":"app-0:9100"},"value":[1764583200,"12.5"]}]}"#,
+                _ => r#"{"resultType":"vector","result":[]}"#,
+            };
+            let answer = format!(r#"{{"status":"success","data":{data}}}"#);
+            let mut stream: TcpStream = reader.into_inner();
+            let _ = write!(stream, "HTTP/1.1 200 X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}", answer.len());
+        }
+    });
+    url
+}
+
+#[test]
+fn a_tool_the_customer_has_is_read_and_its_alerts_go_to_its_own_source() {
+    let (url, vigia) = vigia();
+    let dir = temp("pull");
+    let mut cfg = Config::bare(&url, &dir);
+    cfg.name = "teste".into();
+    let input = |source: &str| Input { udp: None, tcp: None, source: source.into(), key: "vgk_pull".into() };
+    cfg.pulls = vec![vigia_coletor::config::Pull {
+        name: "pull-1".into(), tool: vigia_coletor::config::Tool::Prometheus, url: prometheus(), token: None, user: None, passhash: None,
+        api_key: None, app_key: None, ca_pem: None, state_every: 60, metrics_every: 300, inventory_every: 3600,
+        alerts: input("alertmanager"), facts: input("observacao"),
+    }];
+    let running = run::start(&cfg, http(&url), Arc::new(|_: &str| {})).unwrap();
+    eventually("the alert, the sample and the inventory", || lines(&vigia, "/in/alertmanager").len() == 1 && lines(&vigia, "/in/observacao").len() == 2);
+    let alert = &lines(&vigia, "/in/alertmanager")[0];
+    assert!(alert.contains(r#""status":"firing""#) && alert.contains(r#""alertname":"TaxaDeErroAlta""#) && alert.contains(r#""fingerprint":""#), "{alert}");
+    let facts = lines(&vigia, "/in/observacao");
+    assert!(facts.iter().any(|f| f.contains(r#""type":"metric.sample""#) && f.contains(r#""metric":"cpu_percent""#) && f.contains(r#""value":12.5"#)), "{facts:?}");
+    assert!(facts.iter().any(|f| f.contains(r#""type":"tool.inventory""#)), "{facts:?}");
+    running.stop();
+    // o que estava aberto ficou em disco, para o próximo ciclo dizer só o que mudou
+    assert!(std::fs::read_to_string(dir.join("pull-1.state.json")).unwrap().contains("TaxaDeErroAlta"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn observations_keep_their_time_when_the_spool_is_replayed() {
     let (url, vigia) = vigia();
