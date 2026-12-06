@@ -72,6 +72,11 @@ fn listening(manager: &manage::Manager) {
     for pull in &manager.config().pulls {
         log(&format!("reading {} at {} by its API every {} s", pull.tool.name(), pull.url, pull.state_every));
     }
+    if let Some(checks) = &manager.config().checks {
+        for check in &checks.list {
+            log(&format!("checking {} ({} {}) every {} s", check.name, check.kind.name(), check.target, check.every));
+        }
+    }
     for poll in &manager.config().printer_polls {
         log(&format!("asking the printer {} by SNMP every {} s", poll.destination, poll.every));
     }

@@ -880,6 +880,26 @@ pub fn start(config: &Config, sink: Arc<dyn Sink>, log: Arc<dyn Fn(&str) + Send 
         })?);
     }
 
+    // As verificações sintéticas: um fio que as põe para rodar, cada uma no seu ritmo, com a
+    // sua fila e o seu envio; uma verificação lenta não segura nenhuma outra entrada.
+    if let Some(checks) = config.checks.clone() {
+        let spool = Arc::new(Mutex::new(Spool::open(&config.dir.join("checks"), config.queue_bytes)?));
+        running.spools.push(spool.clone());
+        let (out, sink_, shared_) = (spool.clone(), sink.clone(), shared.clone());
+        running.threads.push(named("checks-out").spawn(move || deliver(checks.input, out, sink_, shared_))?);
+        std::fs::create_dir_all(&config.dir)?;
+        let worker = shared.clone();
+        let scheduler = crate::checks::Scheduler::new(checks.list, &config.dir, shared.log.clone());
+        running.threads.push(named("checks").spawn(move || {
+            scheduler.run(&worker.stop, &mut |fact| {
+                if !worker.stop.load(Ordering::Relaxed) {
+                    worker.stats.received.fetch_add(1, Ordering::Relaxed);
+                    keep(&spool, &worker, &event::exec(&worker.name, "checks", &fact, "", "info", SystemTime::now()));
+                }
+            });
+        })?);
+    }
+
     // O sinal de vida não passa pela fila: um sinal de vida de ontem não diz nada de hoje.
     if let Some(input) = &config.heartbeat {
         let (input, sink, shared, every, spools) = (input.clone(), sink.clone(), shared.clone(), Duration::from_secs(config.heartbeat_secs), running.spools.clone());

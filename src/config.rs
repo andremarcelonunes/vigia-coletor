@@ -94,6 +94,117 @@ pub struct Config {
     pub kubernetes: Option<Kubernetes>,
     /// As ferramentas de monitoramento que o cliente já tem, lidas pela API delas (`pull.N.*`).
     pub pulls: Vec<Pull>,
+    /// As verificações sintéticas feitas de dentro da filial (`check.N.*`), e para onde vão.
+    pub checks: Option<Checks>,
+}
+
+/// As verificações sintéticas: a lista e a fonte do vigia que recebe os fatos `check.result`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Checks {
+    pub input: Input,
+    pub list: Vec<Check>,
+}
+
+/// O que uma verificação confere.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckKind {
+    Http,
+    Tcp,
+    Dns,
+    Ping,
+    Tls,
+    Smtp,
+    Imap,
+    Pop3,
+}
+
+impl CheckKind {
+    /// O nome na configuração e no fato.
+    pub fn name(self) -> &'static str {
+        match self {
+            CheckKind::Http => "http",
+            CheckKind::Tcp => "tcp",
+            CheckKind::Dns => "dns",
+            CheckKind::Ping => "ping",
+            CheckKind::Tls => "tls",
+            CheckKind::Smtp => "smtp",
+            CheckKind::Imap => "imap",
+            CheckKind::Pop3 => "pop3",
+        }
+    }
+
+    fn parse(text: &str) -> Option<CheckKind> {
+        [CheckKind::Http, CheckKind::Tcp, CheckKind::Dns, CheckKind::Ping, CheckKind::Tls, CheckKind::Smtp, CheckKind::Imap, CheckKind::Pop3]
+            .into_iter().find(|k| k.name() == text)
+    }
+
+    /// A porta de quando o alvo não diz (só os de e-mail e o TLS têm uma de costume).
+    pub fn default_port(self) -> Option<u16> {
+        match self {
+            CheckKind::Smtp => Some(25),
+            CheckKind::Imap => Some(143),
+            CheckKind::Pop3 => Some(110),
+            CheckKind::Tls => Some(443),
+            _ => None,
+        }
+    }
+}
+
+/// Uma verificação sintética: `check.1.type`, `.name`, `.target`, o ritmo, o prazo e o que se
+/// espera de cada tipo. Os campos que não são do tipo ficam no padrão e não são usados.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Check {
+    /// O rótulo, que vai no fato e no `resource_id` (`check:<name>`); único entre as verificações.
+    pub name: String,
+    pub kind: CheckKind,
+    /// A URL (http), `https://host[:porta]` (tls), `host:porta` (tcp e e-mail) ou o host (dns, ping).
+    pub target: String,
+    /// De quantos em quantos segundos, e o prazo de cada vez.
+    pub every: u64,
+    pub timeout: u64,
+    /// http: o método, a faixa de status aceita, o texto que tem de estar e o que não pode.
+    pub method: String,
+    pub expect_status: (u16, u16),
+    pub expect_text: Option<String>,
+    pub not_text: Option<String>,
+    pub headers: Vec<(String, String)>,
+    pub user: Option<String>,
+    pub password: Option<String>,
+    pub follow: bool,
+    pub insecure: bool,
+    /// tls (e o certificado de um http em https): a partir de quantos dias é aviso e é crítico,
+    /// e o nome que o certificado tem de ter.
+    pub warn_days: i64,
+    pub crit_days: i64,
+    pub expect_name: Option<String>,
+    /// As autoridades da casa, além das públicas (`check.N.ca_file`, só da máquina).
+    pub ca_pem: Option<String>,
+    /// dns: os endereços esperados, e se pergunta AAAA em vez de A.
+    pub expect: Vec<std::net::IpAddr>,
+    pub aaaa: bool,
+    /// tcp e e-mail: o trecho que a saudação do servidor tem de ter.
+    pub expect_banner: Option<String>,
+    /// ping: quantos pacotes.
+    pub count: u32,
+}
+
+impl std::fmt::Debug for Check {
+    // A senha não aparece num Debug: vai para o log quando algo dá errado.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Check").field("name", &self.name).field("kind", &self.kind).field("target", &self.target)
+            .field("every", &self.every).field("timeout", &self.timeout).finish_non_exhaustive()
+    }
+}
+
+impl Check {
+    /// Uma verificação com tudo no padrão, para os testes e para quem monta uma à mão.
+    pub fn new(name: &str, kind: CheckKind, target: &str) -> Check {
+        Check {
+            name: name.into(), kind, target: target.into(), every: 60, timeout: 10, method: "GET".into(), expect_status: (200, 399),
+            expect_text: None, not_text: None, headers: Vec::new(), user: None, password: None, follow: true, insecure: false,
+            warn_days: 21, crit_days: 7, expect_name: None, ca_pem: None, expect: Vec::new(), aaaa: false, expect_banner: None, count: 3,
+        }
+    }
 }
 
 /// Qual ferramenta se lê.
@@ -282,6 +393,7 @@ impl Config {
             update_key: None,
             kubernetes: None,
             pulls: Vec::new(),
+            checks: None,
         }
     }
 }
@@ -465,7 +577,13 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
         let pull = key.strip_prefix("pull.").and_then(|r| r.split_once('.')).is_some_and(|(n, f)| n.parse::<u32>().is_ok() && matches!(f,
             "tool" | "url" | "token" | "token_file" | "user" | "passhash" | "passhash_file" | "api_key" | "api_key_file" | "app_key" | "app_key_file" | "site"
             | "ca_file" | "state_every" | "metrics_every" | "inventory_every" | "source" | "facts_source" | "key" | "key_file"));
-        if !KNOWN.contains(&key) && !numbered && !user && !exec && !poll && !printer && !pod_logs && !pull {
+        // E as verificações sintéticas: check.1.type, .name, .target, ..., e check.1.header.X-Nome.
+        let check = key.strip_prefix("check.").and_then(|r| r.split_once('.')).is_some_and(|(n, f)| n.parse::<u32>().is_ok() && (matches!(f,
+            "type" | "name" | "target" | "every" | "timeout" | "method" | "expect_status" | "expect_text" | "not_text" | "user" | "password" | "password_file"
+            | "follow" | "insecure" | "warn_days" | "crit_days" | "expect_name" | "ca_file" | "expect" | "record" | "expect_banner" | "count")
+            || f.strip_prefix("header.").is_some_and(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))))
+            || matches!(key, "check.source" | "check.key" | "check.key_file");
+        if !KNOWN.contains(&key) && !numbered && !user && !exec && !poll && !printer && !pod_logs && !pull && !check {
             return Err(Invalid(format!("line {}: `{key}` is not a setting of the collector", n + 1)));
         }
         if seen.insert(key.to_string(), value.to_string()).is_some() {
@@ -984,7 +1102,8 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
                           alerts: Input { udp: None, tcp: None, source: source_of(&prefix, tool.source())?, key: key.clone() },
                           facts: Input { udp: None, tcp: None, source: facts_source, key } });
     }
-    if syslog.is_none() && snmp.is_none() && email.is_none() && file.is_none() && execs.is_empty() && kubernetes.is_none() && pulls.is_empty()
+    let checks = checks_of(&seen, &get, read, &key_of, &source_of)?;
+    if syslog.is_none() && snmp.is_none() && email.is_none() && file.is_none() && execs.is_empty() && kubernetes.is_none() && pulls.is_empty() && checks.is_none()
         && winlog.is_none() && remote.is_none() && snmp_polls.is_empty() && printer_polls.is_empty() && host_metrics.is_none() && host_inventory.is_none() && discovery.is_none() {
         return Err(Invalid("nothing to listen to: configure an input or native telemetry".into()));
     }
@@ -1035,7 +1154,223 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
         update_key,
         kubernetes,
         pulls,
+        checks,
     })
+}
+
+type Lookup<'a> = dyn Fn(&str) -> Option<String> + 'a;
+
+/// As verificações sintéticas (`check.N.*`): cada uma conferida já, para um alvo que não serve
+/// ser dito ao ler a configuração, e não na primeira vez que roda.
+fn checks_of(
+    seen: &std::collections::BTreeMap<String, String>,
+    get: &Lookup<'_>,
+    read: &dyn Fn(&str) -> Option<String>,
+    key_of: &dyn Fn(&str) -> Result<Option<String>, Invalid>,
+    source_of: &dyn Fn(&str, &str) -> Result<String, Invalid>,
+) -> Result<Option<Checks>, Invalid> {
+    let mut numbers: Vec<u32> = seen.keys().filter_map(|k| k.strip_prefix("check.")?.split_once('.')?.0.parse().ok()).collect();
+    numbers.sort_unstable();
+    numbers.dedup();
+    if numbers.is_empty() {
+        if seen.keys().any(|k| k.starts_with("check.")) {
+            return Err(Invalid("`check.source` and `check.key` need a check: `check.1.type`, `check.1.name` and `check.1.target`".into()));
+        }
+        return Ok(None);
+    }
+    let number = |key: &str, default: i64, min: i64, max: i64| -> Result<i64, Invalid> {
+        match get(key) {
+            Some(v) => v.parse().ok().filter(|n| (min..=max).contains(n)).ok_or_else(|| Invalid(format!("`{key}`: {v:?} is not a number between {min} and {max}"))),
+            None => Ok(default),
+        }
+    };
+    let yes = |key: &str, default: bool| -> Result<bool, Invalid> {
+        match get(key).as_deref() {
+            None => Ok(default),
+            // yes/no como no resto do arquivo, e true/false e 1/0 como o console escreve.
+            Some("yes" | "sim" | "true" | "1") => Ok(true),
+            Some("no" | "não" | "nao" | "false" | "0") => Ok(false),
+            Some(other) => Err(Invalid(format!("`{key}`: {other:?} is not yes or no"))),
+        }
+    };
+    let mut list: Vec<Check> = Vec::new();
+    for n in numbers {
+        let prefix = format!("check.{n}");
+        let field = |f: &str| format!("{prefix}.{f}");
+        let need = |f: &str, what: &str| get(&field(f)).ok_or_else(|| Invalid(format!("`{prefix}.{f}` is required: {what}")));
+        let kind_text = need("type", "http, tcp, dns, ping, tls, smtp, imap or pop3")?;
+        let kind = CheckKind::parse(&kind_text).ok_or_else(|| Invalid(format!("`{prefix}.type`: {kind_text:?} is not http, tcp, dns, ping, tls, smtp, imap or pop3")))?;
+        let name = need("name", "a label for the check, like site-erp")?;
+        if name.chars().count() > 100 || name.chars().any(char::is_control) {
+            return Err(Invalid(format!("`{prefix}.name`: {name:?} is not a label of up to 100 characters")));
+        }
+        if list.iter().any(|c| c.name == name) {
+            return Err(Invalid(format!("`{prefix}.name`: {name:?} names another check too")));
+        }
+        let target = need("target", "what to check")?;
+        let target = valid_target(kind, &target).map_err(|e| Invalid(format!("`{prefix}.target`: {e}")))?;
+        let mut check = Check::new(&name, kind, &target);
+        check.every = number(&field("every"), 60, 30, 3600)? as u64;
+        check.timeout = number(&field("timeout"), 10, 1, 60)? as u64;
+        if check.timeout >= check.every {
+            return Err(Invalid(format!("`{prefix}.timeout` must be shorter than `{prefix}.every`")));
+        }
+        // Os campos de um tipo, ditos para outro, são um engano: é dito, e não ignorado.
+        let only = |fields: &[&str], kinds: &[CheckKind]| -> Result<(), Invalid> {
+            for f in fields {
+                if get(&field(f)).is_some() && !kinds.contains(&kind) {
+                    return Err(Invalid(format!("`{prefix}.{f}` is not for a {} check", kind.name())));
+                }
+            }
+            Ok(())
+        };
+        use CheckKind::*;
+        only(&["method", "expect_status", "expect_text", "not_text", "user", "password", "password_file", "follow", "insecure"], &[Http])?;
+        only(&["warn_days", "crit_days"], &[Http, Tls, Smtp, Imap, Pop3])?;
+        only(&["expect_name", "ca_file"], &[Http, Tls, Smtp, Imap, Pop3])?;
+        only(&["expect", "record"], &[Dns])?;
+        only(&["expect_banner"], &[Tcp, Smtp, Imap, Pop3])?;
+        only(&["count"], &[Ping])?;
+        if kind != Http && seen.keys().any(|k| k.starts_with(&format!("{prefix}.header."))) {
+            return Err(Invalid(format!("`{prefix}.header.*` is only for an http check")));
+        }
+        if let Some(method) = get(&field("method")) {
+            let method = method.to_ascii_uppercase();
+            if !matches!(method.as_str(), "GET" | "HEAD" | "POST") {
+                return Err(Invalid(format!("`{prefix}.method`: {method:?} is not GET, HEAD or POST")));
+            }
+            check.method = method;
+        }
+        if let Some(status) = get(&field("expect_status")) {
+            check.expect_status = status_range(&status).ok_or_else(|| Invalid(format!("`{prefix}.expect_status`: {status:?} is not a status like 200 or a range like 200-299")))?;
+        }
+        check.expect_text = get(&field("expect_text"));
+        check.not_text = get(&field("not_text"));
+        for (k, v) in seen.iter() {
+            if let Some(header) = k.strip_prefix(&format!("{prefix}.header.")) {
+                if v.chars().any(char::is_control) {
+                    return Err(Invalid(format!("`{k}`: a header value has a control character")));
+                }
+                check.headers.push((header.to_string(), v.clone()));
+            }
+        }
+        check.user = get(&field("user"));
+        check.password = match (get(&field("password")), get(&field("password_file"))) {
+            (Some(_), Some(_)) => return Err(Invalid(format!("`{prefix}.password` and `{prefix}.password_file`: give one of them"))),
+            (Some(p), None) => Some(p),
+            (None, Some(path)) => Some(read(&path).map(|v| v.trim_end_matches(['\r', '\n']).to_string()).filter(|v| !v.is_empty())
+                .ok_or_else(|| Invalid(format!("`{prefix}.password_file`: {path} could not be read, or is empty")))?),
+            (None, None) => None,
+        };
+        if check.password.is_some() != check.user.is_some() {
+            return Err(Invalid(format!("`{prefix}.user` and `{prefix}.password` go together: the basic authentication of the site")));
+        }
+        if [&check.user, &check.password].iter().any(|v| v.as_deref().is_some_and(|v| v.chars().any(char::is_control)) ) || check.user.as_deref().is_some_and(|u| u.contains(':')) {
+            return Err(Invalid(format!("`{prefix}.user`: a credential has a control character, or the user a colon")));
+        }
+        check.follow = yes(&field("follow"), true)?;
+        check.insecure = yes(&field("insecure"), false)?;
+        check.warn_days = number(&field("warn_days"), 21, 0, 3650)?;
+        check.crit_days = number(&field("crit_days"), 7, 0, 3650)?;
+        if check.crit_days > check.warn_days {
+            return Err(Invalid(format!("`{prefix}.crit_days` is more than `{prefix}.warn_days`: the critical comes closer to the end")));
+        }
+        if let Some(expect_name) = get(&field("expect_name")) {
+            if expect_name.contains(|c: char| c.is_whitespace() || c == '/') {
+                return Err(Invalid(format!("`{prefix}.expect_name`: {expect_name:?} is not a host name")));
+            }
+            check.expect_name = Some(expect_name);
+        }
+        if let Some(path) = get(&field("ca_file")) {
+            let pem = read(&path).ok_or_else(|| Invalid(format!("`{prefix}.ca_file`: {path} could not be read")))?;
+            crate::sink::certificates(&pem).map_err(|e| Invalid(format!("`{prefix}.ca_file`: {e}")))?;
+            check.ca_pem = Some(pem);
+        }
+        if let Some(expect) = get(&field("expect")) {
+            check.expect = expect.split(',').map(str::trim).filter(|a| !a.is_empty())
+                .map(|a| a.parse().map_err(|_| Invalid(format!("`{prefix}.expect`: {a:?} is not an IP address"))))
+                .collect::<Result<_, _>>()?;
+        }
+        check.aaaa = match get(&field("record")).map(|r| r.to_ascii_uppercase()).as_deref() {
+            None | Some("A") => false,
+            Some("AAAA") => true,
+            Some(other) => return Err(Invalid(format!("`{prefix}.record`: {other:?} is not A or AAAA"))),
+        };
+        if check.expect.iter().any(|a| a.is_ipv6() != check.aaaa) {
+            return Err(Invalid(format!("`{prefix}.expect`: the addresses must be of the record asked ({})", if check.aaaa { "AAAA, IPv6" } else { "A, IPv4" })));
+        }
+        check.expect_banner = get(&field("expect_banner"));
+        check.count = number(&field("count"), 3, 1, 20)? as u32;
+        list.push(check);
+    }
+    let key = key_of("check")?.ok_or_else(|| Invalid("`check.key` is required: the key of the source in vigia".into()))?;
+    Ok(Some(Checks { input: Input { udp: None, tcp: None, source: source_of("check", "observacao")?, key }, list }))
+}
+
+/// A faixa de status aceita: `200` ou `200-299`.
+fn status_range(text: &str) -> Option<(u16, u16)> {
+    let (low, high) = text.split_once('-').unwrap_or((text, text));
+    let (low, high): (u16, u16) = (low.trim().parse().ok()?, high.trim().parse().ok()?);
+    ((100..=599).contains(&low) && (low..=599).contains(&high)).then_some((low, high))
+}
+
+/// Um host que pode ir à linha de comando do `ping` e ao resolvedor: sem espaço, sem começar
+/// por `-` (que viraria uma opção), só letras, números e `.-_:%`.
+fn valid_host(host: &str) -> bool {
+    !host.is_empty() && host.len() <= 253 && !host.starts_with('-')
+        && host.chars().all(|c| c.is_ascii_alphanumeric() || ".-_:%".contains(c))
+}
+
+/// O alvo, na forma do tipo, já normalizado: `host:porta` com a porta de costume quando falta.
+fn valid_target(kind: CheckKind, target: &str) -> Result<String, String> {
+    let target = target.trim();
+    match kind {
+        CheckKind::Http => {
+            let rest = target.strip_prefix("https://").or_else(|| target.strip_prefix("http://"));
+            match rest {
+                Some(rest) if !rest.is_empty() && !target.contains(char::is_whitespace) && !rest.starts_with('/') => Ok(target.to_string()),
+                _ => Err(format!("{target:?} is a URL starting with http:// or https://")),
+            }
+        }
+        CheckKind::Dns | CheckKind::Ping => {
+            if valid_host(target) { Ok(target.to_string()) } else { Err(format!("{target:?} is a host name or an IP address")) }
+        }
+        CheckKind::Tls | CheckKind::Tcp | CheckKind::Smtp | CheckKind::Imap | CheckKind::Pop3 => {
+            let bare = if kind == CheckKind::Tls { target.strip_prefix("https://").unwrap_or(target).trim_end_matches('/') } else { target };
+            let shape = if kind == CheckKind::Tcp { "host:port, like erp.local:1433" } else { "host or host:port" };
+            let (host, port) = split_host_port(bare).ok_or_else(|| format!("{target:?} is {shape}"))?;
+            let port = match (port, kind.default_port()) {
+                (Some(p), _) => p,
+                (None, Some(p)) => p,
+                (None, None) => return Err(format!("{target:?} is {shape}")),
+            };
+            if !valid_host(&host) || port == 0 {
+                return Err(format!("{target:?} is {shape}"));
+            }
+            Ok(if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") })
+        }
+    }
+}
+
+/// `host:porta`, `[v6]:porta`, `host` ou `v6`: o host e a porta, se há.
+pub(crate) fn split_host_port(text: &str) -> Option<(String, Option<u16>)> {
+    if let Some(inside) = text.strip_prefix('[') {
+        let (host, rest) = inside.split_once(']')?;
+        return match rest.strip_prefix(':') {
+            Some(port) => Some((host.to_string(), Some(port.parse().ok()?))),
+            None if rest.is_empty() => Some((host.to_string(), None)),
+            None => None,
+        };
+    }
+    match text.matches(':').count() {
+        0 => Some((text.to_string(), None)),
+        1 => {
+            let (host, port) = text.split_once(':')?;
+            Some((host.to_string(), Some(port.parse().ok()?)))
+        }
+        // Um IPv6 sem colchetes: só o host.
+        _ => Some((text.to_string(), None)),
+    }
 }
 
 #[cfg(test)]
@@ -1044,6 +1379,80 @@ mod tests {
 
     fn no_files(_: &str) -> Option<String> {
         None
+    }
+
+    #[test]
+    fn synthetic_checks_are_read_and_checked() {
+        let read = |file: &str| match file {
+            "/senha" => Some("s3gredo\n".into()),
+            "/ca.crt" => Some(include_str!("../tests/tls/cert.pem").to_string()),
+            _ => None,
+        };
+        let base = "vigia = https://v\ndir = /q\ncollector.key = own\n";
+        let c = parse(&format!("{base}check.1.type = http\ncheck.1.name = site\ncheck.1.target = https://www.exemplo.com.br/login\ncheck.1.expect_text = Entrar\n\
+            check.1.expect_status = 200-299\ncheck.1.header.X-Filial = 42\ncheck.1.user = vigia\ncheck.1.password_file = /senha\ncheck.1.follow = false\ncheck.1.insecure = true\n\
+            check.2.type = tcp\ncheck.2.name = erp\ncheck.2.target = 10.0.0.5:1433\ncheck.2.every = 30\ncheck.2.timeout = 5\n\
+            check.3.type = tls\ncheck.3.name = cert\ncheck.3.target = https://portal.exemplo.com.br\ncheck.3.warn_days = 30\ncheck.3.expect_name = www.exemplo.com.br\ncheck.3.ca_file = /ca.crt\n\
+            check.4.type = dns\ncheck.4.name = dns\ncheck.4.target = erp.filial.local\ncheck.4.expect = 10.0.0.5, 10.0.0.6\n\
+            check.5.type = ping\ncheck.5.name = roteador\ncheck.5.target = 10.0.0.1\ncheck.5.count = 5\n\
+            check.6.type = smtp\ncheck.6.name = correio\ncheck.6.target = mail.exemplo.com.br\ncheck.6.expect_banner = ESMTP\n\
+            check.7.type = imap\ncheck.7.name = imaps\ncheck.7.target = [::1]:993\n"), &read).unwrap();
+        let checks = c.checks.unwrap();
+        assert_eq!((checks.input.source.as_str(), checks.input.key.as_str()), ("observacao", "own"));
+        let summary: Vec<_> = checks.list.iter().map(|c| (c.name.as_str(), c.kind, c.target.as_str(), c.every, c.timeout)).collect();
+        assert_eq!(summary, [
+            ("site", CheckKind::Http, "https://www.exemplo.com.br/login", 60, 10),
+            ("erp", CheckKind::Tcp, "10.0.0.5:1433", 30, 5),
+            ("cert", CheckKind::Tls, "portal.exemplo.com.br:443", 60, 10),
+            ("dns", CheckKind::Dns, "erp.filial.local", 60, 10),
+            ("roteador", CheckKind::Ping, "10.0.0.1", 60, 10),
+            ("correio", CheckKind::Smtp, "mail.exemplo.com.br:25", 60, 10),
+            ("imaps", CheckKind::Imap, "[::1]:993", 60, 10),
+        ]);
+        let site = &checks.list[0];
+        assert_eq!((site.expect_status, site.expect_text.as_deref(), site.follow, site.insecure), ((200, 299), Some("Entrar"), false, true));
+        assert_eq!((site.user.as_deref(), site.password.as_deref()), (Some("vigia"), Some("s3gredo")));
+        assert_eq!(site.headers, [("X-Filial".to_string(), "42".to_string())]);
+        assert!(!format!("{:?}", checks.list).contains("s3gredo"));
+        assert_eq!((checks.list[2].warn_days, checks.list[2].crit_days, checks.list[2].expect_name.as_deref()), (30, 7, Some("www.exemplo.com.br")));
+        assert!(checks.list[2].ca_pem.is_some());
+        assert_eq!(checks.list[3].expect, ["10.0.0.5".parse::<std::net::IpAddr>().unwrap(), "10.0.0.6".parse().unwrap()]);
+        assert_eq!(checks.list[4].count, 5);
+        assert_eq!(checks.list[5].expect_banner.as_deref(), Some("ESMTP"));
+        // os sim/não do console: true/false e 1/0
+        for (v, want) in [("true", true), ("1", true), ("yes", true), ("false", false), ("0", false), ("no", false)] {
+            let c = parse(&format!("{base}check.1.type = http\ncheck.1.name = s\ncheck.1.target = http://s\ncheck.1.insecure = {v}\ncheck.1.follow = {v}\n"), &read).unwrap();
+            let c = &c.checks.unwrap().list[0];
+            assert_eq!((c.insecure, c.follow), (want, want), "{v}");
+        }
+        // a fonte e a chave
+        let c = parse(&format!("{base}check.source = sintetico\ncheck.key = kc\ncheck.1.type = ping\ncheck.1.name = r\ncheck.1.target = 10.0.0.1\n"), &read).unwrap();
+        assert_eq!((c.checks.as_ref().unwrap().input.source.as_str(), c.checks.as_ref().unwrap().input.key.as_str()), ("sintetico", "kc"));
+        // só checks já basta para subir; sem chave nenhuma, não
+        assert!(parse("vigia = https://v\ndir = /q\ncheck.1.type = ping\ncheck.1.name = r\ncheck.1.target = 10.0.0.1\n", &read).is_err());
+        for bad in ["check.1.type = icmp\ncheck.1.name = a\ncheck.1.target = h", "check.1.type = ping\ncheck.1.target = h", "check.1.type = ping\ncheck.1.name = a",
+                    "check.1.type = ping\ncheck.1.name = a\ncheck.1.target = -f", "check.1.type = ping\ncheck.1.name = a\ncheck.1.target = a b",
+                    "check.1.type = http\ncheck.1.name = a\ncheck.1.target = www.site", "check.1.type = tcp\ncheck.1.name = a\ncheck.1.target = erp.local",
+                    "check.1.type = ping\ncheck.1.name = a\ncheck.1.target = h\ncheck.1.every = 10", "check.1.type = ping\ncheck.1.name = a\ncheck.1.target = h\ncheck.1.every = 30\ncheck.1.timeout = 30",
+                    "check.1.type = ping\ncheck.1.name = a\ncheck.1.target = h\ncheck.2.type = ping\ncheck.2.name = a\ncheck.2.target = g",
+                    "check.1.type = ping\ncheck.1.name = a\ncheck.1.target = h\ncheck.1.expect_text = x", "check.1.type = dns\ncheck.1.name = a\ncheck.1.target = h\ncheck.1.header.X = y",
+                    "check.1.type = http\ncheck.1.name = a\ncheck.1.target = http://h\ncheck.1.method = DELETE", "check.1.type = http\ncheck.1.name = a\ncheck.1.target = http://h\ncheck.1.expect_status = 2xx",
+                    "check.1.type = http\ncheck.1.name = a\ncheck.1.target = http://h\ncheck.1.user = u", "check.1.type = http\ncheck.1.name = a\ncheck.1.target = http://h\ncheck.1.user = u\ncheck.1.password = p\ncheck.1.password_file = /senha",
+                    "check.1.type = http\ncheck.1.name = a\ncheck.1.target = http://h\ncheck.1.insecure = talvez", "check.1.type = tls\ncheck.1.name = a\ncheck.1.target = h\ncheck.1.crit_days = 30",
+                    "check.1.type = dns\ncheck.1.name = a\ncheck.1.target = h\ncheck.1.expect = x.y", "check.1.type = dns\ncheck.1.name = a\ncheck.1.target = h\ncheck.1.record = MX",
+                    "check.1.type = dns\ncheck.1.name = a\ncheck.1.target = h\ncheck.1.record = AAAA\ncheck.1.expect = 1.2.3.4", "check.1.type = ping\ncheck.1.name = a\ncheck.1.target = h\ncheck.1.count = 0",
+                    "check.1.type = tls\ncheck.1.name = a\ncheck.1.target = h\ncheck.1.ca_file = /missing", "check.source = x", "check.1.type = ping\ncheck.1.name = a\ncheck.1.target = h\ncheck.1.bogus = 1"] {
+            assert!(parse(&format!("{base}{bad}"), &read).is_err(), "{bad}");
+        }
+        // de longe, as verificações sim, com a senha na linha; o arquivo da senha não
+        let remote = Remote { key: "k".into(), every: 30, allow_file: false, allow_exec: false, allow_update: false };
+        assert_eq!(crate::manage::refusal("check.1.type = http\ncheck.1.name = s\ncheck.1.target = https://s\ncheck.1.user = u\ncheck.1.password = p\ncheck.1.header.X-A = b", &remote), None);
+        assert!(crate::manage::refusal("check.1.type = http\ncheck.1.password_file = /senha", &remote).is_some());
+        assert!(crate::manage::refusal("check.1.type = tls\ncheck.1.ca_file = /ca.crt", &remote).is_some());
+        // o arquivo da senha dito na máquina vale quando de longe vem a mesma verificação
+        let local = "vigia = https://v\ndir = /q\ncollector.key = k\ncheck.1.password_file = /senha\ncheck.2.password_file = /outra\n";
+        assert_eq!(crate::manage::effective(local, "check.1.type = http\n"),
+                   "vigia = https://v\ndir = /q\ncollector.key = k\ncheck.1.password_file = /senha\ncheck.1.type = http\n");
     }
 
     #[test]

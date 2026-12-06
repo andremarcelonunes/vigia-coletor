@@ -49,6 +49,7 @@ em minuto o coletor escreve uma linha com o que recebeu, enviou, filtrou e tem n
 | Conectores prontos | Em `conectores/`: **VMware vCenter**, **Microsoft SCOM**, **SolarWinds Orion** e **Nagios**. Cada um pergunta o que está disparado e diz só o que mudou |
 | Syslog e e-mail sob TLS | Com o certificado do coletor: syslog em `syslog.tls` e `STARTTLS` no e-mail |
 | Kubernetes | De dentro do cluster: os nós, os pods, as cargas e os avisos como fatos, e as linhas de log dos pods pedidos (ver [Kubernetes](#kubernetes)) |
+| Verificações sintéticas | De dentro da filial: um site (status, texto, certificado), uma porta TCP, um certificado TLS, o DNS, o ping, o SMTP, o IMAP e o POP3, cada um no seu ritmo, como fatos `check.result` (ver [Verificações sintéticas](#verificações-sintéticas)) |
 | Sinal de vida | A cada minuto diz ao vigia que está no ar, com os contadores; se faltar, o vigia avisa |
 
 O que isso dá para capturar na prática, em cada setor (bancos, telecom, varejo, saúde,
@@ -337,6 +338,70 @@ que vier de longe).
 Sem as ferramentas de verdade, foi conferido contra servidores de mentira que respondem como
 a documentação de cada API diz; os valores do PRTG lidos pelos canais (a memória e o disco em
 porcentagem livre, o tráfego pelo valor mostrado) são os pontos a conferir num PRTG real.
+
+## Verificações sintéticas
+
+De dentro da filial, o coletor confere o que a filial usa, como um sensor do PRTG: um site,
+a porta do ERP, um certificado, o DNS, o ping até o roteador, o servidor de e-mail. Cada
+verificação é um `check.N.*`, com um rótulo (`name`), um tipo (`type`) e um alvo (`target`);
+roda a cada `every` segundos (60 s por omissão, de 30 a 3600), com `timeout` de prazo (10 s,
+de 1 a 60), num pequeno desvio aleatório para não baterem todas juntas, e no máximo 16 ao
+mesmo tempo. Uma verificação lenta não segura as outras, nem as demais entradas.
+
+| Tipo | O alvo | O que confere |
+|---|---|---|
+| `http` | a URL (`http://` ou `https://`) | o status (`expect_status`, 200-399 por omissão; `200` ou `200-299`), o texto que tem de estar no corpo (`expect_text`, no primeiro 1 MB) e o que não pode (`not_text`); segue redirecionamentos (`follow`, sim por omissão); `method` GET, HEAD ou POST; cabeçalhos (`header.X-Nome`); autenticação básica (`user`, `password` ou `password_file`, só ao mesmo servidor do alvo). Em https, também o certificado: recusado se não vale (salvo `insecure = yes`), e os dias que faltam decidem como no tipo tls |
+| `tls` | `https://host[:porta]` ou `host[:porta]` (443) | os dias que faltam para vencer (`warn_days`, 21: aviso; `crit_days`, 7: crítico), a cadeia até uma autoridade pública ou da casa (`ca_file`, só da máquina), o nome (`expect_name`, por omissão o host); diz o emissor, o titular, os nomes e a versão do TLS |
+| `tcp` | `host:porta` | a porta abre; com `expect_banner`, a primeira linha que o servidor manda tem o trecho |
+| `dns` | o host | o nome resolve, pelo resolvedor do sistema, no registro `record` (A por omissão, ou AAAA); com `expect` (um IP ou uma lista com vírgulas), todo endereço que vier tem de estar na lista |
+| `ping` | o host | `count` pacotes (3) pelo `ping` do sistema (sem privilégio): 100% de perda é crítico, perda parcial é aviso |
+| `smtp`, `imap`, `pop3` | `host[:porta]` (25, 143, 110) | a saudação certa (`220`, `* OK`, `+OK`) e, com `expect_banner`, o trecho; nas portas 465, 993 e 995 a conversa é sob TLS, e o certificado é conferido como no tipo tls |
+
+Cada vez que uma roda sai um fato `check.result` na fonte `observacao` (`check.source` muda;
+`check.key` é a chave, por omissão a do coletor), com `resource_id` `check:<name>` e: `name`,
+`check_type`, `target`, `ok`, `state` (`ok`, `warning` ou `critical`), `reason` quando não
+está ok ("status 503", "texto esperado ausente", "timeout", "certificado vence em 5 dias",
+"nome não confere", "cadeia inválida", "dns resolveu 1.2.3.4, esperado 5.6.7.8", "perda
+100%"...), `response_ms`, e, por tipo: `status`, `size_bytes`, `redirects`, `final_url` e,
+em https, `days_left` e `not_after` (http); `days_left`, `not_after`, `issuer`, `subject`,
+`names`, `tls_version`, `chain_ok` (tls e e-mail sob TLS); `addresses` (dns); `loss_percent`,
+`rtt_ms` (ping); `banner` (tcp e e-mail, a primeira linha, até 200 caracteres).
+
+O coletor não decide o que é incidente: são as regras do vigia. Para elas, o último estado
+de cada verificação fica em `<dir>/checks.state.json`, e o fato traz `previous_state` e
+`changed` (a primeira vez, sem estado anterior, `changed` é verdadeiro só quando não está ok).
+
+```
+# o site, com o texto da página de entrada
+check.1.type          = http
+check.1.name          = portal
+check.1.target        = https://portal.cliente.com.br/login
+check.1.expect_text   = Entrar
+# a porta do ERP (o SQL Server dele)
+check.2.type          = tcp
+check.2.name          = erp-sql
+check.2.target        = 10.0.0.5:1433
+check.2.every         = 30
+# o certificado do site, com aviso a 30 dias
+check.3.type          = tls
+check.3.name          = certificado-portal
+check.3.target        = https://portal.cliente.com.br
+check.3.warn_days     = 30
+# o DNS da filial resolve o ERP para o endereço certo
+check.4.type          = dns
+check.4.name          = dns-erp
+check.4.target        = erp.filial.local
+check.4.expect        = 10.0.0.5
+# o servidor de e-mail responde
+check.5.type          = smtp
+check.5.name          = correio
+check.5.target        = mail.cliente.com.br:25
+check.5.expect_banner = ESMTP
+```
+
+Os sim/não (`follow`, `insecure`) aceitam `yes`/`no`, `true`/`false` e `1`/`0`. Tudo se diz
+também de longe, pela tela do vigia, menos os `*_file` (`password_file`, `ca_file`): ditos
+no arquivo da máquina, valem para a verificação de mesmo número que vier de longe.
 
 ## Instalar
 

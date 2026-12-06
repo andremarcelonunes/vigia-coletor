@@ -32,3 +32,4 @@ pub mod guard;
 pub mod winlog;
 mod kubernetes;
 mod pull;
+mod checks;

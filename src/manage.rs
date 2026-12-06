@@ -138,9 +138,10 @@ pub fn effective(local: &str, told: &str) -> String {
             // Os nomes das traps, o certificado e o token do Kubernetes são arquivos da máquina: ficam, se de longe não veio outro.
             // E os segredos de uma ferramenta lida pela API (`pull.1.token_file`), quando de longe
             // veio essa mesma ferramenta, e não o arquivo: o segredo fica na máquina.
-            let pull_secret = key.strip_prefix("pull.").and_then(|r| r.split_once('.'))
+            // O mesmo para a senha de uma verificação (`check.1.password_file`).
+            let pull_secret = ["pull.", "check."].iter().any(|kind| key.strip_prefix(kind).and_then(|r| r.split_once('.'))
                 .filter(|(_, field)| field.ends_with("_file"))
-                .is_some_and(|(n, _)| said.iter().any(|s| s.strip_prefix("pull.").and_then(|r| r.split_once('.')).is_some_and(|(m, _)| m == n)));
+                .is_some_and(|(n, _)| said.iter().any(|s| s.strip_prefix(kind).and_then(|r| r.split_once('.')).is_some_and(|(m, _)| m == n))));
             if of_the_machine(key) || ((pull_secret || matches!(key, "snmp.names_file" | "snmp.mibs_dir" | "tls.cert_file" | "tls.key_file" | "tls.client_ca_file" | "kubernetes.token_file" | "kubernetes.ca_file")) && !said.contains(&key)) {
                 out.push_str(line.trim());
                 out.push('\n');
