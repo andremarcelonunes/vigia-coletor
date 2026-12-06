@@ -670,7 +670,9 @@ mod tests {
     }
 
     /// Quem guarda o que o coletor disse de si e com que chave.
+    #[cfg(not(windows))]
     struct Hears(Arc<std::sync::Mutex<Vec<(String, String, String)>>>);
+    #[cfg(not(windows))]
     impl Control for Hears {
         fn sync(&self, name: &str, key: &str, status: &str) -> Result<Told, String> {
             self.0.lock().unwrap().push((name.into(), key.into(), status.into()));
@@ -681,6 +683,8 @@ mod tests {
         }
     }
 
+    // `apm.*` não existe no Windows (o Beyla é do Linux).
+    #[cfg(not(windows))]
     #[test]
     fn an_apm_collector_not_managed_reports_its_state_with_the_apm_key_and_does_nothing_told() {
         let dir = std::env::temp_dir().join(format!("vigia-coletor-apm-estado-{}", std::process::id()));
