@@ -218,10 +218,14 @@ objeto para a fonte `observacao`, com `resource_id` `k8s:<cluster>:...`:
 - `k8s.node`: `name`, `ready`, `conditions` (`MemoryPressure`, `DiskPressure`, `PIDPressure`,
   `NetworkUnavailable`), `kubelet_version`, `cpu_capacity`, `memory_capacity_mb`,
   `cpu_used_millicores` e `memory_used_mb` (do metrics-server, quando há), `pods`.
-- `k8s.pod`: `namespace`, `name`, `owner` (o Deployment, no lugar do ReplicaSet), `node`,
-  `phase`, `ready`, `restarts`, `waiting_reason` (`CrashLoopBackOff`, `ImagePullBackOff`...),
-  `last_terminated_reason` (`OOMKilled`, `Error`, `Completed`) e `last_terminated_at`, o uso e
-  os limites de CPU e memória, `memory_used_percent_of_limit`, `age_seconds`. Um pod que
+- `k8s.pod`: `namespace`, `name`, `owner` (o Deployment, no lugar do ReplicaSet), `workload` e
+  `workload_kind` (o nome e o tipo do dono, para somar os pods de uma carga), `node`,
+  `phase`, `ready`, `restarts`, `oomkills` (os contêineres cujo último fim foi `OOMKilled`; o
+  Kubernetes guarda só o último fim de cada um), `waiting_reason` (`CrashLoopBackOff`, `ImagePullBackOff`...),
+  `last_terminated_reason` (`OOMKilled`, `Error`, `Completed`) e `last_terminated_at`, o uso
+  (`cpu_used_millicores`, `memory_used_mb`, do metrics-server), os limites
+  (`cpu_limit_millicores`, `memory_limit_mb`) e os pedidos (`cpu_request_millicores`,
+  `memory_request_mb`) somados pelos contêineres, `memory_used_percent_of_limit`, `age_seconds`. Um pod que
   terminou bem há mais de uma hora não é mais dito.
 - `k8s.workload`: cada Deployment, StatefulSet e DaemonSet, com `desired`, `ready`,
   `available`, `updated`, `unavailable`, `paused` e `images` (as imagens dos contêineres do

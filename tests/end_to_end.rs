@@ -1325,7 +1325,7 @@ fn a_kubernetes_cluster_becomes_facts_and_its_pods_logs_become_events() {
     assert!(fact("k8s.node").contains(r#""resource_id":"k8s:prd:node:worker-1""#) && fact("k8s.node").contains(r#""cluster":"prd","status":"warning","name":"worker-1","ready":true,"conditions":{"MemoryPressure":true,"DiskPressure":false}"#), "{}", fact("k8s.node"));
     let pod = fact("k8s.pod");
     assert!(pod.contains(r#""kind":"exec","collector":"k8s-prd","command":"vigia-kubernetes""#) && pod.contains(r#""data":{"type":"k8s.pod","#), "{pod}");
-    assert!(pod.contains(r#""owner":"Deployment/web","node":"worker-1","phase":"Running","ready":false,"restarts":4,"waiting_reason":"CrashLoopBackOff","last_terminated_reason":"OOMKilled","last_terminated_at":"2026-12-05T09:58:00Z""#), "{pod}");
+    assert!(pod.contains(r#""owner":"Deployment/web","workload":"web","workload_kind":"Deployment","node":"worker-1","phase":"Running","ready":false,"restarts":4,"oomkills":1,"waiting_reason":"CrashLoopBackOff","last_terminated_reason":"OOMKilled","last_terminated_at":"2026-12-05T09:58:00Z","last_restart_reason":"OOMKilled""#), "{pod}");
     assert!(fact("k8s.workload").contains(r#""desired":2,"ready":1,"available":1,"updated":2,"unavailable":1,"paused":false"#));
     assert!(fact("k8s.event").contains(r#""involved":"Pod/web-5f6-abcde","reason":"BackOff""#));
     assert_eq!(vigia.lock().unwrap().got.iter().find(|(p, _, _)| p == "/in/observacao").unwrap().1, "Bearer vgk_obs");

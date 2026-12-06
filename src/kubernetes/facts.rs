@@ -114,13 +114,33 @@ pub(crate) fn pod(pod: &Value, usage: Option<&Value>, owner: Option<&str>, now: 
     } else {
         "warning"
     };
+    // Os contêineres cujo último fim foi por falta de memória: o Kubernetes guarda só o último
+    // fim de cada um, então quem soma as mortes ao longo do tempo é quem lê os fatos (a cada
+    // `last_terminated_at` novo com `OOMKilled`).
+    let oomkills = containers.iter().filter(|c| {
+        let t = c.get("lastState").get("terminated");
+        let t = if t.is_null() { c.get("state").get("terminated") } else { t };
+        t.get("reason").text() == Some("OOMKilled")
+    }).count() as u64;
     let mut fact = h.start("k8s.pod", &format!("pod:{namespace}/{name}"), state);
-    fact.str("namespace", namespace).str("name", name).opt("owner", owner).opt("node", pod.get("spec").get("nodeName").text()).str("phase", phase)
-        .raw("ready", if ready { "true" } else { "false" }).uint("restarts", restarts).opt("waiting_reason", waiting);
+    fact.str("namespace", namespace).str("name", name).opt("owner", owner);
+    // A carga dona do pod, pelo nome (`Deployment/web` dá `web`), para somar os pods dela.
+    if let Some((kind, workload)) = owner.and_then(|o| o.split_once('/')) {
+        fact.str("workload", workload).str("workload_kind", kind);
+    }
+    fact.opt("node", pod.get("spec").get("nodeName").text()).str("phase", phase)
+        .raw("ready", if ready { "true" } else { "false" }).uint("restarts", restarts).uint("oomkills", oomkills).opt("waiting_reason", waiting);
     if let Some((reason, at)) = terminated {
         fact.str("last_terminated_reason", reason).opt("last_terminated_at", at);
     }
-    // O que os contêineres usam, somado.
+    // Por que o contêiner reiniciou por último: o fim anterior (`lastState`), não o atual.
+    let restarted = containers.iter().filter_map(|c| {
+        let t = c.get("lastState").get("terminated");
+        Some((t.get("reason").text()?, t.get("finishedAt").text().and_then(instant)))
+    }).max_by_key(|(_, at)| *at);
+    fact.opt("last_restart_reason", restarted.map(|(r, _)| r));
+    // O que os contêineres usam, somado (com os nomes de antes, que as regras leem, e os curtos).
+    let (mut cpu_used, mut memory_used) = (None, None);
     if let Some(usage) = usage {
         let used = usage.get("containers").items();
         let cpu: Option<f64> = used.iter().map(|c| c.get("usage").get("cpu").text().and_then(millicores)).sum();
@@ -131,6 +151,7 @@ pub(crate) fn pod(pod: &Value, usage: Option<&Value>, owner: Option<&str>, now: 
         if let Some(memory) = memory {
             fact.uint("memory_used_mb", mb(memory));
         }
+        (cpu_used, memory_used) = (cpu, memory);
     }
     // O limite do pod é a soma dos limites dos contêineres; um sem limite deixa o pod sem limite.
     let declared = pod.get("spec").get("containers").items();
@@ -141,12 +162,48 @@ pub(crate) fn pod(pod: &Value, usage: Option<&Value>, owner: Option<&str>, now: 
         declared.iter().map(|c| c.get("resources").get("limits").get(what).text().and_then(read)).sum()
     };
     let memory_limit = limit("memory", bytes);
+    let cpu_limit = limit("cpu", millicores);
     if let Some(memory) = memory_limit {
         fact.uint("memory_limit_mb", mb(memory));
     }
-    if let Some(cpu) = limit("cpu", millicores) {
+    if let Some(cpu) = cpu_limit {
         fact.uint("cpu_limit_millicores", cpu.round() as u64);
     }
+    // O pedido do pod é a soma dos pedidos dos contêineres; um sem pedido entra com o limite dele
+    // (o que o Kubernetes assume), ou com nada. Sem nenhum pedido nem limite, o pod não pede.
+    let request = |what: &str, read: fn(&str) -> Option<f64>| -> Option<f64> {
+        let each: Vec<Option<f64>> = declared.iter().map(|c| {
+            let r = c.get("resources");
+            r.get("requests").get(what).text().and_then(read).or_else(|| r.get("limits").get(what).text().and_then(read))
+        }).collect();
+        each.iter().any(Option::is_some).then(|| each.iter().flatten().sum())
+    };
+    let (cpu_request, memory_request) = (request("cpu", millicores), request("memory", bytes));
+    if let Some(cpu) = cpu_request {
+        fact.uint("cpu_request_millicores", cpu.round() as u64);
+    }
+    if let Some(memory) = memory_request {
+        fact.uint("memory_request_mb", mb(memory));
+    }
+    // Os mesmos números pelos nomes curtos, que o motor prefere para os recursos de um serviço:
+    // o uso, e os limites e pedidos como objetos `{cpu_millicores, memory_mb}`.
+    let pair = |cpu: Option<f64>, memory: Option<f64>| -> Object {
+        let mut o = Object::new();
+        if let Some(cpu) = cpu {
+            o.uint("cpu_millicores", cpu.round() as u64);
+        }
+        if let Some(memory) = memory {
+            o.uint("memory_mb", mb(memory));
+        }
+        o
+    };
+    if let Some(cpu) = cpu_used {
+        fact.uint("cpu_millicores", cpu.round() as u64);
+    }
+    if let Some(memory) = memory_used {
+        fact.uint("memory_mb", mb(memory));
+    }
+    fact.raw("limits", &pair(cpu_limit, memory_limit).finish()).raw("requests", &pair(cpu_request, memory_request).finish());
     let used_memory = usage.and_then(|u| u.get("containers").items().iter().map(|c| c.get("usage").get("memory").text().and_then(bytes)).sum::<Option<f64>>());
     if let (Some(used), Some(limit)) = (used_memory, memory_limit.filter(|l| *l > 0.0)) {
         fact.raw("memory_used_percent_of_limit", &decimal(used * 100.0 / limit));
@@ -346,17 +403,23 @@ pub(crate) mod tests {
         let web = pod(&pods[0], Some(&usage[1]), Some("Deployment/web"), NOW, &header()).unwrap();
         assert_eq!(web, concat!(
             r#"{"type":"k8s.pod","schema_version":1,"resource_id":"k8s:prod:pod:shop/web-7d9c5b-x2x9z","observed_at":"2026-12-05T10:00:00.000Z","ttl_seconds":180,"method":"kubernetes","cluster":"prod","status":"error","#,
-            r#""namespace":"shop","name":"web-7d9c5b-x2x9z","owner":"Deployment/web","node":"worker-1","phase":"Running","ready":false,"restarts":7,"waiting_reason":"CrashLoopBackOff","#,
-            r#""last_terminated_reason":"Error","last_terminated_at":"2026-12-05T09:54:03Z","cpu_used_millicores":2,"memory_used_mb":20,"memory_limit_mb":384,"cpu_limit_millicores":750,"#,
+            r#""namespace":"shop","name":"web-7d9c5b-x2x9z","owner":"Deployment/web","workload":"web","workload_kind":"Deployment","node":"worker-1","phase":"Running","ready":false,"restarts":7,"oomkills":0,"waiting_reason":"CrashLoopBackOff","#,
+            r#""last_terminated_reason":"Error","last_terminated_at":"2026-12-05T09:54:03Z","last_restart_reason":"Error","cpu_used_millicores":2,"memory_used_mb":20,"memory_limit_mb":384,"cpu_limit_millicores":750,"#,
+            r#""cpu_request_millicores":350,"memory_request_mb":256,"cpu_millicores":2,"memory_mb":20,"limits":{"cpu_millicores":750,"memory_mb":384},"requests":{"cpu_millicores":350,"memory_mb":256},"#,
             r#""memory_used_percent_of_limit":5.2,"age_seconds":3600}"#));
         let db = pod(&pods[1], Some(&usage[0]), controller(&pods[1]).as_deref(), NOW, &header()).unwrap();
-        assert!(db.contains(r#""status":"warning","namespace":"shop","name":"db-0","owner":"StatefulSet/db","node":"worker-1","phase":"Running","ready":true,"restarts":2,"last_terminated_reason":"OOMKilled","last_terminated_at":"2026-12-05T09:39:58Z","cpu_used_millicores":31,"memory_used_mb":450,"memory_limit_mb":512,"memory_used_percent_of_limit":87.9,"age_seconds":86400}"#), "{db}");
+        assert!(db.contains(r#""status":"warning","namespace":"shop","name":"db-0","owner":"StatefulSet/db","workload":"db","workload_kind":"StatefulSet","node":"worker-1","phase":"Running","ready":true,"restarts":2,"oomkills":1,"last_terminated_reason":"OOMKilled","last_terminated_at":"2026-12-05T09:39:58Z","last_restart_reason":"OOMKilled","cpu_used_millicores":31,"memory_used_mb":450,"memory_limit_mb":512,"memory_request_mb":512,"cpu_millicores":31,"memory_mb":450,"limits":{"memory_mb":512},"requests":{"memory_mb":512},"memory_used_percent_of_limit":87.9,"age_seconds":86400}"#), "{db}");
+        // sem pedido de CPU em contêiner nenhum, nem limite, o pod não pede CPU
+        assert!(!db.contains("cpu_request"), "{db}");
         // sem limite de CPU nalgum contêiner, o pod não tem limite de CPU; sem métricas, sem uso
         assert!(!db.contains("cpu_limit") && !pod(&pods[1], None, None, NOW, &header()).unwrap().contains("used"));
         // o que terminou bem há quase quatro horas não é mais dito; há meia hora, é
         assert_eq!(pod(&pods[2], None, None, NOW, &header()), None);
         let recent = pod(&pods[2], None, Some("Job/backup-28900000"), NOW - 3 * 3600 - 1800, &header()).unwrap();
-        assert!(recent.contains(r#""status":"ok""#) && recent.contains(r#""phase":"Succeeded","ready":false,"restarts":0,"last_terminated_reason":"Completed""#), "{recent}");
+        assert!(recent.contains(r#""status":"ok""#) && recent.contains(r#""phase":"Succeeded","ready":false,"restarts":0,"oomkills":0,"last_terminated_reason":"Completed""#), "{recent}");
+        assert!(recent.contains(r#""workload":"backup-28900000","workload_kind":"Job""#) && !recent.contains("_request_"), "{recent}");
+        // um contêiner que acabou sem reiniciar não diz motivo de reinício; sem nada declarado, objetos vazios
+        assert!(!recent.contains("last_restart_reason") && recent.contains(r#""limits":{},"requests":{}"#), "{recent}");
         assert_eq!(controller(&pods[0]).as_deref(), Some("ReplicaSet/web-7d9c5b"));
         assert_eq!(controller(&items(REPLICASETS)[0]).as_deref(), Some("Deployment/web"));
     }
