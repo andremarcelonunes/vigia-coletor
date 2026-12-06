@@ -137,7 +137,14 @@ fn beyla_and_the_profiler_silent_by_permission_need_level_2_and_other_failures_d
     assert_eq!(level(&seen, &e).0, 0);
     assert!(e.waiting[0].contains("instrumenting process"), "{e:?}");
     // do fim do log, a linha da permissão, mesmo que não seja a última
-    assert_eq!(last_said("a\nb: permission denied\nc\n\n").as_deref(), Some("b: permission denied"));
+    assert_eq!(last_said("a\nb: error: permission denied\nc\n\n").as_deref(), Some("b: error: permission denied"));
+    // o lab: o Beyla avisa, em INFO, que segue sem CAP_SYS_ADMIN; isso não é falta de permissão
+    let info = "time=2026-12-06T16:00:18.423-03:00 level=INFO msg=\"Go context propagation at library level disabled due to missing capability CAP_SYS_ADMIN\" component=go.Tracer\n\
+                time=2026-12-06T16:00:19.001-03:00 level=INFO msg=\"instrumenting process\" pid=812\n";
+    let said = last_said(info);
+    assert_eq!(said.as_deref(), Some("time=2026-12-06T16:00:19.001-03:00 level=INFO msg=\"instrumenting process\" pid=812"));
+    let e = evidence(refused.clone(), false, &|_| said.clone());
+    assert_eq!(level(&seen, &e).0, 0, "{e:?}");
     assert_eq!(last_said("a\nb\n").as_deref(), Some("b"));
     assert_eq!(last_said("\n"), None);
     // no Kubernetes, o que o contêiner diz: a falta de permissão vai junto ao motivo

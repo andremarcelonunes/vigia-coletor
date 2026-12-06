@@ -256,10 +256,17 @@ pub(crate) fn unit_journal(container: &str) -> Option<String> {
     last_said(&String::from_utf8_lossy(&out.stdout))
 }
 
-/// Do fim de um log: a última linha de falta de permissão, ou a última linha.
+/// Do fim de um log: a última linha de erro por falta de permissão, ou a última linha. Uma
+/// linha que só informa (`level=INFO msg="... disabled due to missing capability CAP_SYS_ADMIN"`,
+/// o Beyla dizendo que segue sem um recurso) não é erro: não sobe o nível.
 fn last_said(log: &str) -> Option<String> {
     let lines: Vec<&str> = log.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-    let line = lines.iter().rev().find(|l| permission(l)).or(lines.last())?;
+    let error = |l: &str| {
+        let l = l.to_ascii_lowercase();
+        !l.contains("level=info") && !l.contains("level=warn") && !l.contains("level=debug")
+            && ["error", "fatal", "failed", "cannot", "can't", "panic"].iter().any(|w| l.contains(w))
+    };
+    let line = lines.iter().rev().find(|l| permission(l) && error(l)).or(lines.iter().rev().find(|l| error(l))).or(lines.last())?;
     Some(line.chars().take(300).collect())
 }
 

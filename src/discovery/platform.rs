@@ -9,44 +9,76 @@ use std::net::Ipv4Addr;
 #[cfg(unix)]
 use std::ptr;
 
+/// Uma interface IPv4 como `getifaddrs` a dá: nome, endereço, máscara e as flags.
+#[cfg(unix)]
+pub(super) struct Interface {
+    pub name: String,
+    pub address: Ipv4Addr,
+    pub netmask: u32,
+    pub flags: i32,
+}
+
 #[cfg(unix)]
 pub(super) fn scope(config: &Discovery) -> Result<Scope, &'static str> {
     let mut head = ptr::null_mut();
     if unsafe { libc::getifaddrs(&mut head) } != 0 {
         return Err("interfaces_unavailable");
     }
-    let required = libc::IFF_UP | libc::IFF_MULTICAST;
-    let mask = u32::MAX << (32 - config.prefix);
-    let mut found = None;
+    let mut all = Vec::new();
     let mut current = head;
     while !current.is_null() {
         let interface = unsafe { &*current };
         current = interface.ifa_next;
-        if interface.ifa_flags as libc::c_int & required != required
-            || interface.ifa_flags as libc::c_int & libc::IFF_LOOPBACK != 0
-            || interface.ifa_addr.is_null() || interface.ifa_netmask.is_null() || interface.ifa_name.is_null()
+        if interface.ifa_addr.is_null() || interface.ifa_netmask.is_null() || interface.ifa_name.is_null()
             || unsafe { (*interface.ifa_addr).sa_family as libc::c_int } != libc::AF_INET {
             continue;
         }
-        let addr = Ipv4Addr::from(u32::from_be(unsafe { (*interface.ifa_addr.cast::<libc::sockaddr_in>()).sin_addr.s_addr }));
-        let netmask = u32::from_be(unsafe { (*interface.ifa_netmask.cast::<libc::sockaddr_in>()).sin_addr.s_addr });
-        // A rede autorizada pode ser parte da rede da interface (um /24 de um /16), nunca maior.
-        if netmask & mask != netmask || u32::from(addr) & mask != u32::from(config.network) {
-            continue;
-        }
-        let name = unsafe { CStr::from_ptr(interface.ifa_name) };
-        let Ok(text) = name.to_str() else { continue };
-        let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
-        if index == 0 {
-            continue;
-        }
-        if found.as_ref().is_some_and(|scope: &Scope| scope.interface != text || scope.address != addr) {
-            unsafe { libc::freeifaddrs(head) };
-            return Err("ambiguous_scope");
-        }
-        found = Some(Scope { interface: text.into(), index, address: addr, network: config.network, mask });
+        let Ok(name) = unsafe { CStr::from_ptr(interface.ifa_name) }.to_str() else { continue };
+        all.push(Interface {
+            name: name.to_string(),
+            address: Ipv4Addr::from(u32::from_be(unsafe { (*interface.ifa_addr.cast::<libc::sockaddr_in>()).sin_addr.s_addr })),
+            netmask: u32::from_be(unsafe { (*interface.ifa_netmask.cast::<libc::sockaddr_in>()).sin_addr.s_addr }),
+            flags: interface.ifa_flags as i32,
+        });
     }
     unsafe { libc::freeifaddrs(head) };
+    pick(&all, config, &|name| index_of(std::path::Path::new("/sys/class/net"), name))
+}
+
+/// O índice de uma interface. No Linux, de `/sys/class/net/<nome>/ifindex` primeiro: o
+/// `if_nametoindex` do musl abre um soquete AF_UNIX, que a unidade do systemd
+/// (`RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK`) recusa, e devolvia 0, deixando a
+/// rede autorizada "fora do link" mesmo na interface certa.
+#[cfg(unix)]
+pub(super) fn index_of(sys: &std::path::Path, name: &str) -> u32 {
+    let from_sys = std::fs::read_to_string(sys.join(name).join("ifindex")).ok().and_then(|t| t.trim().parse().ok());
+    from_sys.unwrap_or_else(|| std::ffi::CString::new(name).map(|c| unsafe { libc::if_nametoindex(c.as_ptr()) }).unwrap_or(0))
+}
+
+/// A interface em que a rede autorizada está: de pé, multicast, sem loopback, com a rede
+/// autorizada dentro da rede dela (um /24 de um /16, nunca maior). Mais de uma é ambíguo.
+/// No Linux o índice só é dito no fato (a tabela ARP se lê pelo nome); no macOS ele lê as rotas.
+#[cfg(unix)]
+pub(super) fn pick(all: &[Interface], config: &Discovery, index_of: &dyn Fn(&str) -> u32) -> Result<Scope, &'static str> {
+    let required = libc::IFF_UP | libc::IFF_MULTICAST;
+    let mask = u32::MAX << (32 - config.prefix);
+    let mut found: Option<Scope> = None;
+    for interface in all {
+        if interface.flags & required != required || interface.flags & libc::IFF_LOOPBACK != 0 {
+            continue;
+        }
+        if interface.netmask & mask != interface.netmask || u32::from(interface.address) & mask != u32::from(config.network) {
+            continue;
+        }
+        let index = index_of(&interface.name);
+        if index == 0 && !cfg!(target_os = "linux") {
+            continue;
+        }
+        if found.as_ref().is_some_and(|scope| scope.interface != interface.name || scope.address != interface.address) {
+            return Err("ambiguous_scope");
+        }
+        found = Some(Scope { interface: interface.name.clone(), index, address: interface.address, network: config.network, mask });
+    }
     found.ok_or("authorized_network_not_on_link")
 }
 
@@ -279,6 +311,51 @@ pub(super) fn tables(scope: &Scope) -> Tables {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// O Linux do lab: wls8 na rede de casa, um /32 no lo, as pontes do Docker, o cni0 e o
+    /// flannel.1 do k3s e um tun0 de VPN. Sob a unidade do systemd o `if_nametoindex` do musl dá
+    /// 0 (o soquete AF_UNIX é recusado); o índice vem de /sys/class/net.
+    #[cfg(unix)]
+    #[test]
+    fn the_lab_network_is_on_wls8_even_when_if_nametoindex_is_refused() {
+        let up = libc::IFF_UP | libc::IFF_RUNNING;
+        let iface = |name: &str, address: [u8; 4], prefix: u32, flags: i32| Interface {
+            name: name.into(), address: Ipv4Addr::from(address), netmask: if prefix == 0 { 0 } else { u32::MAX << (32 - prefix) }, flags,
+        };
+        let mut all = vec![
+            iface("lo", [127, 0, 0, 1], 8, up | libc::IFF_LOOPBACK),
+            iface("lo", [192, 168, 1, 8], 32, up | libc::IFF_LOOPBACK),
+            iface("wls8", [192, 168, 0, 113], 24, up | libc::IFF_BROADCAST | libc::IFF_MULTICAST),
+            iface("docker0", [172, 17, 0, 1], 16, up | libc::IFF_BROADCAST | libc::IFF_MULTICAST),
+            iface("cni0", [10, 42, 0, 1], 24, up | libc::IFF_BROADCAST | libc::IFF_MULTICAST),
+            iface("tun0", [10, 0, 230, 4], 24, up | libc::IFF_POINTOPOINT | libc::IFF_MULTICAST),
+            iface("flannel.1", [10, 42, 0, 0], 32, up | libc::IFF_BROADCAST | libc::IFF_MULTICAST),
+        ];
+        for n in 18..=29 {
+            all.push(iface(&format!("br-{n}"), [172, n, 0, 1], 16, libc::IFF_UP | libc::IFF_BROADCAST | libc::IFF_MULTICAST));
+        }
+        let config = |network: [u8; 4], prefix: u8| Discovery {
+            network: Ipv4Addr::from(network), prefix, every: 300, snmp: None, ports: false, printers: false,
+            input: crate::config::Input { udp: None, tcp: None, source: "observacao".into(), key: "k".into() },
+        };
+        // um /sys/class/net de mentira, com o índice da wls8
+        let sys = std::env::temp_dir().join(format!("vigia-sys-class-net-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&sys);
+        std::fs::create_dir_all(sys.join("wls8")).unwrap();
+        std::fs::write(sys.join("wls8/ifindex"), "3\n").unwrap();
+        let refused = |name: &str| std::fs::read_to_string(sys.join(name).join("ifindex")).ok().and_then(|t| t.trim().parse().ok()).unwrap_or(0);
+        let scope = pick(&all, &config([192, 168, 0, 0], 24), &refused).unwrap();
+        assert_eq!((scope.interface.as_str(), scope.index, scope.address), ("wls8", 3, Ipv4Addr::new(192, 168, 0, 113)));
+        assert_eq!(index_of(&sys, "wls8"), 3);
+        // sem índice nenhum, no Linux a interface ainda vale (a tabela ARP se lê pelo nome)
+        if cfg!(target_os = "linux") {
+            assert_eq!(pick(&all, &config([192, 168, 0, 0], 24), &|_| 0).unwrap().interface, "wls8");
+        }
+        // o /32 do lo não é a rede de ninguém; a do cni0 é dela
+        assert_eq!(pick(&all, &config([192, 168, 1, 0], 24), &refused).err(), Some("authorized_network_not_on_link"));
+        assert_eq!(pick(&all, &config([10, 42, 0, 0], 24), &|_| 7).unwrap().interface, "cni0");
+        let _ = std::fs::remove_dir_all(&sys);
+    }
 
     #[test]
     fn the_default_network_is_that_of_the_default_routes_interface_at_most_a_24() {
