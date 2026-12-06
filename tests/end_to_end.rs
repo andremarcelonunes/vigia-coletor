@@ -902,10 +902,11 @@ fn only_who_may_send_is_heard_and_not_more_than_allowed() {
     eventually("the burst counted", || running.stats.received.load(Ordering::Relaxed) == 41);
     // O teto enche com o tempo: numa máquina lenta a rajada dura o bastante para passar mais
     // uma ou duas. O que se confere é que quase tudo foi largado, e que a conta fecha.
+    // `received` sobe antes de o teto decidir: lê-se `limited` só quando a conta fecha.
+    eventually("what passed, sent", || running.stats.sent.load(Ordering::Relaxed) + running.stats.limited.load(Ordering::Relaxed) == 40);
     let limited = running.stats.limited.load(Ordering::Relaxed);
     assert!((30..=36).contains(&limited), "limited {limited}");
     assert_eq!(running.stats.filtered.load(Ordering::Relaxed), 1);
-    eventually("what passed, sent", || running.stats.sent.load(Ordering::Relaxed) == 40 - limited);
     let got = lines(&vigia, "/in/syslog");
     assert_eq!(got.len() as u64, 40 - limited);
     assert!(got.iter().all(|l| l.contains("burst") && l.contains(r#","dup":""#)), "{got:?}");
