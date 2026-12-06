@@ -36,6 +36,31 @@ pub fn confere(chave: &[u8; 32], bytes: &[u8], assinatura: &[u8]) -> Result<(), 
     chave.verify_strict(bytes, &Signature::from_bytes(&assinatura)).map_err(|_| NAO_ASSINADO.to_string())
 }
 
+/// A assinatura como um `.sig` a traz: os 64 bytes crus, ou os mesmos em base64 (texto).
+pub fn ler_assinatura(arquivo: &[u8]) -> Option<[u8; 64]> {
+    if let Ok(crua) = <[u8; 64]>::try_from(arquivo) {
+        return Some(crua);
+    }
+    crate::text::base64(std::str::from_utf8(arquivo).ok()?.trim())?.try_into().ok()
+}
+
+/// O mesmo que `confere`, lendo os bytes aos poucos: os acompanhantes têm centenas de MB e não
+/// cabem na memória de um coletor pequeno.
+pub fn confere_lendo(chave: &[u8; 32], mut bytes: impl std::io::Read, assinatura: &[u8; 64]) -> Result<(), String> {
+    let chave = VerifyingKey::from_bytes(chave).map_err(|_| "the release key is not an Ed25519 public key".to_string())?;
+    let mut fluxo = chave.verify_stream(&Signature::from_bytes(assinatura)).map_err(|_| NAO_ASSINADO.to_string())?;
+    let mut bloco = vec![0u8; 1 << 20];
+    loop {
+        match bytes.read(&mut bloco) {
+            Ok(0) => break,
+            Ok(n) => fluxo.update(&bloco[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(format!("could not read the file: {e}")),
+        }
+    }
+    fluxo.finalize_and_verify().map_err(|_| NAO_ASSINADO.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -81,5 +106,40 @@ mod tests {
         let assinatura = hex("e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b");
         assert_eq!(confere(&publica, b"", &assinatura), Ok(()));
         assert!(confere(&publica, b"x", &assinatura).is_err());
+    }
+
+    #[test]
+    fn streams_the_file_and_reads_raw_or_base64_signatures() {
+        let chave = SigningKey::from_bytes(&[7; 32]);
+        let publica = chave.verifying_key().to_bytes();
+        // maior que um bloco, para passar pelo laço mais de uma vez
+        let programa: Vec<u8> = (0..(3 << 20) + 17).map(|i| (i * 31 % 251) as u8).collect();
+        let crua = chave.sign(&programa).to_bytes();
+        let sig = ler_assinatura(&crua).unwrap();
+        assert_eq!(confere_lendo(&publica, &programa[..], &sig), Ok(()));
+        // base64, com a quebra de linha que `base64` põe no fim
+        let texto = format!("{}\n", base64(&crua));
+        assert_eq!(ler_assinatura(texto.as_bytes()), Some(crua));
+        assert_eq!(ler_assinatura(&crua[..63]), None);
+        assert_eq!(ler_assinatura(b"nao e base64"), None);
+        // bytes alterados, chave de outro, assinatura de outro arquivo
+        let mut alterado = programa.clone();
+        alterado[(2 << 20) + 5] ^= 1;
+        assert_eq!(confere_lendo(&publica, &alterado[..], &sig), Err(NAO_ASSINADO.into()));
+        let outra = SigningKey::from_bytes(&[8; 32]).verifying_key().to_bytes();
+        assert_eq!(confere_lendo(&outra, &programa[..], &sig), Err(NAO_ASSINADO.into()));
+        assert_eq!(confere_lendo(&publica, &programa[..10], &sig), Err(NAO_ASSINADO.into()));
+    }
+
+    fn base64(bytes: &[u8]) -> String {
+        const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for c in bytes.chunks(3) {
+            let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+            for i in 0..4 {
+                if i <= c.len() { out.push(T[(n >> (18 - 6 * i) & 63) as usize] as char) } else { out.push('=') }
+            }
+        }
+        out
     }
 }

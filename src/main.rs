@@ -12,6 +12,7 @@ const USAGE: &str = "vigia-coletor: recebe syslog, traps SNMP, e-mail e linhas d
   vigia-coletor --config /etc/vigia-coletor.conf           fica no ar
   vigia-coletor --config /etc/vigia-coletor.conf --check   confere a configuração e sai
   vigia-coletor --config C:\\...\\coletor.conf --service     no Windows: roda como serviço do sistema
+  vigia-coletor --verify-signature ARQUIVO ASSINATURA [--config ...]   confere a assinatura de um arquivo com a chave de lançamento
   vigia-coletor --version
 ";
 
@@ -181,6 +182,32 @@ fn hand_over(path: &str, args: &[String]) -> Option<i32> {
     program::hand_over(std::path::Path::new(&dir), &key, env!("CARGO_PKG_VERSION"), &program::child_args(args), &log)
 }
 
+/// `--verify-signature`: confere a assinatura de um arquivo, lido aos poucos, com a chave
+/// compilada e, se há configuração, também com a da máquina (`collector.update_key_file`).
+/// Basta uma das duas; diz qual.
+fn verify_signature(file: &str, signature_file: &str, config: Option<&str>) -> Result<&'static str, String> {
+    let sig = std::fs::read(signature_file).map_err(|e| format!("could not read {signature_file}: {e}"))?;
+    let sig = chave_de_lancamento::ler_assinatura(&sig).ok_or_else(|| format!("{signature_file} is neither a raw 64-byte Ed25519 signature nor one in base64"))?;
+    let mut keys = vec![("chave de lançamento", chave_de_lancamento::compilada())];
+    if let Some(path) = config {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("could not read {path}: {e}"))?;
+        let value = text.lines().map(str::trim).filter(|l| !l.starts_with('#')).filter_map(|l| l.split_once('=')).find(|(k, _)| k.trim() == "collector.update_key_file").map(|(_, v)| v.trim().to_string());
+        if let Some(key_file) = value {
+            let key = std::fs::read_to_string(&key_file).ok().and_then(|k| chave_de_lancamento::ler(&k));
+            keys.push(("chave da máquina", key.ok_or_else(|| format!("`collector.update_key_file`: {key_file} could not be read, or is not an Ed25519 public key in base64 (32 bytes)"))?));
+        }
+    }
+    let mut last = chave_de_lancamento::NAO_ASSINADO.to_string();
+    for (name, key) in keys {
+        let reader = std::fs::File::open(file).map_err(|e| format!("could not read {file}: {e}"))?;
+        match chave_de_lancamento::confere_lendo(&key, std::io::BufReader::new(reader), &sig) {
+            Ok(()) => return Ok(name),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
 /// O que manda parar um programa de console: no Windows, o filho que recebeu o bastão do
 /// serviço para com o CTRL_BREAK que ele manda, e quem roda à mão, com Ctrl+C; os dois saem
 /// por `serve`, com a fila no disco. Nos outros sistemas é o sinal que mata.
@@ -324,6 +351,23 @@ mod service {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (mut path, mut check, mut as_service) = (None, false, false);
+    if let Some(at) = args.iter().position(|a| a == "--verify-signature") {
+        let rest: Vec<&String> = args.iter().enumerate().filter(|(i, _)| *i != at).map(|(_, a)| a).collect();
+        let config = rest.iter().position(|a| *a == "--config").and_then(|c| rest.get(c + 1)).map(|c| c.to_string());
+        let files: Vec<&&String> = rest.iter().filter(|a| a.as_str() != "--config" && Some(a.to_string()) != config).collect();
+        if files.len() != 2 || (config.is_none() && rest.iter().any(|a| *a == "--config")) {
+            eprint!("{USAGE}");
+            std::process::exit(2);
+        }
+        match verify_signature(files[0], files[1], config.as_deref()) {
+            Ok(which) => println!("assinatura confere ({which})"),
+            Err(e) => {
+                eprintln!("vigia-coletor: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {

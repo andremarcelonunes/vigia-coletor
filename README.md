@@ -31,6 +31,7 @@ arquivos     ──linhas novas────┘                                  
 ```sh
 vigia-coletor --config /etc/vigia-coletor.conf --check   # confere a configuração
 vigia-coletor --config /etc/vigia-coletor.conf           # fica no ar
+vigia-coletor --verify-signature arquivo arquivo.sig [--config ...]   # confere a assinatura Ed25519 (crua ou base64) com a chave de lançamento, lendo aos poucos
 ```
 
 O arquivo de configuração está em [`coletor.exemplo.conf`](coletor.exemplo.conf). De minuto

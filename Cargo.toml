@@ -24,7 +24,7 @@ socket2 = "0.5"
 # A assinatura de um programa novo, conferida com a chave de lançamento (Ed25519). Rust puro,
 # sem OpenSSL, e só a verificação: assinar é feito fora, com a chave offline. A versão 2 usa o
 # mesmo sha2 de cima. Os testes assinam com ela também, com chaves feitas no próprio teste.
-ed25519-dalek = { version = "2", default-features = false }
+ed25519-dalek = { version = "2", default-features = false, features = ["hazmat"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 libc = "0.2"
