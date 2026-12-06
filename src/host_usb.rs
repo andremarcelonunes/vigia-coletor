@@ -429,6 +429,8 @@ mod tests {
         assert_eq!(devices[1].serial, None);
     }
 
+    /// Os nomes do sysfs levam ':' ("1-1:1.0"), que o Windows não aceita num arquivo; o /sys só existe no Linux.
+    #[cfg(unix)]
     #[test]
     fn reads_a_directory_like_sysfs() {
         let root = std::env::temp_dir().join(format!("vigia-usb-{}", std::process::id()));
