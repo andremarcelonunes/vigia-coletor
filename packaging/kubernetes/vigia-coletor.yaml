@@ -74,6 +74,9 @@ data:
     name = k8s-prd
     dir = /var/lib/vigia-coletor
     collector.key_file = /etc/vigia/key
+    # Atualiza-se pela prateleira assinada: o programa novo vai para o volume de estado e o da
+    # imagem passa o bastão a ele, sem o contêiner reiniciar.
+    collector.allow = update
     kubernetes.every = 60
 ---
 apiVersion: apps/v1

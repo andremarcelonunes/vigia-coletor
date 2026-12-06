@@ -12,9 +12,14 @@
 //! (`{name, value, children}`, no máximo 2 000 quadros; o resto vira "outros"); um serviço sem
 //! contêiner neste nó volta como `elsewhere`, e o vigia oferece o pedido a outro coletor. Só nomes de
 //! função: o perfilador não lê argumentos nem variáveis.
+//!
+//! Numa máquina Linux comum (sem cluster) não há contêiner nem namespace: o pedido diz só o
+//! serviço, o nome que o Beyla dá ao processo, e as pilhas que valem são as dos processos com
+//! esse nome de executável, esse `service.name`, ou na unidade do systemd com esse nome (lida
+//! em `/proc/<pid>/cgroup`). Lá `elsewhere` nunca se aplica: o serviço é desta máquina.
 
 use crate::json::{Object, Value};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -38,6 +43,8 @@ pub(crate) const LAG: Duration = Duration::from_secs(12);
 const MAX_OPEN: usize = 4;
 /// O teto de um corpo recebido do perfilador.
 const MAX_BODY: usize = 64 << 20;
+/// O que se lê, e se joga fora, do corpo de um pedido recusado.
+const DRAIN: usize = 1 << 20;
 /// Os segundos de um pedido: de 5 a 300.
 const SECONDS: (u64, u64) = (5, 300);
 
@@ -147,6 +154,9 @@ impl Node {
 pub(crate) struct Stack {
     pub container: String,
     pub namespace: String,
+    /// O processo (`process.pid`, 0 sem ele) e o nome do executável dele.
+    pub pid: u32,
+    pub executable: String,
     /// Os nomes de carga que os atributos dizem (k8s.deployment.name, service.name, ...).
     pub workloads: Vec<String>,
     /// Os instantes de cada amostra (ns); vazio, `at` vale para `value` amostras.
@@ -249,7 +259,8 @@ pub(crate) fn stacks(request: &Value) -> Vec<Stack> {
                     let value = sample.get("values").items().first().and_then(|v| int(v)).unwrap_or(1).max(1);
                     let a = |k: &str| attrs.get(k).cloned().unwrap_or_default();
                     let workloads = ["k8s.deployment.name", "k8s.statefulset.name", "k8s.daemonset.name", "service.name"].iter().map(|k| a(k)).filter(|w| !w.is_empty()).collect();
-                    out.push(Stack { container: a("container.id"), namespace: a("k8s.namespace.name"), workloads, timestamps, at: time, value, frames });
+                    let pid = a("process.pid").parse().unwrap_or(0);
+                    out.push(Stack { container: a("container.id"), namespace: a("k8s.namespace.name"), pid, executable: a("process.executable.name"), workloads, timestamps, at: time, value, frames });
                 }
             }
         }
@@ -268,8 +279,9 @@ pub(crate) struct Request {
 }
 
 /// Os pedidos de perfil de uma resposta de `/collectors/{name}/requests`: os que se leem, e
-/// os que não (com o id, para responder `failed`).
-pub(crate) fn requests(body: &str) -> (Vec<Request>, Vec<(String, String)>) {
+/// os que não (com o id, para responder `failed`). Numa máquina sem cluster (`machine`) o
+/// namespace pode faltar.
+pub(crate) fn requests(body: &str, machine: bool) -> (Vec<Request>, Vec<(String, String)>) {
     let (mut ok, mut bad) = (Vec::new(), Vec::new());
     let Some(v) = crate::json::parse(body) else { return (ok, bad) };
     for r in v.get("requests").items() {
@@ -280,7 +292,7 @@ pub(crate) fn requests(body: &str) -> (Vec<Request>, Vec<(String, String)>) {
         let text = |k: &str| r.get(k).text().unwrap_or("").to_string();
         let seconds = r.get("seconds").number().unwrap_or(30.0);
         let (namespace, service) = (text("namespace"), text("service"));
-        if service.is_empty() || namespace.is_empty() {
+        if service.is_empty() || (namespace.is_empty() && !machine) {
             bad.push((id, "o pedido não diz o serviço e o namespace".into()));
         } else if !(SECONDS.0 as f64..=SECONDS.1 as f64).contains(&seconds) {
             bad.push((id, format!("{seconds} s está fora do que se pede: de {} a {} s", SECONDS.0, SECONDS.1)));
@@ -309,9 +321,15 @@ fn nanos(t: SystemTime) -> u64 {
 }
 
 impl Window {
-    fn wants(&self, s: &Stack) -> bool {
-        (!s.container.is_empty() && self.containers.contains(&s.container))
-            || (s.namespace == self.request.namespace && s.workloads.iter().any(|w| *w == self.request.service))
+    /// Se a pilha é do serviço. Numa máquina sem cluster, `unit` diz a unidade do systemd de um
+    /// processo.
+    fn wants(&self, s: &Stack, unit: Option<&mut dyn FnMut(u32) -> Option<String>>) -> bool {
+        let service = &self.request.service;
+        match unit {
+            Some(unit) => s.workloads.iter().any(|w| w == service) || s.executable == *service || (s.pid > 0 && unit(s.pid).as_deref() == Some(service.as_str())),
+            None => (!s.container.is_empty() && self.containers.contains(&s.container))
+                || (s.namespace == self.request.namespace && s.workloads.iter().any(|w| w == service)),
+        }
     }
 
     fn take(&mut self, s: &Stack) {
@@ -332,17 +350,39 @@ impl Window {
 #[derive(Debug, Default)]
 pub(crate) struct Profiles {
     pub open: Vec<Window>,
+    /// Numa máquina sem cluster, onde ler os processos (`/proc`): o serviço de um perfil é
+    /// achado também pela unidade do systemd do processo.
+    pub machine: Option<std::path::PathBuf>,
+}
+
+/// A unidade do systemd de um processo, pelo `cgroup` dele: `0::/system.slice/nginx.service`
+/// dá `nginx`. Um processo fora de unidade de serviço (uma sessão, um contêiner) não tem.
+pub(crate) fn unit(proc: &std::path::Path, pid: u32) -> Option<String> {
+    let text = std::fs::read_to_string(proc.join(pid.to_string()).join("cgroup")).ok()?;
+    text.lines().find_map(|line| {
+        let path = line.splitn(3, ':').nth(2)?;
+        // o cgroup v2 (`0::`), ou o hierárquico do systemd no v1 (`1:name=systemd:`)
+        if !(line.starts_with("0::") || line.contains(":name=systemd:")) {
+            return None;
+        }
+        path.rsplit('/').find_map(|part| part.strip_suffix(".service")).filter(|u| !u.is_empty()).map(|u| u.split('@').next().unwrap_or(u).to_string())
+    })
 }
 
 impl Profiles {
     /// As pilhas que chegaram, em cada perfil aberto que as quer.
     pub(crate) fn ingest(&mut self, stacks: &[Stack], now: SystemTime) {
+        // A unidade de cada processo, lida uma vez por pedido do perfilador.
+        let mut units: HashMap<u32, Option<String>> = HashMap::new();
+        let proc = self.machine.clone();
+        let mut unit_of = |pid: u32| units.entry(pid).or_insert_with(|| proc.as_deref().and_then(|p| unit(p, pid))).clone();
         for w in &mut self.open {
             if now >= w.start && now <= w.end + LAG {
                 w.heard = true;
             }
             for s in stacks {
-                if w.wants(s) {
+                let wanted = if self.machine.is_some() { w.wants(s, Some(&mut unit_of)) } else { w.wants(s, None) };
+                if wanted {
                     w.take(s);
                 }
             }
@@ -436,18 +476,28 @@ fn one(stream: TcpStream, profiles: &Mutex<Profiles>) -> Result<(), String> {
     let mut out = reader.get_ref().try_clone().map_err(|e| e.to_string())?;
     let reply = |out: &mut TcpStream, status: &str, body: &str| {
         let _ = write!(out, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        let _ = out.flush();
+    };
+    // Uma recusa lê antes o corpo que veio (até 1 MiB) e só então responde e fecha: fechar com
+    // dados por ler faz o sistema mandar RST no lugar do fim, e quem mandou pode perder a
+    // resposta (no Windows, quase sempre).
+    let refuse = |reader: &mut BufReader<TcpStream>, out: &mut TcpStream, status: &str, body: &str| {
+        let _ = reader.get_ref().set_read_timeout(Some(Duration::from_secs(2)));
+        let _ = std::io::copy(&mut reader.by_ref().take(length.unwrap_or(0).min(DRAIN) as u64), &mut std::io::sink());
+        reply(out, status, body);
+        let _ = out.shutdown(std::net::Shutdown::Write);
     };
     let path = first.split_whitespace().nth(1).unwrap_or("");
     if !first.starts_with("POST ") || !(path.ends_with("/v1development/profiles") || path.ends_with("/v1/profiles")) {
-        reply(&mut out, "404 Not Found", "{}");
+        refuse(&mut reader, &mut out, "404 Not Found", "{}");
         return Ok(());
     }
     if !json || !plain {
-        reply(&mut out, "415 Unsupported Media Type", r#"{"message":"only application/json without compression"}"#);
+        refuse(&mut reader, &mut out, "415 Unsupported Media Type", r#"{"message":"only application/json without compression"}"#);
         return Err("the profiler must send JSON without compression (encoding: json, compression: none)".into());
     }
     let Some(length) = length.filter(|n| *n <= MAX_BODY) else {
-        reply(&mut out, "413 Payload Too Large", "{}");
+        refuse(&mut reader, &mut out, "413 Payload Too Large", "{}");
         return Err("a body without Content-Length, or too large".into());
     };
     let mut body = vec![0u8; length];
@@ -506,6 +556,8 @@ pub(crate) struct Poller {
     pub api: Option<crate::kubernetes::Api>,
     pub log: Arc<dyn Fn(&str) + Send + Sync>,
     pub said: Option<String>,
+    /// Numa máquina sem cluster: o serviço é sempre daqui.
+    pub machine: bool,
 }
 
 impl Poller {
@@ -533,7 +585,7 @@ impl Poller {
                 return;
             }
         };
-        let (asked, bad) = requests(&body);
+        let (asked, bad) = requests(&body, self.machine);
         for (id, why) in bad {
             let r = Request { id, cluster: self.cluster.clone(), namespace: String::new(), service: String::new(), seconds: 0 };
             emit(fact(&r, &self.cluster, now, 0, "failed", Some(&why), &empty("")));
@@ -565,6 +617,9 @@ impl Poller {
 
     /// O Beyla deste nó já leu e não viu o serviço: nenhum contêiner dele roda aqui.
     fn elsewhere(&self, r: &Request) -> bool {
+        if self.machine {
+            return false;
+        }
         let local = self.local.lock().unwrap_or_else(|e| e.into_inner());
         !local.is_empty() && !local.contains(&(r.namespace.clone(), r.service.clone()))
     }

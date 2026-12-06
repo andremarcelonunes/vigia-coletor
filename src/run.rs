@@ -894,17 +894,29 @@ pub fn start(config: &Config, sink: Arc<dyn Sink>, log: Arc<dyn Fn(&str) + Send 
         running.apm_health = Some(health.clone());
         telemetry(&mut running, &sink, &shared, apm.input.clone(), spool, "vigia-apm", apm.every,
                   move |_, emit| monitor.cycle(SystemTime::now(), emit))?;
+        // O diagnóstico do nó (`node.preflight`): ao subir, quando muda e a cada hora. No
+        // Kubernetes, o nó e o pod vêm da API descendente (NODE_NAME, POD_NAMESPACE, POD_NAME).
+        let env = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+        let node = cluster.as_ref().and_then(|_| env("NODE_NAME")).unwrap_or_else(crate::apm::preflight::hostname);
+        let pod = cluster.as_ref().and_then(|_| Some((env("POD_NAMESPACE")?, env("POD_NAME")?)));
+        let mut preflight = crate::apm::preflight::Preflight::new(crate::apm::preflight::Host::real(), cluster.as_ref().map(|_| apm.cluster.clone()), node,
+                                                                  cluster.as_ref().and_then(|k| crate::kubernetes::Api::new(k).ok()), pod, health.clone(), shared.log.clone());
+        let spool = Spool::open(&config.dir.join("apm-preflight"), config.queue_bytes)?;
+        telemetry(&mut running, &sink, &shared, apm.input.clone(), spool, "vigia-apm-preflight", crate::apm::preflight::CHECK,
+                  move |_, emit| preflight.cycle(std::time::Instant::now(), SystemTime::now(), emit))?;
         // O perfil sob demanda: um fio recebe do perfilador as pilhas; outro pergunta ao vigia,
         // a cada 5 s, se há pedido, e manda os perfis que acabaram, pela sua fila.
         if let Some(listen) = apm.profiles {
-            let profiles = Arc::new(Mutex::new(crate::apm::profile::Profiles::default()));
+            // Numa máquina sem cluster, o serviço de um perfil se acha também pela unidade do systemd.
+            let machine = cluster.is_none().then(|| std::path::PathBuf::from("/proc"));
+            let profiles = Arc::new(Mutex::new(crate::apm::profile::Profiles { open: Vec::new(), machine }));
             let listener = TcpListener::bind(listen)?;
             let (into, stop, log) = (profiles.clone(), shared.stop.clone(), shared.log.clone());
             running.threads.push(named("apm-profiles-in").spawn(move || crate::apm::profile::receive(listener, into, health, stop, log))?);
             let api = cluster.as_ref().and_then(|k| crate::kubernetes::Api::new(k).ok());
             let mut poller = crate::apm::profile::Poller {
                 name: shared.name.clone(), key: apm.input.key.clone(), cluster: apm.cluster.clone(), sink: sink.clone(), profiles,
-                local, api, log: shared.log.clone(), said: None,
+                local, api, log: shared.log.clone(), said: None, machine: cluster.is_none(),
             };
             let spool = Spool::open(&config.dir.join("apm-profiles"), config.queue_bytes)?;
             telemetry(&mut running, &sink, &shared, apm.input.clone(), spool, "vigia-apm-profile", 5,

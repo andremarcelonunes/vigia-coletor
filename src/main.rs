@@ -199,6 +199,22 @@ fn stop_on_console_events() {
     unsafe { SetConsoleCtrlHandler(Some(asked), 1) };
 }
 
+/// Como o primeiro processo de um contêiner (PID 1, o caso da imagem, que não tem nada por
+/// baixo), o kernel não entrega um sinal sem tratador: sem este, o TERM de quem para o pod é
+/// ignorado e só o KILL, no fim do prazo, o tira do ar. Com ele, para como um programa de
+/// console, pelo `serve`, com a fila no disco. Fora do PID 1, o sinal mata, como sempre.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn stop_on_signals_as_init() {
+    extern "C" fn asked(_: libc::c_int) {
+        STOP.store(true, Ordering::SeqCst);
+    }
+    if std::process::id() == 1 {
+        for signal in [libc::SIGTERM, libc::SIGINT] {
+            unsafe { libc::signal(signal, asked as *const () as libc::sighandler_t) };
+        }
+    }
+}
+
 /// Sobe de novo, agora com o programa novo no lugar do antigo.
 fn start_again() -> ! {
     // Quem recebeu o bastão volta a quem o passou, para ele escolher de novo.
@@ -368,6 +384,8 @@ fn main() {
     // console): o que está na fila fica no disco.
     #[cfg(windows)]
     stop_on_console_events();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    stop_on_signals_as_init();
     match serve(ready, &STOP) {
         Ok(true) => start_again(),
         Ok(false) => {}

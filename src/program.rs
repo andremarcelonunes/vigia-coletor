@@ -105,11 +105,29 @@ pub fn newer(a: &str, b: &str) -> bool {
 
 /// Confere que o programa no caminho dado roda e diz ser a versão pedida.
 pub fn says(path: &Path, version: &str) -> Result<(), String> {
-    match std::process::Command::new(path).arg("--version").stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output() {
+    // ETXTBSY: um outro fio deste processo subiu um filho (um `exec.*`, um teste ao lado)
+    // enquanto o arquivo estava aberto para escrita, e o filho herdou o descritor até o exec
+    // dele. Passa em milissegundos; tenta-se de novo por até 2 s.
+    let mut output = run_version(path);
+    for _ in 0..40 {
+        match &output {
+            Err(e) if e.raw_os_error() == Some(TEXT_BUSY) => std::thread::sleep(std::time::Duration::from_millis(50)),
+            _ => break,
+        }
+        output = run_version(path);
+    }
+    match output {
         Ok(out) if out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == format!("vigia-coletor {version}") => Ok(()),
         Ok(out) => Err(format!("the new program does not say it is version {version}: it says {:?}", String::from_utf8_lossy(&out.stdout).trim())),
         Err(e) => Err(format!("the new program does not run on this machine: {e}")),
     }
+}
+
+/// "Text file busy" no Linux e no macOS.
+const TEXT_BUSY: i32 = if cfg!(unix) { 26 } else { i32::MIN };
+
+fn run_version(path: &Path) -> std::io::Result<std::process::Output> {
+    std::process::Command::new(path).arg("--version").stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output()
 }
 
 /// Escreve um programa: executável, e no disco antes de seguir.

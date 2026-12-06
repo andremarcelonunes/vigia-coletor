@@ -1,0 +1,38 @@
+# systemd: /etc/systemd/system/vigia-perfilador.service, escrito pelo instalador de Linux do
+# vigia com `"apm": true` e `"profiles"`. O perfilador eBPF do OpenTelemetry
+# (otelcol-ebpf-profiler, Apache 2.0) da prateleira do vigia (`perfilador-linux-<arch>` com
+# `.sig`), em /usr/local/bin/vigia-perfilador, com /etc/vigia-perfilador.yaml (o arquivo ao
+# lado). Amostra as pilhas dos processos da máquina e as manda só ao coletor, em 127.0.0.1:9401;
+# não abre porta nenhuma.
+#
+# Os níveis, como no vigia-beyla.service: 0 e 1 com as capacidades abaixo; 2 com `nivel-2.conf`
+# em /etc/systemd/system/vigia-perfilador.service.d/; 3 sem as linhas `CapabilityBoundingSet`.
+#
+#   systemctl daemon-reload && systemctl enable --now vigia-perfilador
+[Unit]
+Description=vigia-perfilador: as pilhas dos processos desta máquina, para o vigia-coletor
+After=network-online.target vigia-coletor.service
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/vigia-perfilador --config=/etc/vigia-perfilador.yaml --feature-gates=+service.profilesSupport
+User=root
+Restart=always
+RestartSec=10
+
+# As do Beyla, e mais duas: SYSLOG (ler os endereços de /proc/kallsyms, para dar nome aos
+# quadros do kernel) e SYS_RESOURCE (subir o limite de memória travada dos mapas eBPF). Ele
+# lê o tracefs da máquina em /sys/kernel/tracing.
+CapabilityBoundingSet=CAP_BPF CAP_PERFMON CAP_SYS_PTRACE CAP_NET_RAW CAP_DAC_READ_SEARCH CAP_CHECKPOINT_RESTORE CAP_SYSLOG CAP_SYS_RESOURCE
+NoNewPrivileges=true
+ProtectHome=read-only
+PrivateTmp=true
+# Só fala com o coletor, no loopback.
+IPAddressDeny=any
+IPAddressAllow=localhost
+# Como no Kubernetes: os mapas eBPF e o cache dos executáveis contam aqui; com menos, a
+# alocação do kernel para os mapas falha e trechos dos processos ficam sem símbolo.
+MemoryMax=768M
+
+[Install]
+WantedBy=multi-user.target

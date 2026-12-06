@@ -1,0 +1,20 @@
+# /etc/vigia-perfilador.yaml: o perfilador manda as pilhas de todos os processos da máquina só
+# ao coletor, sem compressão e em JSON (o que o coletor lê). O mesmo de packaging/kubernetes.
+receivers:
+  profiling:
+    samples_per_second: 19
+exporters:
+  otlphttp/vigia:
+    endpoint: http://127.0.0.1:9401
+    encoding: json
+    compression: none
+service:
+  telemetry:
+    logs:
+      level: warn
+    metrics:
+      level: none
+  pipelines:
+    profiles:
+      receivers: [profiling]
+      exporters: [otlphttp/vigia]

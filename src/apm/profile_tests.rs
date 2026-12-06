@@ -187,7 +187,7 @@ fn a_window_takes_only_its_service_and_its_seconds() {
     s[0].workloads = vec!["frete".into()];
     s[0].container.clear();
     by_name.take(&s[0]);
-    assert!(by_name.wants(&s[0]) && by_name.samples == 3);
+    assert!(by_name.wants(&s[0], None) && by_name.samples == 3);
 }
 
 #[test]
@@ -247,10 +247,10 @@ fn requests_are_read_and_bad_ones_answered() {
         {"id":"p-1","kind":"profile","cluster":"lab","namespace":"loja","service":"frete","seconds":30},
         {"id":"x","kind":"other"},
         {"id":"p-2","kind":"profile","cluster":"lab","namespace":"loja","seconds":30},
-        {"id":"p-3","kind":"profile","cluster":"lab","namespace":"loja","service":"frete","seconds":3600}]}"#);
+        {"id":"p-3","kind":"profile","cluster":"lab","namespace":"loja","service":"frete","seconds":3600}]}"#, false);
     assert_eq!(ok, [Request { id: "p-1".into(), cluster: "lab".into(), namespace: "loja".into(), service: "frete".into(), seconds: 30 }]);
     assert_eq!(bad.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["p-2", "p-3"]);
-    assert_eq!(requests("").0.len() + requests("{}").0.len(), 0);
+    assert_eq!(requests("", false).0.len() + requests("{}", false).0.len(), 0);
 }
 
 /// O vigia de mentira: responde aos pedidos o texto dado, e aceita o resto.
@@ -283,7 +283,7 @@ fn the_poller_opens_profiles_from_the_requests_and_sends_them_when_done() {
     let profiles = Arc::new(Mutex::new(Profiles::default()));
     let local: Arc<Mutex<BTreeSet<(String, String)>>> = Arc::new(Mutex::new([("loja".to_string(), "frete".to_string())].into()));
     let mut poller = Poller { name: "k8s lab".into(), key: "k".into(), cluster: "lab".into(), sink: vigia.clone(), profiles: profiles.clone(), local,
-                              api: Some(crate::kubernetes::Api::new(&cluster(&url)).unwrap()), log: Arc::new(|_: &str| {}), said: None };
+                              api: Some(crate::kubernetes::Api::new(&cluster(&url)).unwrap()), log: Arc::new(|_: &str| {}), said: None, machine: false };
     let mut out = Vec::new();
     poller.cycle(t(1000), &mut |f| out.push(f));
     assert_eq!(vigia.1.lock().unwrap()[0], "/collectors/k8s%20lab/requests k");
@@ -336,4 +336,56 @@ fn the_receiver_takes_otlp_json_and_refuses_compressed_bodies() {
     let w = &profiles.lock().unwrap().open[0];
     assert_eq!((w.samples, w.heard), (4, true));
     assert_eq!(health.problem(std::time::Instant::now()), None);
+}
+
+#[test]
+fn on_a_machine_the_service_is_found_by_its_systemd_unit_or_executable_and_never_elsewhere() {
+    // o /proc de mentira: o python do frete na unidade frete.service; um outro processo numa sessão
+    let proc = std::env::temp_dir().join(format!("vigia-proc-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&proc);
+    for (pid, cgroup) in [(48213, "0::/system.slice/frete.service\n"), (7, "0::/user.slice/user-1000.slice/session-3.scope\n"), (9, "12:pids:/system.slice/x.service\n1:name=systemd:/system.slice/getty@tty1.service\n")] {
+        std::fs::create_dir_all(proc.join(pid.to_string())).unwrap();
+        std::fs::write(proc.join(pid.to_string()).join("cgroup"), cgroup).unwrap();
+    }
+    assert_eq!(unit(&proc, 48213).as_deref(), Some("frete"));
+    assert_eq!(unit(&proc, 7), None);
+    assert_eq!(unit(&proc, 9).as_deref(), Some("getty"));
+    assert_eq!(unit(&proc, 404), None);
+    // os pedidos de uma máquina não dizem namespace
+    let body = r#"{"requests":[{"id":"p-1","kind":"profile","cluster":"vm-1","service":"frete","seconds":10},{"id":"p-2","kind":"profile","cluster":"vm-1","service":"java","seconds":10}]}"#;
+    assert_eq!(requests(body, false).1.len(), 2);
+    let (asked, bad) = requests(body, true);
+    assert_eq!((asked.len(), bad.len(), asked[0].namespace.as_str()), (2, 0, ""));
+    // pela unidade (o python do frete) e pelo executável (o java): nenhum contêiner na conta
+    let mut p = Profiles { open: Vec::new(), machine: Some(proc.clone()) };
+    for r in asked {
+        p.open.push(Window { request: r, start: t(1000), end: t(1010), containers: HashSet::new(), root: Node::default(), samples: 0, heard: false });
+    }
+    let v = crate::json::parse(&recorded(1_000_000_000_000)).unwrap();
+    p.ingest(&stacks(&v), t(1005));
+    assert_eq!((p.open[0].samples, p.open[1].samples), (4, 1));
+    // sem o /proc da máquina (no Kubernetes), o mesmo pedido não acha nada sem namespace e contêiner
+    let mut k = Profiles { open: vec![window(&[], 1000, 10)], machine: None };
+    k.open[0].request.namespace = String::new();
+    k.ingest(&stacks(&v), t(1005));
+    assert_eq!(k.open[0].samples, 0);
+    std::fs::remove_dir_all(proc).unwrap();
+    // e uma máquina nunca diz `elsewhere`, mesmo sem o serviço na última leitura do Beyla
+    struct Quiet;
+    impl crate::sink::Sink for Quiet {
+        fn send(&self, _: &str, _: &str, _: &[u8]) -> crate::sink::Outcome {
+            crate::sink::Outcome::Accepted
+        }
+        fn ask(&self, _: &str, _: &str) -> Result<String, String> {
+            Ok(r#"{"requests":[{"id":"p-9","kind":"profile","cluster":"vm-1","service":"nginx","seconds":10}]}"#.into())
+        }
+    }
+    let local: Arc<Mutex<BTreeSet<(String, String)>>> = Arc::new(Mutex::new([(String::new(), "frete".to_string())].into()));
+    let profiles = Arc::new(Mutex::new(Profiles::default()));
+    let mut poller = Poller { name: "vm-1".into(), key: "k".into(), cluster: "vm-1".into(), sink: Arc::new(Quiet), profiles: profiles.clone(), local,
+                              api: None, log: Arc::new(|_: &str| {}), said: None, machine: true };
+    let mut out = Vec::new();
+    poller.cycle(t(1000), &mut |f| out.push(f));
+    assert!(out.is_empty(), "{out:?}");
+    assert_eq!(profiles.lock().unwrap().open[0].request.service, "nginx");
 }

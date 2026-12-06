@@ -1,0 +1,42 @@
+# systemd: /etc/systemd/system/vigia-beyla.service, escrito pelo instalador de Linux do vigia
+# com `"apm": true` (o mesmo que packaging/kubernetes/apm faz num cluster, aqui numa máquina).
+# O Beyla 3 (eBPF, Grafana, Apache 2.0) da prateleira do vigia (`beyla-linux-<arch>` com `.sig`),
+# em /usr/local/bin/vigia-beyla, e a configuração ao lado deste arquivo em /etc/vigia-beyla.yaml.
+# O coletor (vigia-coletor.service) lê as métricas em 127.0.0.1:9400 e não ganha nenhuma
+# capacidade por isso.
+#
+# Nível 0 (e 1: numa máquina o SELinux em enforcing deixa um serviço de /usr/local/bin rodar como
+# `unconfined_service_t`, sem o rótulo que barra os contêineres): root, mas só com as capacidades
+# que a documentação do Beyla pede para observar aplicações. Nível 2 (kernel anterior ao 5.8,
+# ou o diagnóstico `node.preflight` pedindo): mais SYS_ADMIN, por `nivel-2.conf` em
+# /etc/systemd/system/vigia-beyla.service.d/. Nível 3: as duas linhas `CapabilityBoundingSet`
+# saem (root com tudo); é o último recurso.
+#
+#   systemctl daemon-reload && systemctl enable --now vigia-beyla
+[Unit]
+Description=vigia-beyla: as aplicações desta máquina vistas pelo eBPF, para o vigia-coletor
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/vigia-beyla
+Environment=BEYLA_CONFIG_PATH=/etc/vigia-beyla.yaml
+User=root
+Restart=always
+RestartSec=10
+
+# BPF e PERFMON: carregar os programas eBPF e ligá-los aos eventos do kernel; SYS_PTRACE,
+# DAC_READ_SEARCH e CHECKPOINT_RESTORE: ler os executáveis dos processos; NET_RAW: os filtros
+# de socket que leem o HTTP.
+CapabilityBoundingSet=CAP_BPF CAP_PERFMON CAP_SYS_PTRACE CAP_NET_RAW CAP_DAC_READ_SEARCH CAP_CHECKPOINT_RESTORE
+NoNewPrivileges=true
+ProtectHome=read-only
+PrivateTmp=true
+RuntimeDirectory=beyla
+# A porta das métricas abre em todas as interfaces (o Beyla não sabe escutar só no loopback):
+# o firewall do próprio systemd deixa entrar e sair só pelo loopback.
+IPAddressDeny=any
+IPAddressAllow=localhost
+
+[Install]
+WantedBy=multi-user.target

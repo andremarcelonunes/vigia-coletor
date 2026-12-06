@@ -1199,6 +1199,65 @@ fn the_installed_program_hands_over_to_a_newer_signed_one_and_comes_back_from_on
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// Como no contêiner do Kubernetes (packaging/kubernetes): o programa da imagem num lugar só
+/// de leitura (`readOnlyRootFilesystem`), o arquivo da máquina montado só para ler, e o `dir` no
+/// volume de estado. O vigia oferece uma versão; o coletor a baixa para o volume, sobe de novo
+/// no mesmo processo (exec: o contêiner não reinicia nem conta uma volta) e passa o bastão a ela.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn in_a_container_the_program_updates_on_the_state_volume_and_hands_over_without_a_restart() {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Command, Stdio};
+    let (url, vigia) = vigia();
+    let dir = temp("container");
+    let (image, etc, state) = (dir.join("image"), dir.join("etc"), dir.join("state"));
+    for d in [&image, &etc, &state] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let key_file = public_key_file(&dir, 1);
+    let exe = image.join("vigia-coletor");
+    std::fs::copy(env!("CARGO_BIN_EXE_vigia-coletor"), &exe).unwrap();
+    let conf = etc.join("vigia-coletor.conf");
+    std::fs::write(&conf, format!("vigia = {url}\nname = k8s-lab-apm\ndir = {}\ncollector.key = vgk_col\ncollector.every = 5\ncollector.allow = update\ncollector.update_key_file = {}\nheartbeat.off = yes\nsyslog.udp = 127.0.0.1:0\nsyslog.key = k\n", state.display(), key_file.display())).unwrap();
+    let read_only = |path: &std::path::Path, mode: u32| std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    for d in [&image, &etc] {
+        read_only(d, 0o555);
+    }
+    let ran = dir.join("ran");
+    let body = format!("#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'vigia-coletor 99.0.0'; exit 0; fi\necho \"$PPID $VIGIA_COLETOR_HANDED $*\" >> '{}'\nexec sleep 30\n", ran.display());
+    let sum = Sha256::digest(body.as_bytes()).iter().map(|b| format!("{b:02x}")).collect::<String>();
+    {
+        let mut v = vigia.lock().unwrap();
+        v.told = Some((1, "".into()));
+        v.program = Some(("99.0.0".into(), body.as_bytes().to_vec(), sum, Some(base64(&sign(1, body.as_bytes())))));
+    }
+    let mut installed = Command::new(&exe).arg("--config").arg(&conf).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    eventually("the hand-over to the version downloaded", || std::fs::read_to_string(&ran).is_ok_and(|t| !t.is_empty()));
+    // o pai do novo é o próprio processo da imagem: ninguém saiu, o contêiner não reiniciou
+    let line = std::fs::read_to_string(&ran).unwrap();
+    assert_eq!(line.trim(), format!("{} 1 --config {}", installed.id(), conf.display()));
+    assert!(installed.try_wait().unwrap().is_none());
+    // o novo está no volume, com a assinatura; a imagem ficou como estava
+    let programs = state.join("program");
+    assert_eq!(std::fs::read_to_string(programs.join("vigia-coletor-99.0.0")).unwrap(), body);
+    assert!(programs.join("vigia-coletor-99.0.0.sig").exists());
+    assert_eq!(std::fs::read_to_string(programs.join("current")).unwrap().trim(), "vigia-coletor-99.0.0");
+    let mut in_image: Vec<String> = std::fs::read_dir(&image).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    in_image.sort();
+    assert_eq!(in_image, ["vigia-coletor"]);
+    Command::new("kill").args(["-TERM", &installed.id().to_string()]).status().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while installed.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "the program of the image did not stop");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    for d in [&image, &etc] {
+        read_only(d, 0o755);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// Uma API do Kubernetes de mentira: as listas de um cluster pequeno, e o log de um contêiner,
 /// que devolve as mesmas linhas a cada conexão (o coletor tem de descartar as repetidas).
 fn kubernetes_api() -> (String, Arc<Mutex<Vec<String>>>) {

@@ -18,6 +18,7 @@
 pub(crate) mod expo;
 pub(crate) mod health;
 pub(crate) mod peers;
+pub(crate) mod preflight;
 pub(crate) mod profile;
 pub(crate) mod route;
 
@@ -212,6 +213,50 @@ pub(crate) trait PartOf {
     fn peer(&mut self, _namespace: &str, _host: &str, _port: Option<u16>, _system: Option<&str>) -> Peer {
         Peer::Unknown
     }
+
+    /// Numa máquina fora do Kubernetes (`Machine`): o nome dela e a aplicação de todos os
+    /// serviços dela. Lá não há namespace, e um destino que não se resolve fica pelo endereço.
+    fn machine(&self) -> Option<(&str, &str)> {
+        None
+    }
+}
+
+/// Uma máquina Linux comum com o Beyla ao lado, sem cluster: o serviço é o `service_name` do
+/// Beyla (o processo, ou o `OTEL_SERVICE_NAME` dele), o namespace fica vazio, a aplicação é o
+/// nome da máquina (ou `apm.application`), e o destino de uma chamada fica como `host:porta`
+/// (o loopback com o nome da máquina: `localhost:6379` de duas máquinas não é o mesmo nó).
+pub(crate) struct Machine {
+    pub name: String,
+    pub application: String,
+}
+
+impl Machine {
+    pub(crate) fn new(apm: &Apm) -> Machine {
+        let name = preflight::hostname();
+        Machine { application: apm.application.clone().unwrap_or_else(|| name.clone()), name }
+    }
+
+    /// O destino pelo endereço: `host:porta`, ou só o host sem porta.
+    fn address(&self, host: &str, port: Option<u16>) -> String {
+        let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+        let bare = host.trim_start_matches('[').trim_end_matches(']');
+        let loopback = bare == "localhost" || bare.ends_with(".localhost") || bare.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
+        let host = if loopback { self.name.to_ascii_lowercase() } else { host };
+        match port {
+            Some(p) => format!("{host}:{p}"),
+            None => host,
+        }
+    }
+}
+
+impl PartOf for Machine {
+    fn part_of(&mut self, _: &str, _: &str, _: &str) -> Option<String> {
+        None
+    }
+
+    fn machine(&self) -> Option<(&str, &str)> {
+        Some((&self.name, &self.application))
+    }
 }
 
 /// Sem API do cluster: a aplicação é o namespace, e só `localhost` se resolve.
@@ -327,6 +372,10 @@ fn first<'a>(labels: &'a BTreeMap<String, String>, names: &[&str]) -> &'a str {
 
 /// Quem é o serviço de uma série das métricas de aplicação.
 fn who(labels: &BTreeMap<String, String>, part_of: &mut dyn PartOf) -> Option<Who> {
+    if let Some((_, application)) = part_of.machine() {
+        let service = label(labels, "service_name");
+        return (!service.is_empty()).then(|| Who { service: service.to_string(), namespace: String::new(), application: application.to_string() });
+    }
     let namespace = first(labels, &["k8s_namespace_name"]);
     let (kind, workload) = [("deployments", "k8s_deployment_name"), ("statefulsets", "k8s_statefulset_name"), ("daemonsets", "k8s_daemonset_name")]
         .iter().map(|(kind, l)| (*kind, label(labels, l))).find(|(_, v)| !v.is_empty()).unwrap_or(("", ""));
@@ -419,6 +468,9 @@ pub(crate) struct Windowed {
 /// Junta a janela entre duas leituras nos fatos que ela dá.
 pub(crate) fn aggregate(apm: &Apm, now: &Scrape, before: &Scrape, cluster: &mut dyn PartOf) -> Windowed {
     let mut out = Windowed::default();
+    // Numa máquina sem cluster os namespaces não existem: tudo o que o Beyla mede é observado.
+    let on_machine = cluster.machine().map(|(name, application)| Machine { name: name.to_string(), application: application.to_string() });
+    let observed = |apm: &Apm, namespace: &str| on_machine.is_some() || watched(apm, namespace);
     // Quem é cada serviço pelo nome que o Beyla dá no grafo (`service_name` e
     // `service_namespace`), e pela carga (namespace e nome): a carga, o namespace e a aplicação.
     let mut known: HashMap<(String, String), Who> = HashMap::new();
@@ -449,7 +501,7 @@ pub(crate) fn aggregate(apm: &Apm, now: &Scrape, before: &Scrape, cluster: &mut 
             continue;
         }
         let Some(me) = who(labels, cluster) else { continue };
-        if !watched(apm, &me.namespace) {
+        if !observed(apm, &me.namespace) {
             continue;
         }
         let w = window(h, before.histograms.get(&(name.clone(), labels.clone())));
@@ -476,6 +528,21 @@ pub(crate) fn aggregate(apm: &Apm, now: &Scrape, before: &Scrape, cluster: &mut 
         let port = label(labels, "server_port").parse::<u16>().ok().filter(|p| *p > 0);
         let system = if db { first(labels, &["db_system_name", "db_system"]) } else if queue { first(labels, &["messaging_system"]) } else { "" };
         let system_node = |me: Who| Edge { from: me, to_service: if system.is_empty() { kind.to_string() } else { system.to_string() }, to_namespace: None, to_application: None, kind };
+        // Numa máquina sem cluster: o destino pelo endereço, o de fora como `external`.
+        if let Some(m) = &on_machine {
+            let edge = if host.is_empty() {
+                if !(db || queue) {
+                    continue;
+                }
+                system_node(me)
+            } else if !(db || queue) && !internal(host) {
+                Edge { from: me, to_service: host.to_ascii_lowercase(), to_namespace: None, to_application: None, kind: "external" }
+            } else {
+                Edge { from: me, to_service: m.address(host, port), to_namespace: None, to_application: None, kind }
+            };
+            out.edges.entry(edge).or_default().add(&w, error);
+            continue;
+        }
         let edge = match cluster.peer(&me.namespace, host, port, (!system.is_empty()).then_some(system)) {
             // O destino é uma carga do cluster: a ligação vai para ela (o próprio serviço não).
             Peer::Workload(t) if !(t.namespace == me.namespace && t.name == me.service) => {
@@ -536,7 +603,7 @@ pub(crate) fn aggregate(apm: &Apm, now: &Scrape, before: &Scrape, cluster: &mut 
         }
         let from = resolve(client, "client_service_namespace");
         let to = resolve(server, "server_service_namespace");
-        if from == to || !watched(apm, &to.namespace) || from_clients.contains(&(from.clone(), to.service.clone(), Some(to.namespace.clone()))) {
+        if from == to || !observed(apm, &to.namespace) || from_clients.contains(&(from.clone(), to.service.clone(), Some(to.namespace.clone()))) {
             continue;
         }
         let failed_key = (GRAPH_FAILED.to_string(), labels.clone());
@@ -639,9 +706,14 @@ impl Monitor {
     pub(crate) fn new(apm: Apm, cluster: Option<Kubernetes>, log: Arc<dyn Fn(&str) + Send + Sync>) -> Monitor {
         let ua = concat!("vigia-coletor/", env!("CARGO_PKG_VERSION"));
         let agent = ureq::AgentBuilder::new().timeout_connect(REQUEST).timeout(REQUEST).user_agent(ua).build();
-        let part_of: Box<dyn PartOf + Send> = match cluster.as_ref().and_then(|k| Workloads::new(k, log.clone())) {
-            Some(w) => Box::new(w),
-            None => Box::new(NoCluster),
+        // Sem cluster nenhum, uma máquina comum; com um cluster cuja API não se usa, a
+        // aplicação é o namespace.
+        let part_of: Box<dyn PartOf + Send> = match &cluster {
+            None => Box::new(Machine::new(&apm)),
+            Some(k) => match Workloads::new(k, log.clone()) {
+                Some(w) => Box::new(w),
+                None => Box::new(NoCluster),
+            },
         };
         let health = Arc::new(health::Health::new(apm.profiles.is_some(), std::time::Instant::now()));
         Monitor { apm, agent, before: None, part_of, log, said: None, local: Arc::default(), health }

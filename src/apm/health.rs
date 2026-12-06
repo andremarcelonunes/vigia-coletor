@@ -16,6 +16,8 @@ pub(crate) const BEYLA_QUIET: Duration = Duration::from_secs(2 * 60);
 struct State {
     /// Por que a última leitura do Beyla falhou, e desde quando falha; `None` quando respondeu.
     beyla: Option<(String, Instant)>,
+    /// O Beyla já respondeu alguma vez desde que o coletor subiu?
+    answered: bool,
     /// O perfilador é esperado (`apm.profiles`), e quando chegou a última pilha dele.
     profiler: bool,
     stacks: Option<Instant>,
@@ -27,7 +29,7 @@ pub(crate) struct Health(Mutex<State>);
 
 impl Health {
     pub(crate) fn new(profiler: bool, now: Instant) -> Health {
-        Health(Mutex::new(State { beyla: None, profiler, stacks: None, since: now }))
+        Health(Mutex::new(State { beyla: None, answered: false, profiler, stacks: None, since: now }))
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
@@ -38,7 +40,10 @@ impl Health {
     pub(crate) fn beyla(&self, read: Result<(), String>, at: Instant) {
         let mut s = self.state();
         s.beyla = match read {
-            Ok(()) => None,
+            Ok(()) => {
+                s.answered = true;
+                None
+            }
             Err(why) => Some((why, s.beyla.as_ref().map_or(at, |(_, since)| *since))),
         };
     }
@@ -46,6 +51,17 @@ impl Health {
     /// Chegou um pedido do perfilador com pilhas.
     pub(crate) fn stacks(&self, at: Instant) {
         self.state().stacks = Some(at);
+    }
+
+    /// O que diz que o Beyla ou o perfilador não sobem por falta de permissão, para o
+    /// diagnóstico do nó (`preflight`): o Beyla que nunca respondeu nos `BEYLA_QUIET` depois de
+    /// o coletor subir (o motivo da última leitura), e o perfilador esperado calado por
+    /// `PROFILER_QUIET`. Um Beyla que respondeu e depois parou não é permissão.
+    pub(crate) fn silent(&self, now: Instant) -> (Option<String>, bool) {
+        let s = self.state();
+        let beyla = s.beyla.as_ref().filter(|_| !s.answered && now.saturating_duration_since(s.since) >= BEYLA_QUIET).map(|(why, _)| why.clone());
+        let profiler = s.profiler && now.saturating_duration_since(s.stacks.unwrap_or(s.since)) >= PROFILER_QUIET;
+        (beyla, profiler)
     }
 
     /// O que não está bem, numa linha para quem instala; `None` quando tudo serve.
@@ -100,5 +116,27 @@ mod tests {
         let t0 = Instant::now();
         let h = Health::new(false, t0);
         assert_eq!(h.problem(t0 + Duration::from_secs(3600)), None);
+        assert_eq!(h.silent(t0 + Duration::from_secs(3600)), (None, false));
+    }
+
+    #[test]
+    fn the_silence_that_tells_the_level_is_only_from_the_start() {
+        let t0 = Instant::now();
+        let refused = || Err("Beyla sem resposta em http://127.0.0.1:9400/metrics (connection refused)".to_string());
+        let h = Health::new(true, t0);
+        h.beyla(refused(), t0 + Duration::from_secs(10));
+        // dois minutos depois de subir, sem resposta nunca: o Beyla não subiu
+        assert_eq!(h.silent(t0 + Duration::from_secs(119)), (None, false));
+        let (beyla, profiler) = h.silent(t0 + BEYLA_QUIET);
+        assert!(beyla.unwrap().contains("connection refused") && !profiler);
+        // o perfilador calado cinco minutos
+        assert!(h.silent(t0 + PROFILER_QUIET).1);
+        h.stacks(t0 + PROFILER_QUIET);
+        assert!(!h.silent(t0 + PROFILER_QUIET + Duration::from_secs(1)).1);
+        // um Beyla que respondeu e depois caiu não é falta de permissão
+        let h = Health::new(false, t0);
+        h.beyla(Ok(()), t0 + Duration::from_secs(60));
+        h.beyla(refused(), t0 + Duration::from_secs(120));
+        assert_eq!(h.silent(t0 + Duration::from_secs(900)), (None, false));
     }
 }

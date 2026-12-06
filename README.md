@@ -336,6 +336,7 @@ apm.every = 60                                    # de 15 a 600 s
 apm.namespaces = loja, pag*                        # vazio, todos menos os de sistema
 apm.exclude_namespaces = *-test
 apm.cluster = prd                                  # por omissão o site, senão o nome do coletor
+apm.application = erp                              # só fora do Kubernetes; por omissão o nome da máquina
 ```
 
 Os namespaces de sistema (`kube-system`, `kube-public`, `kube-node-lease` e `*-system`) ficam
@@ -453,6 +454,39 @@ aplicar o que o vigia responder, e precisa estar cadastrado lá com ela): "APM: 
 resposta em http://127.0.0.1:9400/metrics (...)", ou "APM: perfilador nunca enviou pilhas" / "sem
 enviar pilhas há N min" (5 minutos sem nada, e ele manda a cada 5 s), cada um com o contêiner
 cujo log olhar e o nível que talvez falte. Vazio quando os dois servem.
+
+**O diagnóstico do nó (`node.preflight`).** Com `apm.enabled`, o coletor olha o nó ao subir, a
+cada minuto, e manda o fato à fonte de `apm.key` ao subir, a cada hora e quando o que ele diz
+muda: `{type: "node.preflight", resource_id: "preflight:<cluster>/<nó>", cluster (só no
+Kubernetes), node, os, os_image, kernel, arch, btf, selinux ("enforcing" | "permissive" | "off"),
+perf_event_paranoid, kptr_restrict, cap_bpf (kernel 5.8 ou mais novo), tracefs, level_needed
+(0 a 2), reasons: [...]}`, com `ttl_seconds` de 2 horas. No pod, os arquivos do kernel são os do
+nó (`/proc/sys/kernel/*`, `/sys/kernel/btf/vmlinux`, `/sys/fs/selinux/enforce`; o tracefs vem
+montado só para ler e só se olha o tipo dele); o nome do nó vem de `NODE_NAME` (a API
+descendente, no manifesto) e o sistema (`osImage`) e a arquitetura, de `GET /api/v1/nodes/<nó>`.
+Sem `/sys/fs/selinux` no contêiner, um rótulo SELinux no processo (`.../container_t`) diz que o
+SELinux está ligado, e ele é tomado como enforcing. Numa máquina, tudo vem dela mesma. O nível:
+1 para Bottlerocket ou SELinux em enforcing; 2 para kernel anterior ao 5.8, ou quando o Beyla
+nunca respondeu nos 2 minutos depois de o coletor subir, ou o perfilador não mandou pilhas em 5.
+No Kubernetes o silêncio é julgado pelo que o contêiner `beyla` ou `profiler` diz no pod
+(`POD_NAME`, `POD_NAMESPACE`; o fim do log entra na mensagem pelo `FallbackToLogsOnError`): falta
+de permissão ("operation not permitted", "capabilities") sobe o nível e vai junto ao motivo;
+outra coisa (morto por memória, imagem que não baixa) não sobe. O nível 3 não sai daqui. O log do
+coletor diz a mesma coisa numa linha ("apm: this node needs level 2: ...").
+
+**Numa máquina Linux, sem Kubernetes.** O mesmo coletor, com o Beyla e o perfilador como
+serviços do systemd ao lado ([`packaging/linux/`](packaging/linux): `vigia-beyla.service`,
+`vigia-perfilador.service`, as configurações deles e `nivel-2.conf`, que o instalador do vigia
+copia), lê o Beyla em `127.0.0.1:9400` e recebe o perfilador em `127.0.0.1:9401` como no
+cluster. Sem API de cluster (sem conta de serviço nem `kubernetes.*`), o serviço é o
+`service_name` do Beyla (o executável, ou o `OTEL_SERVICE_NAME` do processo), o namespace fica
+vazio, a aplicação é o nome da máquina (ou `apm.application`), e `apm.namespaces` não se aplica.
+O destino de uma chamada fica pelo endereço, `host:porta` (o loopback com o nome da máquina:
+`localhost:6379` vira `<máquina>:6379`); o de fora segue `external`. Um pedido de perfil diz só o
+serviço, e as pilhas que valem são as dos processos com esse executável, esse `service.name`, ou
+na unidade do systemd com esse nome (de `/proc/<pid>/cgroup`); `elsewhere` nunca se aplica. Os
+serviços do Beyla e do perfilador rodam como root só com as capacidades do nível (o coletor não
+ganha nenhuma) e só falam pelo loopback (`IPAddressAllow=localhost`).
 
 **No EKS.**
 
@@ -686,7 +720,7 @@ da máquina, e a descoberta da rede inferida.
 - **A troca de configuração para e sobe as entradas.** A fila em disco não se perde, mas o
   que chegar por UDP durante a troca (uma fração de segundo) se perde.
 - **O que vem de longe pode ter senhas de SNMP.** No vigia, fica cifrado se ele tiver a chave (`-secret-key-file`), e só quem pode alterar o lê. No coletor, fica em `dir/remote.conf`, em texto, num arquivo que só o usuário do coletor lê.
-- **Trocar o próprio programa** só onde a máquina deixou (`collector.allow = update`), e só por um programa assinado pela chave de lançamento. O coletor confere, nesta ordem, a assinatura (que o vigia repassa em `X-Vigia-Collector-Program-Signature`) com a chave compilada nele (`packaging/lancamento.pub`) ou com a da máquina (`collector.update_key_file`, só no arquivo dela), o SHA-256 que o vigia diz, e que o programa novo roda e é a versão pedida. Um programa que não confere é recusado ("the program offered is not signed by the release key") e o motivo aparece na tela do vigia. Onde o arquivo em uso pode ser escrito (uma instalação à mão, em `/usr/local/bin`), o novo toma o lugar dele. Onde não pode (o do pacote, em `/usr/bin`), o novo vai para `dir/program/` (`vigia-coletor-<versão>`, a assinatura ao lado, e `current` com o nome do que vale; ficam as duas versões mais novas), e o instalado, ao subir, passa o bastão a ele: confere de novo a assinatura e que a versão é mais nova que a sua, sobe-o como processo filho com os mesmos argumentos, repassa a parada e espera. Se o novo cai nos primeiros 60 segundos duas vezes seguidas, vai para `dir/program/failed`, não é buscado de novo (o vigia fica sabendo em `status.error`), e o bastão volta à versão anterior ou ao instalado. Um pacote novo instalado por cima apaga `dir/program/`. No Windows o serviço (`--service`) passa o bastão do mesmo jeito: o filho roda como programa de console, sem `--service`, na conta do serviço, e a parada pedida ao serviço chega a ele como CTRL_BREAK (terminado se não sai em 10 segundos); onde o serviço pode escrever o próprio programa (`%ProgramData%\vigia-coletor\vigia-coletor.exe`, do instalador), o novo toma o lugar dele, e o Windows sobe o serviço de novo.
+- **Trocar o próprio programa** só onde a máquina deixou (`collector.allow = update`), e só por um programa assinado pela chave de lançamento. O coletor confere, nesta ordem, a assinatura (que o vigia repassa em `X-Vigia-Collector-Program-Signature`) com a chave compilada nele (`packaging/lancamento.pub`) ou com a da máquina (`collector.update_key_file`, só no arquivo dela), o SHA-256 que o vigia diz, e que o programa novo roda e é a versão pedida. Um programa que não confere é recusado ("the program offered is not signed by the release key") e o motivo aparece na tela do vigia. Onde o arquivo em uso pode ser escrito (uma instalação à mão, em `/usr/local/bin`), o novo toma o lugar dele. Onde não pode (o do pacote, em `/usr/bin`), o novo vai para `dir/program/` (`vigia-coletor-<versão>`, a assinatura ao lado, e `current` com o nome do que vale; ficam as duas versões mais novas), e o instalado, ao subir, passa o bastão a ele: confere de novo a assinatura e que a versão é mais nova que a sua, sobe-o como processo filho com os mesmos argumentos, repassa a parada e espera. Se o novo cai nos primeiros 60 segundos duas vezes seguidas, vai para `dir/program/failed`, não é buscado de novo (o vigia fica sabendo em `status.error`), e o bastão volta à versão anterior ou ao instalado. Um pacote novo instalado por cima apaga `dir/program/`. No contêiner da imagem (Kubernetes, `collector.allow = update` nos arquivos de `packaging/kubernetes`) é o mesmo caminho: a raiz é só de leitura, então o novo (o binário estático, como o da imagem) vai para `dir/program/`, no volume de estado; o coletor sobe de novo no mesmo processo (exec) e o da imagem passa o bastão a ele, sem o contêiner sair nem contar uma reinicialização. Como PID 1, o da imagem trata o TERM (o kernel não entrega ao PID 1 um sinal sem tratador) e para pela fila, ou repassa ao filho. Um pod recriado começa do da imagem e baixa de novo. No Windows o serviço (`--service`) passa o bastão do mesmo jeito: o filho roda como programa de console, sem `--service`, na conta do serviço, e a parada pedida ao serviço chega a ele como CTRL_BREAK (terminado se não sai em 10 segundos); onde o serviço pode escrever o próprio programa (`%ProgramData%\vigia-coletor\vigia-coletor.exe`, do instalador), o novo toma o lugar dele, e o Windows sobe o serviço de novo.
 - A gestão de longe foi testada com um coletor e um vigia de verdade nesta máquina, inclusive a troca do programa; não através de um proxy.
 
 - **Os testes rodam em Linux, Windows e macOS** a cada mudança (`.github/workflows/ci.yml`), e uma etiqueta de versão publica os binários, os pacotes e a imagem. Como serviço, o coletor sobe a cada versão no Linux e no Windows da rotina de build. Com equipamentos de verdade, ainda não rodou.

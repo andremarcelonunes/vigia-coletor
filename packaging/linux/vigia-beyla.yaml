@@ -1,0 +1,38 @@
+# /etc/vigia-beyla.yaml: o Beyla 3 numa máquina Linux comum, sem Kubernetes. Observa os
+# processos da máquina, menos os do sistema; o serviço de cada um é o `service_name` que o Beyla
+# dá (o nome do executável, ou o OTEL_SERVICE_NAME do processo), e o coletor põe a aplicação (o
+# nome da máquina, ou `apm.application`) e deixa o namespace vazio. Os destinos das chamadas
+# ficam como o processo os chamou (`host:porta`): não há API de cluster para resolvê-los.
+discovery:
+  instrument:
+    - exe_path: "*"
+  # Os do sistema, os do próprio vigia e os agentes: nada disso é aplicação.
+  exclude_instrument:
+    - exe_path: "*/systemd*"
+    - exe_path: "*/sshd*"
+    - exe_path: "*/rsyslogd"
+    - exe_path: "*/cron"
+    - exe_path: "*/chronyd"
+    - exe_path: "*/dbus-*"
+    - exe_path: "*/polkitd"
+    - exe_path: "*/snapd"
+    - exe_path: "*/multipathd"
+    - exe_path: "*/lib/systemd/*"
+    - exe_path: "*/containerd*"
+    - exe_path: "*/dockerd"
+    - exe_path: "*/k3s"
+    - exe_path: "*/kubelet"
+    - exe_path: "*/vigia-*"
+routes:
+  unmatched: heuristic
+name_resolver:
+  sources: [rdns]
+attributes:
+  kubernetes:
+    enable: false
+metrics:
+  features:
+    - application_red
+prometheus_export:
+  port: 9400
+  instrumentations: [http, grpc, sql, redis, kafka, mongo, memcached, nats, amqp, mqtt, couchbase, aerospike, sunrpc, genai]

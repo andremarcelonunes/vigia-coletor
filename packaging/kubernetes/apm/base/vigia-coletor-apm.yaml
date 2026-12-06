@@ -18,7 +18,8 @@
 #   1. troque o endereço do vigia, o nome do cluster e os namespaces no ConfigMap
 #      (`apm.namespaces` no do coletor e `discovery.instrument` no do Beyla dizem o mesmo) e o
 #      nome do cluster também em OTEL_EBPF_KUBE_CLUSTER_NAME, no contêiner do Beyla;
-#   2. ponha a chave da fonte de observação no Secret;
+#   2. ponha a chave do coletor no Secret (a da tela do coletor, no vigia: com ela ele manda os
+#      fatos à fonte de observação e se atualiza);
 #   3. kubectl apply -k packaging/kubernetes/apm/base (ou -f com este arquivo). As variantes
 #      ao lado (`../no-profiler`, sem o perfilador) partem desta.
 #
@@ -75,7 +76,8 @@ subjects:
     name: vigia-coletor-apm
     namespace: vigia
 ---
-# A chave da fonte de observação no vigia (a que recebe apm.red e apm.edge).
+# A chave do coletor no vigia: com ela ele se apresenta, se atualiza e manda apm.red, apm.edge,
+# apm.profile e node.preflight à fonte de observação.
 apiVersion: v1
 kind: Secret
 metadata:
@@ -83,7 +85,7 @@ metadata:
   namespace: vigia
 type: Opaque
 stringData:
-  key: TROQUE-PELA-CHAVE-DA-FONTE-OBSERVACAO
+  key: TROQUE-PELA-CHAVE-DO-COLETOR
 ---
 apiVersion: v1
 kind: ConfigMap
@@ -91,13 +93,18 @@ metadata:
   name: vigia-coletor-apm
   namespace: vigia
 data:
-  # O arquivo da máquina do coletor: só as aplicações.
+  # O arquivo da máquina do coletor: só as aplicações. `collector.allow = update`: ele se
+  # atualiza pela prateleira assinada, como numa filial. O programa novo vai para o volume de
+  # estado (`dir`), já que a raiz do contêiner é só de leitura, e o da imagem passa o bastão a
+  # ele no mesmo processo, sem o contêiner reiniciar. Um pod recriado volta ao da imagem e
+  # baixa de novo. O Beyla e o perfilador mudam só com um manifesto novo.
   vigia-coletor.conf: |
     vigia = https://vigia.example.com/api
     name = k8s-prd-apm
     dir = /var/lib/vigia-coletor
+    collector.key_file = /etc/vigia/key
+    collector.allow = update
     apm.enabled = yes
-    apm.key_file = /etc/vigia/key
     apm.cluster = prd
     apm.every = 60
     # vazio, todos menos os de sistema (kube-system, kube-public, kube-node-lease, *-system)
@@ -204,6 +211,21 @@ spec:
       containers:
         - name: vigia-coletor
           image: ghcr.io/andremarcelonunes/vigia-coletor:latest
+          # Para o diagnóstico do nó (node.preflight): o nome do nó, e o pod, para ler o estado
+          # dos contêineres beyla e profiler quando eles não respondem.
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
           securityContext:
             runAsNonRoot: true
             runAsUser: 65532
@@ -231,6 +253,11 @@ spec:
               readOnly: true
             - name: state
               mountPath: /var/lib/vigia-coletor
+            # Só para saber se o nó tem o tracefs (o tipo do sistema de arquivos): o diretório é
+            # do root e o coletor não o lê.
+            - name: tracefs
+              mountPath: /sys/kernel/tracing
+              readOnly: true
         # O Beyla e o perfilador ficam sem `seccompProfile`: nem a documentação de um nem a do
         # outro diz que o RuntimeDefault serve (o filtro padrão do runtime pode barrar a chamada
         # bpf() sem SYS_ADMIN); o Beyla só mostra perfis próprios, pelo Security Profiles
@@ -368,8 +395,8 @@ spec:
         - name: tracefs
           hostPath:
             path: /sys/kernel/tracing
-        # A fila em disco; troque por um volume persistente para não perder o que estava na
-        # fila quando o pod é recriado.
+        # A fila em disco e as versões do coletor baixadas (`program/`); troque por um volume
+        # persistente para não perder o que estava na fila quando o pod é recriado.
         - name: state
           emptyDir:
             sizeLimit: 256Mi

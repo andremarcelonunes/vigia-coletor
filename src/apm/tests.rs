@@ -86,7 +86,7 @@ fn second_scrape() -> String {
 }
 
 pub(crate) fn apm() -> Apm {
-    Apm { every: 60, metrics_url: "http://127.0.0.1:9400/metrics".into(), namespaces: vec![], exclude_namespaces: vec![], cluster: "lab".into(), profiles: None,
+    Apm { every: 60, metrics_url: "http://127.0.0.1:9400/metrics".into(), namespaces: vec![], exclude_namespaces: vec![], cluster: "lab".into(), application: None, profiles: None,
           input: Input { udp: None, tcp: None, source: "observacao".into(), key: "k".into() } }
 }
 
@@ -111,7 +111,7 @@ fn buckets(f: &Value) -> Vec<(Option<f64>, u64)> {
 #[test]
 fn the_first_scrape_only_primes_and_the_second_gives_the_window() {
     let apm = apm();
-    let mut m = Monitor::new(apm.clone(), None, Arc::new(|_: &str| {}));
+    let mut m = Monitor::new(apm.clone(), Some(crate::kubernetes::tests::cluster("http://127.0.0.1:9")), Arc::new(|_: &str| {}));
     let (url, body) = serve();
     m.apm.metrics_url = url;
     *body.lock().unwrap() = first_scrape();
@@ -458,4 +458,53 @@ fn a_service_whose_workload_is_unknown_is_an_edge_to_its_name_never_dropped() {
         ("redis".to_string(), None, "database", 3.0),
         ("web".to_string(), Some("loja".to_string()), "service", 2.0),
     ], "{edges:?}");
+}
+
+/// Os rótulos de um processo numa máquina sem Kubernetes, como o Beyla os põe: só o
+/// `service_name` (o executável, ou o OTEL_SERVICE_NAME dele).
+fn process(service: &str) -> String {
+    format!("instance=\"vm-1:{service}\",job=\"{service}\",service_name=\"{service}\",service_namespace=\"\",telemetry_sdk_language=\"go\"")
+}
+
+#[test]
+fn on_a_machine_the_service_is_the_process_the_application_the_machine_and_peers_go_by_address() {
+    let mut t = hist("http_server_request_duration_seconds", &format!("{},http_request_method=\"GET\",http_response_status_code=\"200\",http_route=\"/pedidos/123\"", process("loja")),
+                     [0, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10], 0.05);
+    let client = |host: &str, port: &str| format!("{},http_request_method=\"GET\",http_response_status_code=\"200\",server_address=\"{host}\",server_port=\"{port}\"", process("loja"));
+    t += &hist("http_client_request_duration_seconds", &client("127.0.0.1", "8081"), [0, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3], 0.01);
+    t += &hist("http_client_request_duration_seconds", &client("10.0.0.7", "8080"), [0, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2], 0.01);
+    t += &hist("http_client_request_duration_seconds", &client("api.correios.com.br", "443"), [0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1], 0.2);
+    t += &hist("db_client_operation_duration_seconds", &format!("{},db_operation_name=\"SELECT\",db_system_name=\"postgresql\",error_type=\"\",server_address=\"db.interno\",server_port=\"5432\"", process("loja")),
+               [0, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5], 0.02);
+    t += &hist("db_client_operation_duration_seconds", &format!("{},db_operation_name=\"GET\",db_system_name=\"redis\",error_type=\"\",server_address=\"localhost\",server_port=\"6379\"", process("loja")),
+               [0, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4], 0.01);
+    // `apm.namespaces` não vale numa máquina: lá não há namespace
+    let mut a = apm();
+    a.namespaces = vec!["loja".into()];
+    a.cluster = "vm-1".into();
+    let mut machine = Machine { name: "vm-1".into(), application: "vm-1".into() };
+    let w = aggregate(&a, &scrape(&t), &Scrape::default(), &mut machine);
+    let facts: Vec<Value> = facts(&a, &w, SystemTime::UNIX_EPOCH, 60).iter().map(|f| crate::json::parse(f).unwrap()).collect();
+    let red = find(&facts, "apm.red", "apm:vm-1:/loja", Some("/pedidos/{id}"));
+    assert_eq!((red.get("service").text(), red.get("namespace").text(), red.get("application").text(), red.get("calls").number()), (Some("loja"), Some(""), Some("vm-1"), Some(10.0)));
+    let edges: Vec<(String, Option<String>, &str, f64)> = w.edges.iter().map(|(e, t)| (e.to_service.clone(), e.to_namespace.clone(), e.kind, t.calls)).collect();
+    assert_eq!(edges, vec![
+        ("10.0.0.7:8080".to_string(), None, "service", 2.0),
+        ("api.correios.com.br".to_string(), None, "external", 1.0),
+        ("db.interno:5432".to_string(), None, "database", 5.0),
+        ("vm-1:6379".to_string(), None, "database", 4.0),
+        ("vm-1:8081".to_string(), None, "service", 3.0),
+    ], "{edges:?}");
+    assert!(w.edges.keys().all(|e| e.from.application == "vm-1" && e.from.namespace.is_empty()));
+    // a aplicação dita pelo operador
+    let mut named = Machine { name: "vm-1".into(), application: "erp".into() };
+    let w = aggregate(&a, &scrape(&t), &Scrape::default(), &mut named);
+    assert!(w.red.keys().all(|(who, _, _)| who.application == "erp"));
+    let c = crate::config::parse("vigia = https://v\ndir = /q\napm.key = k\napm.enabled = yes\napm.application = erp\n", &|_: &str| None);
+    #[cfg(not(windows))]
+    assert_eq!(c.unwrap().apm.unwrap().application.as_deref(), Some("erp"));
+    #[cfg(windows)]
+    assert!(c.is_err());
+    #[cfg(not(windows))]
+    assert!(crate::config::parse("vigia = https://v\ndir = /q\napm.key = k\napm.enabled = yes\napm.application = um erp\n", &|_: &str| None).unwrap_err().0.contains("`apm.application`"));
 }
