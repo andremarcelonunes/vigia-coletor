@@ -100,6 +100,63 @@ fn recorded_stacks_read_root_to_leaf() {
     assert_eq!(s[3].container, "aaaabbbbccccddddeeeeffff0000111122223333444455556666777788889999");
 }
 
+/// Um pedido real do `otelcol-ebpf-profiler` 0.166.0 (OTLP de perfis v1development, como o
+/// exportador otlphttp o manda com `encoding: json`), capturado num k3s e reduzido a dois
+/// recursos: o coredns (Go, duas amostras) e um redis-server (C, uma). Os atributos do recurso
+/// vêm com a chave e o texto pelo índice no dicionário (`keyStrindex`, `stringValueStrindex`),
+/// e não com `key` e `stringValue`: era por isso que nenhuma pilha casava com o contêiner.
+const PROFILER_0_166: &str = include_str!("fixtures/profiler-0.166.json");
+const COREDNS: &str = "aaaa0000bbbb1111cccc2222dddd3333eeee4444ffff5555aaaa6666bbbb7777";
+
+#[test]
+fn the_profiler_0_166_puts_resource_attributes_in_the_dictionary() {
+    let v = crate::json::parse(PROFILER_0_166).unwrap();
+    let s = stacks(&v);
+    assert_eq!(s.len(), 3);
+    assert_eq!(s.iter().filter(|s| s.container == COREDNS).count(), 2);
+    assert_eq!(s[2].container, "1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd");
+    // Go: da raiz (runtime.goexit) à folha no kernel
+    assert_eq!(s[0].frames.first().map(String::as_str), Some("runtime.goexit"));
+    assert!(s[0].frames.iter().any(|f| f == "github.com/miekg/dns.(*Server).serveUDP"), "{:?}", s[0].frames);
+    assert_eq!((s[0].timestamps.as_slice(), s[0].value), (&[1_796_565_755_659_130_273u64][..], 1));
+    // um perfil do coredns pelo id do contêiner leva as duas amostras, com quadros de verdade
+    let mut p = Profiles::default();
+    let start = 1_796_565_750;
+    p.open.push(Window { request: Request { id: "p-2".into(), cluster: "lab".into(), namespace: "kube-system".into(), service: "coredns".into(), seconds: 30 },
+                         start: t(start), end: t(start + 30), containers: [COREDNS.to_string()].into(), root: Node::default(), samples: 0, heard: false });
+    p.ingest(&s, t(start + 10));
+    let done = p.due(t(start + 30) + LAG);
+    let fact = finished(&done[0], "lab");
+    // (fundo demais para o `parse` do coletor, que só lê respostas rasas: lê-se o texto)
+    assert!(fact.contains(r#""samples":2,"state":"done","flame":{"name":"coredns","value":2,"children":[{"name":"runtime.goexit","value":2,"#), "{fact}");
+    assert!(fact.contains(r#""name":"github.com/coredns/coredns/core/dnsserver.(*Server).ServePacket""#));
+    // e o fato vai como objeto, não como texto, dentro do evento
+    assert!(crate::json::is_object(&fact));
+}
+
+#[test]
+fn a_stack_too_deep_keeps_the_leaf_and_still_goes_as_an_object() {
+    let mut root = Node::default();
+    let frames: Vec<String> = (0..300).map(|i| format!("f{i}")).collect();
+    root.add(&frames, 2);
+    let mut node = &root;
+    let mut depth = 0;
+    while let Some((name, child)) = node.children.iter().next() {
+        if depth == 0 {
+            assert_eq!(name, DEEPER);
+        }
+        node = child;
+        depth += 1;
+    }
+    assert_eq!(depth, MAX_DEPTH);
+    assert_eq!(node.value, 2);
+    let r = Request { id: "p".into(), cluster: "lab".into(), namespace: "loja".into(), service: "frete".into(), seconds: 30 };
+    let fact = fact(&r, "lab", t(0), 2, "done", None, &root.json("frete", MAX_FRAMES));
+    // ficam os 99 quadros mais perto da folha: f201 a f299
+    assert!(fact.contains(r#""name":"f299""#) && fact.contains(r#""name":"f201""#) && !fact.contains(r#""name":"f200""#));
+    assert!(crate::json::is_object(&fact), "a deep flame must still pass as an object");
+}
+
 #[test]
 fn a_window_takes_only_its_service_and_its_seconds() {
     let mut p = Profiles::default();

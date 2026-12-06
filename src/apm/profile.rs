@@ -25,6 +25,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub(crate) const MAX_FRAMES: usize = 2000;
 /// O nome do quadro que junta o que passou do teto.
 pub(crate) const OTHERS: &str = "outros";
+/// A profundidade máxima de uma pilha na árvore: de uma mais funda ficam os quadros mais perto
+/// da folha (onde o tempo é gasto), abaixo de um quadro `DEEPER`. O fato passa adiante como
+/// objeto só até uns 240 níveis de JSON, dois por quadro.
+pub(crate) const MAX_DEPTH: usize = 100;
+/// O quadro no lugar dos de fora de uma pilha funda demais.
+pub(crate) const DEEPER: &str = "[mais fundo]";
 /// Quanto se espera, depois do fim da janela, pelas pilhas que o perfilador ainda não mandou
 /// (ele manda a cada 5 s, com um desvio).
 pub(crate) const LAG: Duration = Duration::from_secs(12);
@@ -47,6 +53,13 @@ impl Node {
     pub(crate) fn add(&mut self, frames: &[String], value: u64) {
         self.value += value;
         let mut node = self;
+        let frames = if frames.len() > MAX_DEPTH {
+            node = node.children.entry(DEEPER.to_string()).or_default();
+            node.value += value;
+            &frames[frames.len() - (MAX_DEPTH - 1)..]
+        } else {
+            frames
+        };
         for frame in frames {
             node = node.children.entry(frame.clone()).or_default();
             node.value += value;
@@ -148,8 +161,9 @@ fn index(v: &Value) -> usize {
     v.number().map(|n| n as usize).or_else(|| v.text().and_then(|t| t.parse().ok())).unwrap_or(0)
 }
 
+/// Um inteiro de 64 bits: do texto sem passar por `f64`, que perde os nanossegundos.
 fn int(v: &Value) -> Option<u64> {
-    v.number().map(|n| n as u64).or_else(|| v.text().and_then(|t| t.parse().ok()))
+    v.text().and_then(|t| t.trim().parse().ok()).or_else(|| v.number().map(|n| n as u64))
 }
 
 /// Um campo pelo nome em camelCase ou em snake_case (os dois valem no OTLP em JSON).
@@ -158,9 +172,25 @@ fn field<'a>(v: &'a Value, camel: &str, snake: &str) -> &'a Value {
     if got.is_null() { v.get(snake) } else { got }
 }
 
-fn any_text(v: &Value) -> Option<String> {
+/// O texto de um `AnyValue`: o texto, o inteiro, ou (o OTLP de perfis a partir da v1.8) o
+/// índice do texto no dicionário (`stringValueStrindex`).
+fn any_text(v: &Value, string: &dyn Fn(usize) -> String) -> Option<String> {
     field(v, "stringValue", "string_value").text().map(str::to_string)
         .or_else(|| int(field(v, "intValue", "int_value")).map(|n| n.to_string()))
+        .or_else(|| {
+            let i = field(v, "stringValueStrindex", "string_value_strindex");
+            (!i.is_null()).then(|| string(index(i)))
+        })
+}
+
+/// Um atributo (`KeyValue`), com a chave escrita (`key`) ou pelo índice no dicionário
+/// (`keyStrindex`): o perfilador põe assim também os atributos do recurso.
+fn key_value(a: &Value, string: &dyn Fn(usize) -> String) -> Option<(String, String)> {
+    let key = a.get("key").text().map(str::to_string).unwrap_or_else(|| string(index(field(a, "keyStrindex", "key_strindex"))));
+    if key.is_empty() {
+        return None;
+    }
+    Some((key, any_text(a.get("value"), string)?))
 }
 
 /// As pilhas de um `ExportProfilesServiceRequest` em JSON (o formato do OTLP de perfis em
@@ -169,16 +199,13 @@ pub(crate) fn stacks(request: &Value) -> Vec<Stack> {
     let dict = request.get("dictionary");
     let strings: Vec<&str> = field(dict, "stringTable", "string_table").items().iter().map(|s| s.text().unwrap_or("")).collect();
     let string = |i: usize| strings.get(i).copied().unwrap_or("");
+    let owned = |i: usize| string(i).to_string();
     let functions = field(dict, "functionTable", "function_table").items();
     let locations = field(dict, "locationTable", "location_table").items();
     let mappings = field(dict, "mappingTable", "mapping_table").items();
     let stack_table = field(dict, "stackTable", "stack_table").items();
     let attributes = field(dict, "attributeTable", "attribute_table").items();
-    let attribute = |i: usize| -> Option<(String, String)> {
-        let a = attributes.get(i)?;
-        let key = a.get("key").text().map(str::to_string).unwrap_or_else(|| string(index(field(a, "keyStrindex", "key_strindex"))).to_string());
-        Some((key, any_text(a.get("value"))?))
-    };
+    let attribute = |i: usize| -> Option<(String, String)> { key_value(attributes.get(i)?, &owned) };
     // O nome de um quadro: a função; sem ela (código nativo sem símbolos), o arquivo.
     let frame_names = |location: usize| -> Vec<String> {
         let Some(loc) = locations.get(location) else { return vec!["[desconhecido]".into()] };
@@ -197,8 +224,8 @@ pub(crate) fn stacks(request: &Value) -> Vec<Stack> {
     for rp in field(request, "resourceProfiles", "resource_profiles").items() {
         let mut resource: BTreeMap<String, String> = BTreeMap::new();
         for kv in rp.get("resource").get("attributes").items() {
-            if let (Some(k), Some(v)) = (kv.get("key").text(), any_text(kv.get("value"))) {
-                resource.insert(k.to_string(), v);
+            if let Some((k, v)) = key_value(kv, &owned) {
+                resource.insert(k, v);
             }
         }
         for sp in field(rp, "scopeProfiles", "scope_profiles").items() {
@@ -484,7 +511,10 @@ impl Poller {
     pub(crate) fn cycle(&mut self, now: SystemTime, emit: &mut dyn FnMut(String)) {
         let done = self.profiles.lock().unwrap_or_else(|e| e.into_inner()).due(now);
         for w in done {
-            emit(finished(&w, &self.cluster));
+            let fact = finished(&w, &self.cluster);
+            (self.log)(&format!("apm: profile {} of {}/{} finished: {} samples from {} containers, {} bytes",
+                                w.request.id, w.request.namespace, w.request.service, w.samples, w.containers.len(), fact.len()));
+            emit(fact);
         }
         let path = format!("/collectors/{}/requests", crate::kubernetes::encode(&self.name));
         let body = match self.sink.ask(&path, &self.key) {

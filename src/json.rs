@@ -124,9 +124,13 @@ fn string(b: &[u8], at: &mut usize) -> bool {
     false
 }
 
+/// Quantos níveis um objeto passado adiante pode ter: o gráfico de chamas de um perfil é uma
+/// árvore funda (dois níveis por quadro, até `apm::profile::MAX_DEPTH` quadros).
+const MAX_DEPTH: u8 = 240;
+
 fn value(b: &[u8], at: &mut usize, depth: u8) -> bool {
     skip(b, at);
-    if depth > 32 {
+    if depth > MAX_DEPTH {
         return false;
     }
     let ok = match b.get(*at) {
@@ -485,7 +489,10 @@ mod tests {
             assert!(!is_object(bad), "{bad}");
         }
         // fundo demais é recusado, em vez de estourar a pilha
-        let deep = format!("{{\"a\":{}1{}}}", "[".repeat(100), "]".repeat(100));
+        let deep = format!("{{\"a\":{}1{}}}", "[".repeat(300), "]".repeat(300));
         assert!(!is_object(&deep));
+        // o de um gráfico de chamas fundo passa
+        let flame = format!("{{\"a\":{}1{}}}", "[".repeat(200), "]".repeat(200));
+        assert!(is_object(&flame));
     }
 }
