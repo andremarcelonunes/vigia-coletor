@@ -304,9 +304,14 @@ diferença entre duas leituras e manda, por janela, dois fatos para a fonte `obs
   ligações vêm das chamadas de cliente (HTTP, gRPC, `db_client_*`, `messaging_*`), do lado de
   quem chama: o destino que o Beyla põe em `server_address` (o nome do Service como o processo
   o chamou, `frete`, `frete.loja` ou `frete.loja.svc.cluster.local`; o ClusterIP; o IP do pod;
-  o nome da carga) é resolvido pela API do cluster até a carga que atende (o Service pelo
-  seletor; com cargas demais atrás dele, pela porta chamada). `localhost` é o próprio pod: um
-  banco ou fila ali vira o sistema dele (`redis`), e HTTP para si mesmo não é ligação. O que não
+  o nome da carga; o nome de serviço do pod de destino, o rótulo `app.kubernetes.io/name`, que
+  num Helm chart é o mesmo em todas as cargas) é resolvido pela API do cluster até a carga que
+  atende: o Service pelo seletor e pelas EndpointSlices (que pod atende que porta, também a que o
+  contêiner não declara); com mais de uma carga possível, a única que atende na porta chamada,
+  senão, num banco ou fila sem porta, a que atende o sistema (`redis`: imagem de redis ou porta
+  6379; `postgresql`, `mysql`, `mongodb`, `kafka`, ...). Quando nada escolhe, a ligação vai para
+  o nome do Service, nunca some. `localhost` é o próprio pod: um banco ou fila ali vira o sistema
+  dele (`redis`), e HTTP para si mesmo não é ligação. O que não
   se resolve e é de fora do cluster sai `external`; banco e fila, pelo nome que vieram. O grafo
   de serviços do Beyla 2.x (`traces_service_graph_*`, do lado de quem atende) entra só onde as
   chamadas de cliente não deram a ligação: a mesma chamada não é contada duas vezes.
@@ -377,7 +382,10 @@ DNS (`name_resolver.sources: [rdns]`: com a fonte `k8s`, o Beyla troca o IP de d
 `service_name`, que não diz a carga); e o perfilador
 (`otel/opentelemetry-collector-ebpf-profiler:0.166.0`). Vai ao lado de `vigia-coletor.yaml`,
 não no lugar dele. Memória: o Beyla 3 fica em ~550 Mi num nó com umas 50 cargas (limite de
-1 536 Mi; com 512 Mi é morto ao subir); o perfilador, em ~280 Mi.
+1 536 Mi; com 512 Mi é morto ao subir); o perfilador, em ~280 Mi de processo, mas o cgroup dele
+conta também os mapas eBPF (~240 Mi) e o cache dos executáveis que lê: com 512 Mi de limite ele
+vive no teto e o kernel recusa nós novos do mapa dos processos ("Failed to update
+pid_page_to_mapping_info ... cannot allocate memory", trechos sem símbolo); com 768 Mi, não.
 
 | Contêiner | Permissões | Para |
 |---|---|---|
@@ -396,7 +404,8 @@ O papel (`ClusterRole`) é de só leitura: `pods`, `services` e `nodes`, e os `r
 para o Beyla pôr o namespace, a carga e o nó nas métricas; `deployments`, `statefulsets` e
 `daemonsets`, para o coletor ler o `app.kubernetes.io/part-of` que faltar; `pods` e `services`,
 também para o coletor resolver o destino das chamadas (relidos a cada 2 minutos) e achar os
-contêineres do serviço de um perfil. O Beyla não sabe
+contêineres do serviço de um perfil; `endpointslices`, para o coletor saber que pod atende que
+porta (sem a permissão, um papel antigo, ele avisa uma vez e resolve só pelo seletor). O Beyla não sabe
 escutar só no loopback: a porta 9400 abre no pod, e uma `NetworkPolicy` fecha a entrada nele.
 
 ## Ler a ferramenta que o cliente já tem

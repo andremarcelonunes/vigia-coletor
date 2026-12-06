@@ -293,13 +293,21 @@ spec:
                 - CHECKPOINT_RESTORE
                 - SYSLOG              # ler /proc/kallsyms com os endereços (kptr_restrict = 1)
                 - SYS_RESOURCE        # subir o RLIMIT_MEMLOCK dos mapas eBPF
+          # O limite de memória não é só do processo: desde o kernel 5.11 os mapas eBPF que ele
+          # cria contam no cgroup do contêiner (no lab, ~240 Mi de `kernel` em memory.stat), e o
+          # cache dos executáveis que ele lê para símbolos também (~250 Mi ao subir). Com 512 Mi o
+          # cgroup vive no teto (memory.events `max` aos milhares) e a alocação sem espera do
+          # kernel para um nó novo do LPM trie falha: "Failed to update pid_page_to_mapping_info
+          # ... cannot allocate memory", e aquele trecho do processo fica sem símbolo. Não é o
+          # tamanho do mapa (`map_scale_factor`, 2^20 entradas, ~8 mil usadas no lab; aumentá-lo
+          # só gastaria mais) nem o memlock. Com 768 Mi sobra folga e o erro some.
           resources:
             requests:
               cpu: 50m
               memory: 256Mi
             limits:
               cpu: 500m
-              memory: 512Mi
+              memory: 768Mi
           volumeMounts:
             - name: profiler-config
               mountPath: /etc/vigia-profiler
