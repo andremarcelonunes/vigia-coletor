@@ -247,6 +247,22 @@ jobs:
         with:
           context: imagem
           platforms: linux/amd64,linux/arm64
-          # Só uma etiqueta de versão publica; chamada à mão, a imagem é construída e conferida, e não sai daqui.
-          push: ${{ startsWith(github.ref, 'refs/tags/v') }}
+          # Só uma etiqueta de versão publica; chamada à mão, a imagem é construída num arquivo
+          # OCI, conferida, e não sai daqui.
+          outputs: ${{ startsWith(github.ref, 'refs/tags/v') && 'type=registry' || 'type=oci,dest=/tmp/imagem.tar' }}
           tags: ${{ steps.tags.outputs.tags }}
+      # O índice tem as duas arquiteturas (um nó Graviton puxa a arm64): no registro, depois de
+      # publicar; à mão, no arquivo OCI.
+      - name: as duas arquiteturas na imagem
+        run: |
+          if [ "${{ startsWith(github.ref, 'refs/tags/v') }}" = "true" ]; then
+            tag=$(echo "${{ steps.tags.outputs.tags }}" | cut -d, -f1)
+            docker buildx imagetools inspect --raw "$tag" > indice.json
+          else
+            mkdir oci && tar -xf /tmp/imagem.tar -C oci
+            digest=$(jq -r '.manifests[0].digest' oci/index.json | cut -d: -f2)
+            if jq -e '.manifests[0].mediaType | test("index")' oci/index.json >/dev/null; then cp "oci/blobs/sha256/$digest" indice.json; else cp oci/index.json indice.json; fi
+          fi
+          plataformas=$(jq -r '[.manifests[] | select(.platform.os == "linux") | .platform.architecture] | sort | join(",")' indice.json)
+          echo "plataformas: $plataformas"
+          test "$plataformas" = "amd64,arm64"
