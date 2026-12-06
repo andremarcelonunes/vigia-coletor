@@ -285,6 +285,75 @@ O que cada permissão do papel é para (o `watch` não é usado hoje: o coletor 
 A fila fica num `emptyDir`: some com o pod. Para não perder o que está na fila quando o pod é
 recriado, troque-o por um volume persistente.
 
+## Aplicações (APM)
+
+As chamadas que entram e saem de cada serviço, sem instrumentar a aplicação: quem mede é o
+[Beyla](https://grafana.com/docs/beyla/) (Grafana, Apache 2.0, eBPF), que roda ao lado do
+coletor e expõe métricas Prometheus; o coletor lê esse endpoint a cada `apm.every`, tira a
+diferença entre duas leituras e manda, por janela, dois fatos para a fonte `observacao`:
+
+- `apm.red`, um por serviço, rota e método, do lado de quem atende (HTTP e gRPC), com
+  `resource_id` `apm:<cluster>:<namespace>/<serviço>`: `namespace`, `application`, `service`,
+  `kind`, `route`, `method`, `calls`, `errors`, `sum_ms` e `buckets` (`[{le_ms, count}]`: as
+  contagens da janela em cada faixa, não acumuladas; a última com `le_ms: null`), além de
+  `observed_at`, `window_seconds` e `cluster`.
+- `apm.edge`, um por ligação, com `resource_id` `apm-edge:<cluster>:<de>-><para>`: `from`
+  (`service`, `namespace`, `application`), `to` (`service`, `namespace` e `application` quando
+  se sabem, `kind`: `service`, `database`, `queue` ou `external`) e as mesmas somas. As
+  ligações entre serviços vêm do grafo de serviços do Beyla, do lado de quem atende; as
+  chamadas a banco (`db_client_*`), a fila (`messaging_*`) e a HTTP ou gRPC fora do cluster, do
+  lado de quem chama. Uma chamada HTTP de um serviço a outro do cluster não é contada duas vezes.
+
+O serviço é a carga do Kubernetes (o Deployment, o StatefulSet, o DaemonSet ou o dono do pod),
+senão o `service_name` do Beyla. A aplicação é o rótulo `app.kubernetes.io/part-of` do pod
+(que o Beyla põe em `service_namespace`; quando não põe, o coletor o lê da carga pela API do
+cluster e guarda por 10 minutos), senão o namespace. Erro é status HTTP 500 ou mais, gRPC com
+erro do servidor (UNKNOWN, DEADLINE_EXCEEDED, UNIMPLEMENTED, INTERNAL, UNAVAILABLE, DATA_LOSS),
+falha no grafo do Beyla, falha de conexão do lado de quem chama, ou `error_type` numa chamada a
+banco ou fila.
+
+A primeira leitura só serve de base. Um contador que volta para trás (o Beyla reiniciou) conta
+do zero; uma série nova conta inteira; uma que some é esquecida. Série sem chamada na janela
+não vira fato.
+
+```
+apm.enabled = yes
+apm.metrics_url = http://127.0.0.1:9400/metrics   # o padrão; só desta máquina
+apm.every = 60                                    # de 15 a 600 s
+apm.namespaces = loja, pag*                        # vazio, todos menos os de sistema
+apm.exclude_namespaces = *-test
+apm.cluster = prd                                  # por omissão o site, senão o nome do coletor
+```
+
+Os namespaces de sistema (`kube-system`, `kube-public`, `kube-node-lease` e `*-system`) ficam
+de fora, a não ser que sejam pedidos pelo nome em `apm.namespaces`. O endereço das métricas é
+desta máquina (`127.0.0.1`, `::1` ou `localhost`); outro só com `apm.allow_remote = yes` no
+arquivo da própria máquina, que de longe não se diz. Só no Linux, onde o Beyla roda; no
+Windows a configuração diz que não há.
+
+**O que é coletado, e o que não é.** Só metadados das chamadas: o serviço, a rota, o método, o
+status, o destino (o nome do host, do banco ou da fila), o tempo e a contagem. Nunca o corpo,
+os cabeçalhos, os parâmetros da URL ou os valores de SQL: o Beyla não os põe nas métricas, e
+a rota é generalizada de novo no coletor antes de sair da máquina: cada pedaço com número,
+CPF, CEP, UUID, e-mail, hexadecimal longo ou token vira `{id}` (`/clientes/123.456.789-09` →
+`/clientes/{id}`), e a consulta (`?...`) nunca sai.
+
+**Instalar no Kubernetes.** [`packaging/kubernetes/vigia-coletor-apm.yaml`](packaging/kubernetes/vigia-coletor-apm.yaml)
+põe um pod por nó (DaemonSet) com dois contêineres: o coletor, só com `apm.*`, e o Beyla
+(`grafana/beyla:2.8.5`), com a descoberta pelos mesmos namespaces, as rotas pela heurística e
+as métricas `application` e `application_service_graph` na porta 9400. Vai ao lado de
+`vigia-coletor.yaml`, não no lugar dele.
+
+| Contêiner | Permissões | Para |
+|---|---|---|
+| coletor | nenhuma capacidade, usuário 65532, raiz só de leitura | ler `127.0.0.1:9400` e mandar ao vigia |
+| beyla | root sem `privileged`; só `BPF`, `PERFMON`, `SYS_PTRACE`, `NET_RAW`, `DAC_READ_SEARCH`, `CHECKPOINT_RESTORE`; `hostPID` no pod; `/sys/fs/cgroup` do nó, só leitura | carregar os programas eBPF, ver os processos do nó e ler os executáveis deles |
+
+O papel (`ClusterRole`) é de só leitura: `pods`, `services` e `nodes`, e os `replicasets`,
+para o Beyla pôr o namespace, a carga e o nó nas métricas; `deployments`, `statefulsets` e
+`daemonsets`, para o coletor ler o `app.kubernetes.io/part-of` que faltar. O Beyla não sabe
+escutar só no loopback: a porta 9400 abre no pod, e uma `NetworkPolicy` fecha a entrada nele.
+
 ## Ler a ferramenta que o cliente já tem
 
 Quando o cliente já tem um Zabbix, um PRTG, um Prometheus ou um Datadog, o coletor o lê pela

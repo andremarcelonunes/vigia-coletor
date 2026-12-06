@@ -108,7 +108,8 @@ fn setting(line: &str) -> Option<&str> {
 }
 
 fn of_the_machine(key: &str) -> bool {
-    matches!(key, "vigia" | "name" | "dir" | "log" | "proxy" | "ca_file") || key.starts_with("collector.")
+    // `apm.allow_remote` deixa o coletor ler métricas fora desta máquina: só ela o diz.
+    matches!(key, "vigia" | "name" | "dir" | "log" | "proxy" | "ca_file" | "apm.allow_remote") || key.starts_with("collector.")
 }
 
 /// Por que o que veio de longe não é aceito, se não é.

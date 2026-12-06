@@ -880,6 +880,17 @@ pub fn start(config: &Config, sink: Arc<dyn Sink>, log: Arc<dyn Fn(&str) + Send 
         })?);
     }
 
+    // As aplicações: o Beyla ao lado, lido a cada `apm.every`, com a sua fila e o seu envio. O
+    // rótulo app.kubernetes.io/part-of que o Beyla não deu é lido pela API do cluster: a dita
+    // em `kubernetes.*`, senão a da conta de serviço do pod, quando há.
+    if let Some(apm) = config.apm.clone() {
+        let spool = Spool::open(&config.dir.join("apm"), config.queue_bytes)?;
+        let cluster = config.kubernetes.clone().or_else(|| crate::apm::in_cluster(&apm));
+        let mut monitor = crate::apm::Monitor::new(apm.clone(), cluster, shared.log.clone());
+        telemetry(&mut running, &sink, &shared, apm.input.clone(), spool, "vigia-apm", apm.every,
+                  move |_, emit| monitor.cycle(SystemTime::now(), emit))?;
+    }
+
     // As verificações sintéticas: um fio que as põe para rodar, cada uma no seu ritmo, com a
     // sua fila e o seu envio; uma verificação lenta não segura nenhuma outra entrada.
     if let Some(checks) = config.checks.clone() {

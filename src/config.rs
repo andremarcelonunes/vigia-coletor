@@ -96,6 +96,22 @@ pub struct Config {
     pub pulls: Vec<Pull>,
     /// As verificações sintéticas feitas de dentro da filial (`check.N.*`), e para onde vão.
     pub checks: Option<Checks>,
+    /// As aplicações vistas pelo Beyla ao lado do coletor (`apm.*`).
+    pub apm: Option<Apm>,
+}
+
+/// As aplicações vistas pelo Beyla: onde ele expõe as métricas, de quanto em quanto tempo se
+/// lê, quais namespaces, o nome do cluster nos fatos, e a fonte que os recebe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Apm {
+    pub every: u64,
+    pub metrics_url: String,
+    /// Os namespaces observados (vazio, todos menos os de sistema) e os excluídos; aceitam `*`
+    /// no começo ou no fim.
+    pub namespaces: Vec<String>,
+    pub exclude_namespaces: Vec<String>,
+    pub cluster: String,
+    pub input: Input,
 }
 
 /// As verificações sintéticas: a lista e a fonte do vigia que recebe os fatos `check.result`.
@@ -394,6 +410,7 @@ impl Config {
             kubernetes: None,
             pulls: Vec::new(),
             checks: None,
+            apm: None,
         }
     }
 }
@@ -561,6 +578,7 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
             "discovery.network", "discovery.every", "discovery.source", "discovery.key", "discovery.key_file", "discovery.snmp", "discovery.snmp_community", "discovery.ports",
             "discovery.printers", "host_printers", "host_usb",
             "kubernetes.every", "kubernetes.api", "kubernetes.token_file", "kubernetes.ca_file", "kubernetes.namespaces", "kubernetes.cluster", "kubernetes.source", "kubernetes.key", "kubernetes.key_file",
+            "apm.enabled", "apm.metrics_url", "apm.every", "apm.namespaces", "apm.exclude_namespaces", "apm.cluster", "apm.source", "apm.key", "apm.key_file", "apm.allow_remote",
         ];
         // Os arquivos são numerados: file.1.path, file.1.match, file.1.severity.
         let numbered = key.strip_prefix("file.").and_then(|r| r.split_once('.')).is_some_and(|(n, f)| n.parse::<u32>().is_ok() && matches!(f, "path" | "match" | "exclude" | "severity"));
@@ -1103,7 +1121,8 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
                           facts: Input { udp: None, tcp: None, source: facts_source, key } });
     }
     let checks = checks_of(&seen, &get, read, &key_of, &source_of)?;
-    if syslog.is_none() && snmp.is_none() && email.is_none() && file.is_none() && execs.is_empty() && kubernetes.is_none() && pulls.is_empty() && checks.is_none()
+    let apm = apm_of(&get, &telemetry_input, get("site").or_else(|| get("name")).unwrap_or_else(|| "coletor".into()))?;
+    if apm.is_none() && syslog.is_none() && snmp.is_none() && email.is_none() && file.is_none() && execs.is_empty() && kubernetes.is_none() && pulls.is_empty() && checks.is_none()
         && winlog.is_none() && remote.is_none() && snmp_polls.is_empty() && printer_polls.is_empty() && host_metrics.is_none() && host_inventory.is_none() && discovery.is_none() {
         return Err(Invalid("nothing to listen to: configure an input or native telemetry".into()));
     }
@@ -1155,7 +1174,68 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
         kubernetes,
         pulls,
         checks,
+        apm,
     })
+}
+
+/// O endereço é desta máquina? `127.0.0.0/8`, `::1` ou `localhost`.
+fn loopback(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("http://").or_else(|| url.strip_prefix("https://")) else { return false };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.contains('@') {
+        return false;
+    }
+    let host = match authority.strip_prefix('[') {
+        Some(inside) => inside.split(']').next().unwrap_or(""),
+        None => authority.rsplit_once(':').map(|(h, _)| h).unwrap_or(authority),
+    };
+    host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// As aplicações (`apm.*`): ligadas só com `apm.enabled = yes`. O endereço das métricas é desta
+/// máquina, a não ser que o arquivo dela diga `apm.allow_remote = yes` (de longe não se diz).
+fn apm_of(get: &Lookup, telemetry_input: &dyn Fn(&str) -> Result<Input, Invalid>, default_cluster: String) -> Result<Option<Apm>, Invalid> {
+    match get("apm.enabled").as_deref() {
+        None | Some("no") => return Ok(None),
+        Some("yes") => {}
+        Some(other) => return Err(Invalid(format!("`apm.enabled`: {other:?} is not yes or no"))),
+    }
+    if cfg!(windows) {
+        return Err(Invalid("`apm` is available on Linux, where Beyla (eBPF) runs beside the collector; not on Windows".into()));
+    }
+    let every = match get("apm.every") {
+        Some(v) => v.parse().ok().filter(|n| (15..=600).contains(n)).ok_or_else(|| Invalid(format!("`apm.every`: {v:?} is not a number between 15 and 600")))?,
+        None => 60,
+    };
+    let metrics_url = get("apm.metrics_url").unwrap_or_else(|| "http://127.0.0.1:9400/metrics".into());
+    if !(metrics_url.starts_with("http://") || metrics_url.starts_with("https://")) || metrics_url.contains(char::is_whitespace) {
+        return Err(Invalid(format!("`apm.metrics_url`: {metrics_url:?} is an address starting with http://")));
+    }
+    let remote = match get("apm.allow_remote").as_deref() {
+        None | Some("no") => false,
+        Some("yes") => true,
+        Some(other) => return Err(Invalid(format!("`apm.allow_remote`: {other:?} is not yes or no"))),
+    };
+    if !remote && !loopback(&metrics_url) {
+        return Err(Invalid(format!("`apm.metrics_url`: {metrics_url:?} is not on this machine (127.0.0.1, ::1 or localhost); Beyla listens beside the collector. Another address takes `apm.allow_remote = yes` in this machine's own file")));
+    }
+    let list = |key: &str| -> Result<Vec<String>, Invalid> {
+        let names = word_list(get(key));
+        let pattern = |n: &str| {
+            let core = n.strip_prefix('*').or_else(|| n.strip_suffix('*')).unwrap_or(n);
+            !n.is_empty() && n.len() <= 63 && !core.contains('*') && core.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        };
+        match names.iter().find(|n| !pattern(n)) {
+            Some(bad) => Err(Invalid(format!("`{key}`: {bad:?} is not the name of a namespace (a `*` may start or end it)"))),
+            None => Ok(names),
+        }
+    };
+    let (namespaces, exclude_namespaces) = (list("apm.namespaces")?, list("apm.exclude_namespaces")?);
+    let cluster = get("apm.cluster").unwrap_or(default_cluster);
+    if cluster.is_empty() || cluster.len() > 64 || !cluster.chars().all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c)) {
+        return Err(Invalid(format!("`apm.cluster`: {cluster:?} is not a name: letters, digits, '_', '-' or '.', up to 64")));
+    }
+    Ok(Some(Apm { every, metrics_url, namespaces, exclude_namespaces, cluster, input: telemetry_input("apm")? }))
 }
 
 type Lookup<'a> = dyn Fn(&str) -> Option<String> + 'a;

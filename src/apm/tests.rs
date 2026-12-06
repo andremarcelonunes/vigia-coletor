@@ -1,0 +1,348 @@
+use super::*;
+use crate::config::Input;
+use crate::json::Value;
+
+/// As faixas que o Beyla usa por omissão (as da convenção do OpenTelemetry), em segundos.
+const LE: [&str; 16] = ["0", "0.005", "0.01", "0.025", "0.05", "0.075", "0.1", "0.25", "0.5", "0.75", "1", "2.5", "5", "7.5", "10", "+Inf"];
+
+/// Um histograma como o Beyla o escreve: `_bucket` acumulado por `le`, `_sum` e `_count`.
+fn hist(name: &str, labels: &str, cumulative: [u64; 16], sum: f64) -> String {
+    let mut out = String::new();
+    for (le, n) in LE.iter().zip(cumulative) {
+        out.push_str(&format!("{name}_bucket{{{labels},le=\"{le}\"}} {n}\n"));
+    }
+    out.push_str(&format!("{name}_sum{{{labels}}} {sum}\n{name}_count{{{labels}}} {}\n", cumulative[15]));
+    out
+}
+
+/// Os rótulos de um pod com os metadados do Kubernetes, como o Beyla 2.x os põe.
+fn pod(deployment: &str, namespace: &str, part_of: &str) -> String {
+    format!("instance=\"{deployment}-7c9f8d6b5-x2k4q:4318\",job=\"{namespace}/{deployment}\",k8s_cluster_name=\"lab\",k8s_container_name=\"{deployment}\",\
+k8s_deployment_name=\"{deployment}\",k8s_kind=\"Deployment\",k8s_namespace_name=\"{namespace}\",k8s_node_name=\"lab-node-1\",k8s_owner_name=\"{deployment}\",\
+k8s_pod_name=\"{deployment}-7c9f8d6b5-x2k4q\",k8s_pod_start_time=\"2026-12-06 09:12:44 +0000 UTC\",k8s_pod_uid=\"0b1e6f5c-3c1a-4a43-9d0e-5f2c7a8b9e10\",\
+k8s_replicaset_name=\"{deployment}-7c9f8d6b5\",service_name=\"{deployment}\",service_namespace=\"{part_of}\",telemetry_sdk_language=\"python\"")
+}
+
+const HEAD: &str = "# HELP http_server_request_duration_seconds duration of HTTP service calls from the server side, in seconds\n\
+# TYPE http_server_request_duration_seconds histogram\n";
+
+/// Duas leituras do Beyla de uma loja: `frete` (Python, em `loja`), `checkout` (part-of
+/// `loja-online`), o coredns de sistema, o grafo e as chamadas de cliente.
+fn first_scrape() -> String {
+    let frete = pod("frete", "loja", "loja");
+    let checkout = pod("checkout", "loja", "loja-online");
+    let mut t = String::from(HEAD);
+    t += &hist("http_server_request_duration_seconds", &format!("{frete},http_request_method=\"GET\",http_response_status_code=\"200\",http_route=\"/frete/*\""),
+               [0, 10, 30, 60, 80, 90, 95, 98, 100, 100, 100, 100, 100, 100, 100, 100], 4.2);
+    t += &hist("http_server_request_duration_seconds", &format!("{checkout},http_request_method=\"POST\",http_response_status_code=\"201\",http_route=\"/checkout\""),
+               [0, 0, 0, 5, 10, 20, 30, 40, 50, 50, 50, 50, 50, 50, 50, 50], 7.5);
+    t += &hist("http_server_request_duration_seconds", &format!("{},http_request_method=\"GET\",http_response_status_code=\"200\",http_route=\"/health\"", pod("coredns", "kube-system", "kube-system")),
+               [0, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5], 0.01);
+    t += "# TYPE traces_service_graph_request_server_seconds histogram\n";
+    let graph = "client=\"checkout\",client_service_namespace=\"loja-online\",server=\"frete\",server_service_namespace=\"loja\",source=\"beyla\"";
+    t += &hist("traces_service_graph_request_server_seconds", graph, [0, 0, 10, 20, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30], 0.9);
+    t += &format!("traces_service_graph_request_total{{{graph}}} 30\ntraces_service_graph_request_failed_total{{{graph}}} 2\n");
+    t += &hist("db_client_operation_duration_seconds", &format!("{frete},db_operation_name=\"SELECT\",db_system_name=\"postgresql\",error_type=\"\",server_address=\"postgres.loja.svc.cluster.local\",server_port=\"5432\""),
+               [0, 50, 90, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100], 0.6);
+    t += &hist("http_client_request_duration_seconds", &format!("{frete},http_request_method=\"GET\",http_response_status_code=\"200\",server_address=\"api.correios.com.br\",server_port=\"443\""),
+               [0, 0, 0, 0, 0, 0, 0, 10, 40, 60, 70, 70, 70, 70, 70, 70], 35.0);
+    t += &hist("http_client_request_duration_seconds", &format!("{checkout},http_request_method=\"GET\",http_response_status_code=\"200\",server_address=\"frete\",server_port=\"8080\""),
+               [0, 0, 10, 20, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30, 30], 1.0);
+    t += "process_cpu_time_seconds_total{service_name=\"frete\"} 12.5\n";
+    t
+}
+
+/// A segunda: mais chamadas em cada série, uma série nova de 503, um caminho que escapou da
+/// heurística (`/frete/01310-100`), um timeout para os Correios e uma publicação no RabbitMQ.
+fn second_scrape() -> String {
+    let frete = pod("frete", "loja", "loja");
+    let checkout = pod("checkout", "loja", "loja-online");
+    let mut t = String::from(HEAD);
+    t += &hist("http_server_request_duration_seconds", &format!("{frete},http_request_method=\"GET\",http_response_status_code=\"200\",http_route=\"/frete/*\""),
+               [0, 12, 35, 70, 95, 105, 112, 117, 120, 120, 120, 120, 120, 120, 120, 120], 5.0);
+    t += &hist("http_server_request_duration_seconds", &format!("{frete},http_request_method=\"GET\",http_response_status_code=\"503\",http_route=\"/frete/*\""),
+               [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 3, 3, 3, 3], 9.0);
+    t += &hist("http_server_request_duration_seconds", &format!("{frete},http_request_method=\"get\",http_response_status_code=\"200\",http_route=\"/frete/01310-100\""),
+               [0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1], 0.004);
+    t += &hist("http_server_request_duration_seconds", &format!("{checkout},http_request_method=\"POST\",http_response_status_code=\"201\",http_route=\"/checkout\""),
+               [0, 0, 0, 5, 10, 20, 30, 40, 50, 50, 50, 50, 50, 50, 50, 50], 7.5);
+    t += &hist("http_server_request_duration_seconds", &format!("{},http_request_method=\"GET\",http_response_status_code=\"200\",http_route=\"/health\"", pod("coredns", "kube-system", "kube-system")),
+               [0, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9], 0.02);
+    let graph = "client=\"checkout\",client_service_namespace=\"loja-online\",server=\"frete\",server_service_namespace=\"loja\",source=\"beyla\"";
+    t += &hist("traces_service_graph_request_server_seconds", graph, [0, 0, 12, 25, 38, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40], 1.3);
+    t += &format!("traces_service_graph_request_total{{{graph}}} 40\ntraces_service_graph_request_failed_total{{{graph}}} 3\n");
+    t += &hist("db_client_operation_duration_seconds", &format!("{frete},db_operation_name=\"SELECT\",db_system_name=\"postgresql\",error_type=\"\",server_address=\"postgres.loja.svc.cluster.local\",server_port=\"5432\""),
+               [0, 60, 105, 120, 120, 120, 120, 120, 120, 120, 120, 120, 120, 120, 120, 120], 0.75);
+    t += &hist("http_client_request_duration_seconds", &format!("{frete},http_request_method=\"GET\",http_response_status_code=\"200\",server_address=\"api.correios.com.br\",server_port=\"443\""),
+               [0, 0, 0, 0, 0, 0, 0, 10, 40, 60, 75, 85, 85, 85, 85, 85], 48.0);
+    t += &hist("http_client_request_duration_seconds", &format!("{frete},http_request_method=\"GET\",http_response_status_code=\"504\",server_address=\"api.correios.com.br\",server_port=\"443\""),
+               [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1], 10.0);
+    t += &hist("http_client_request_duration_seconds", &format!("{checkout},http_request_method=\"GET\",http_response_status_code=\"200\",server_address=\"frete\",server_port=\"8080\""),
+               [0, 0, 12, 25, 38, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40], 1.4);
+    t += &hist("messaging_publish_duration_seconds", &format!("{checkout},messaging_destination_name=\"pedidos\",messaging_system=\"rabbitmq\",server_address=\"rabbitmq.filas.svc.cluster.local\""),
+               [0, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4], 0.008);
+    t += "process_cpu_time_seconds_total{service_name=\"frete\"} 13.1\n";
+    t
+}
+
+pub(crate) fn apm() -> Apm {
+    Apm { every: 60, metrics_url: "http://127.0.0.1:9400/metrics".into(), namespaces: vec![], exclude_namespaces: vec![], cluster: "lab".into(),
+          input: Input { udp: None, tcp: None, source: "observacao".into(), key: "k".into() } }
+}
+
+fn scrape(text: &str) -> Scrape {
+    Scrape::of(expo::parse(text))
+}
+
+fn run(apm: &Apm, a: &str, b: &str) -> Vec<Value> {
+    let w = aggregate(apm, &scrape(b), &scrape(a), &mut NoCluster);
+    facts(apm, &w, SystemTime::UNIX_EPOCH, 60).iter().map(|f| crate::json::parse(f).unwrap()).collect()
+}
+
+fn find<'a>(facts: &'a [Value], kind: &str, id: &str, route: Option<&str>) -> &'a Value {
+    facts.iter().find(|f| f.get("type").text() == Some(kind) && f.get("resource_id").text() == Some(id) && route.is_none_or(|r| f.get("route").text() == Some(r)))
+        .unwrap_or_else(|| panic!("{kind} {id} {route:?} in {facts:#?}"))
+}
+
+fn buckets(f: &Value) -> Vec<(Option<f64>, u64)> {
+    f.get("buckets").items().iter().map(|b| (b.get("le_ms").number(), b.get("count").number().unwrap() as u64)).collect()
+}
+
+#[test]
+fn the_first_scrape_only_primes_and_the_second_gives_the_window() {
+    let apm = apm();
+    let mut m = Monitor::new(apm.clone(), None, Arc::new(|_: &str| {}));
+    let (url, body) = serve();
+    m.apm.metrics_url = url;
+    *body.lock().unwrap() = first_scrape();
+    let mut got = Vec::new();
+    m.cycle(SystemTime::UNIX_EPOCH, &mut |f| got.push(f));
+    assert!(got.is_empty(), "the first scrape only primes: {got:?}");
+    *body.lock().unwrap() = second_scrape();
+    m.cycle(SystemTime::UNIX_EPOCH + Duration::from_secs(61), &mut |f| got.push(f));
+    let facts: Vec<Value> = got.iter().map(|f| crate::json::parse(f).unwrap()).collect();
+    assert!(facts.iter().all(|f| f.get("window_seconds").number() == Some(61.0) && f.get("cluster").text() == Some("lab")));
+    assert_eq!(facts.iter().filter(|f| f.get("type").text() == Some("apm.red")).count(), 1, "checkout had no call in the window, coredns is a system namespace");
+}
+
+#[test]
+fn red_facts_per_service_route_and_method() {
+    let facts = run(&apm(), &first_scrape(), &second_scrape());
+    let frete = find(&facts, "apm.red", "apm:lab:loja/frete", Some("/frete/{id}"));
+    // 20 de 200, 3 de 503 (série nova, conta inteira), 1 do caminho cru (método em minúsculas)
+    assert_eq!((frete.get("calls").number(), frete.get("errors").number()), (Some(24.0), Some(3.0)));
+    assert_eq!((frete.get("method").text(), frete.get("namespace").text(), frete.get("application").text(), frete.get("service").text(), frete.get("kind").text()),
+               (Some("GET"), Some("loja"), Some("loja"), Some("frete"), Some("service")));
+    assert_eq!((frete.get("schema_version").number(), frete.get("ttl_seconds").number(), frete.get("observed_at").text()), (Some(1.0), Some(180.0), Some("1970-01-01T00:00:00.000Z")));
+    // 0.8 + 9 + 0.004 s
+    assert_eq!(frete.get("sum_ms").number(), Some(9804.0));
+    let b = buckets(frete);
+    assert_eq!(b.len(), 16);
+    assert_eq!(b[0], (Some(0.0), 0));
+    assert_eq!(b[1], (Some(5.0), 3), "2 + 1 from the raw path");
+    assert_eq!(b[2], (Some(10.0), 3));
+    assert_eq!(b[11], (Some(2500.0), 2));
+    assert_eq!(b[12], (Some(5000.0), 1));
+    assert_eq!(b[15], (None, 0));
+    assert_eq!(b.iter().map(|x| x.1).sum::<u64>(), 24, "non-cumulative: the counts add up to the calls");
+    // sem chamada na janela, sem fato; o de sistema, fora
+    assert!(!facts.iter().any(|f| f.get("resource_id").text() == Some("apm:lab:loja/checkout") && f.get("type").text() == Some("apm.red")));
+    assert!(!facts.iter().any(|f| f.get("resource_id").text().unwrap().contains("coredns")));
+    // nada do que não é chamada: o CPU do processo não vira fato
+    assert_eq!(facts.iter().filter(|f| f.get("type").text() == Some("apm.red")).count(), 1);
+}
+
+#[test]
+fn edges_from_the_graph_and_from_client_calls() {
+    let facts = run(&apm(), &first_scrape(), &second_scrape());
+    // o grafo, do lado de quem atende: checkout (part-of loja-online, mas namespace loja) -> frete
+    let graph = find(&facts, "apm.edge", "apm-edge:lab:loja/checkout->loja/frete", None);
+    assert_eq!((graph.get("calls").number(), graph.get("errors").number(), graph.get("sum_ms").number()), (Some(10.0), Some(1.0), Some(400.0)));
+    assert_eq!((graph.get("from").get("service").text(), graph.get("to").get("service").text(), graph.get("to").get("kind").text()), (Some("checkout"), Some("frete"), Some("service")));
+    assert_eq!((graph.get("to").get("namespace").text(), graph.get("to").get("application").text()), (Some("loja"), Some("loja")));
+    assert_eq!((graph.get("from").get("namespace").text(), graph.get("from").get("application").text()), (Some("loja"), Some("loja-online")));
+    // o banco: o nome do serviço do Kubernetes vira o destino, com o namespace
+    let db = find(&facts, "apm.edge", "apm-edge:lab:loja/frete->loja/postgres", None);
+    assert_eq!((db.get("calls").number(), db.get("errors").number(), db.get("to").get("kind").text()), (Some(20.0), Some(0.0), Some("database")));
+    assert_eq!(db.get("from").get("application").text(), Some("loja"));
+    // o externo: 15 a mais com 200 e um 504 novo, que é erro
+    let correios = find(&facts, "apm.edge", "apm-edge:lab:loja/frete->api.correios.com.br", None);
+    assert_eq!((correios.get("calls").number(), correios.get("errors").number(), correios.get("to").get("kind").text()), (Some(16.0), Some(1.0), Some("external")));
+    assert!(correios.get("to").get("namespace").is_null() && correios.get("to").get("application").is_null());
+    // a fila: série nova, conta inteira
+    let fila = find(&facts, "apm.edge", "apm-edge:lab:loja/checkout->filas/rabbitmq", None);
+    assert_eq!((fila.get("calls").number(), fila.get("to").get("kind").text()), (Some(4.0), Some("queue")));
+    // o HTTP de cliente para dentro do cluster não se conta duas vezes: vem pelo grafo
+    assert!(!facts.iter().any(|f| f.get("resource_id").text() == Some("apm-edge:lab:loja/checkout->frete")));
+    assert_eq!(facts.iter().filter(|f| f.get("type").text() == Some("apm.edge")).count(), 4, "{facts:#?}");
+}
+
+#[test]
+fn the_checkout_application_comes_from_part_of() {
+    let a = first_scrape();
+    let b = a.replace("http_route=\"/checkout\"} 7.5", "http_route=\"/checkout\"} 8").replace("http_route=\"/checkout\"} 50", "http_route=\"/checkout\"} 52");
+    let facts = run(&apm(), &a, &b);
+    let checkout = find(&facts, "apm.red", "apm:lab:loja/checkout", Some("/checkout"));
+    assert_eq!((checkout.get("application").text(), checkout.get("namespace").text(), checkout.get("calls").number(), checkout.get("method").text()),
+               (Some("loja-online"), Some("loja"), Some(2.0), Some("POST")));
+}
+
+#[test]
+fn without_service_namespace_the_workload_label_is_read_once() {
+    use crate::kubernetes::tests::{cluster, fake_api, Answer};
+    let (url, seen) = fake_api(vec![("/apis/apps/v1/namespaces/loja/deployments/frete",
+        Answer::Json(r#"{"metadata":{"name":"frete","labels":{"app":"frete"}},"spec":{"template":{"metadata":{"labels":{"app.kubernetes.io/part-of":"loja-online"}}}}}"#.into()))]);
+    let mut workloads = Workloads::new(&cluster(&url), Arc::new(|_: &str| {})).unwrap();
+    let labels = |ns: &str| -> String { pod("frete", "loja", "x").replace(",service_namespace=\"x\"", ns) };
+    for _ in 0..3 {
+        let parsed = expo::parse(&format!("m{{{}}} 1", labels("")));
+        let me = who(&parsed[0].labels, &mut workloads).unwrap();
+        assert_eq!((me.service.as_str(), me.namespace.as_str(), me.application.as_str()), ("frete", "loja", "loja-online"));
+    }
+    assert_eq!(seen.lock().unwrap().len(), 1, "cached");
+    // um workload que não existe: o namespace
+    let parsed = expo::parse(&format!("m{{{}}} 1", labels("").replace("\"frete\"", "\"sumiu\"")));
+    assert_eq!(who(&parsed[0].labels, &mut workloads).unwrap().application, "loja");
+}
+
+#[test]
+fn windows_handle_resets_new_series_and_vanished_ones() {
+    let h = |b: [f64; 3], sum: f64| Histogram { buckets: vec![(0.1, b[0]), (1.0, b[1]), (f64::INFINITY, b[2])], sum, count: b[2] };
+    let before = h([5.0, 8.0, 10.0], 3.0);
+    // o normal: a diferença
+    assert_eq!(window(&h([7.0, 11.0, 14.0], 4.5), Some(&before)), h([2.0, 3.0, 4.0], 1.5));
+    // o Beyla reiniciou: o que há agora é a janela inteira
+    assert_eq!(window(&h([1.0, 2.0, 2.0], 0.4), Some(&before)), h([1.0, 2.0, 2.0], 0.4));
+    // uma faixa voltou para trás e a contagem não (reinício com tráfego): também do zero
+    assert_eq!(window(&h([4.0, 12.0, 12.0], 3.5), Some(&before)), h([4.0, 12.0, 12.0], 3.5));
+    // série nova: conta inteira
+    assert_eq!(window(&h([1.0, 1.0, 1.0], 0.05), None), h([1.0, 1.0, 1.0], 0.05));
+    assert_eq!((counter_window(12.0, Some(10.0)), counter_window(3.0, Some(10.0)), counter_window(4.0, None)), (2.0, 3.0, 4.0));
+    // a série que some não dá fato nem fica guardada: a leitura seguinte é a base
+    let a = first_scrape();
+    let gone = a.lines().filter(|l| !l.contains("checkout")).collect::<Vec<_>>().join("\n");
+    let facts = run(&apm(), &a, &gone);
+    assert!(facts.is_empty(), "{facts:#?}");
+    let facts = run(&apm(), &gone, &a);
+    // as do checkout voltam como novas e contam inteiras
+    assert_eq!(find(&facts, "apm.red", "apm:lab:loja/checkout", None).get("calls").number(), Some(50.0));
+}
+
+#[test]
+fn a_reset_scrape_counts_from_zero() {
+    let reset = second_scrape().replace(" 120\n", " 7\n");
+    let w = aggregate(&apm(), &scrape(&reset), &scrape(&second_scrape()), &mut NoCluster);
+    let ((_, route, _), totals) = w.red.iter().find(|((who, r, _), _)| who.service == "frete" && r == "/frete/{id}").unwrap();
+    assert_eq!(route, "/frete/{id}");
+    // a série de 200 caiu de 120 para 7 nas faixas de cima: reinício, conta 7... e as outras não mudaram
+    assert_eq!(totals.calls, 7.0, "{totals:?}");
+}
+
+#[test]
+fn buckets_become_non_cumulative_with_null_for_infinity() {
+    let mut t = Totals::default();
+    t.add(&Histogram { buckets: vec![(0.005, 2.0), (0.25, 5.0), (f64::INFINITY, 6.0)], sum: 1.25, count: 6.0 }, true);
+    t.add(&Histogram { buckets: vec![(0.005, 1.0), (0.25, 1.0), (f64::INFINITY, 1.0)], sum: 0.001, count: 1.0 }, false);
+    assert_eq!(t.buckets_json(), r#"[{"le_ms":5,"count":3},{"le_ms":250,"count":3},{"le_ms":null,"count":1}]"#);
+    assert_eq!((t.calls, t.errors), (7.0, 6.0));
+    let mut o = Object::new();
+    t.put(&mut o);
+    assert_eq!(o.finish(), r#"{"calls":7,"errors":6,"sum_ms":1251,"buckets":[{"le_ms":5,"count":3},{"le_ms":250,"count":3},{"le_ms":null,"count":1}]}"#);
+}
+
+#[test]
+fn namespaces_are_filtered_with_system_ones_out_by_default() {
+    let mut a = apm();
+    for (ns, want) in [("loja", true), ("kube-system", false), ("kube-public", false), ("kube-node-lease", false), ("cert-manager-system", false), ("gatekeeper-system", false)] {
+        assert_eq!(watched(&a, ns), want, "{ns}");
+    }
+    a.namespaces = vec!["loja".into(), "kube-system".into(), "pag*".into()];
+    assert!(watched(&a, "loja") && watched(&a, "kube-system") && watched(&a, "pagamento") && !watched(&a, "outra"));
+    a.exclude_namespaces = vec!["pagamento".into()];
+    assert!(!watched(&a, "pagamento") && watched(&a, "pagamentos"));
+    let mut only = apm();
+    only.exclude_namespaces = vec!["loja".into()];
+    let facts = run(&only, &first_scrape(), &second_scrape());
+    // sem loja, sobra só o que ninguém do namespace chama... nada
+    assert!(facts.is_empty(), "{facts:#?}");
+}
+
+#[test]
+fn edge_kinds_and_destinations() {
+    assert!(internal("frete") && internal("frete.loja") && internal("frete.loja.svc.cluster.local") && internal("10.43.0.12") && internal("[fd00::1]") && internal("100.64.1.1"));
+    assert!(!internal("api.correios.com.br") && !internal("gateway.pagamento.io") && !internal("8.8.8.8") && !internal("correios.com"));
+    assert_eq!(destination("postgres.loja.svc.cluster.local", "postgresql"), ("postgres".into(), Some("loja".into())));
+    assert_eq!(destination("", "postgresql"), ("postgresql".into(), None));
+    assert_eq!(destination("10.0.0.5", "redis"), ("10.0.0.5".into(), None));
+    let grpc = |code: &str| expo::parse(&format!("m{{rpc_grpc_status_code=\"{code}\"}} 1")).remove(0).labels;
+    assert!(grpc_error(&grpc("14"), false) && !grpc_error(&grpc("5"), false) && grpc_error(&grpc("5"), true) && !grpc_error(&grpc("0"), true));
+    let http = |code: &str| expo::parse(&format!("m{{http_response_status_code=\"{code}\"}} 1")).remove(0).labels;
+    assert!(http_error(&http("503"), false) && !http_error(&http("404"), false) && http_error(&http("0"), true) && !http_error(&http("0"), false));
+}
+
+/// Um endpoint `/metrics` de mentira: responde o texto de agora.
+fn serve() -> (String, Arc<std::sync::Mutex<String>>) {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/metrics", listener.local_addr().unwrap());
+    let body = Arc::new(std::sync::Mutex::new(String::new()));
+    let now = body.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut reader = BufReader::new(stream);
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            let text = now.lock().unwrap().clone();
+            let _ = write!(reader.into_inner(), "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len());
+        }
+    });
+    (url, body)
+}
+
+#[test]
+#[cfg(windows)]
+fn on_windows_apm_says_it_is_for_linux() {
+    let e = crate::config::parse("vigia = https://v.exemplo\ndir = c:/vigia\napm.key = k\napm.enabled = yes\n", &|_: &str| None).unwrap_err();
+    assert!(e.0.contains("not on Windows"), "{e}");
+}
+
+#[test]
+#[cfg(not(windows))]
+fn config_reads_and_validates_apm() {
+    let base = "vigia = https://vigia.exemplo\ndir = /var/lib/vigia-coletor\nname = k8s-lab\napm.key = k\n";
+    let none = |_: &str| None;
+    let c = crate::config::parse(&format!("{base}apm.enabled = yes\n"), &none).unwrap();
+    let a = c.apm.unwrap();
+    assert_eq!((a.every, a.metrics_url.as_str(), a.cluster.as_str(), a.input.source.as_str()), (60, "http://127.0.0.1:9400/metrics", "k8s-lab", "observacao"));
+    let c = crate::config::parse(&format!("{base}site = loja-42\napm.enabled = yes\napm.every = 15\napm.namespaces = loja, pag*\napm.exclude_namespaces = *-test\napm.metrics_url = http://[::1]:9400/metrics\n"), &none).unwrap();
+    let a = c.apm.unwrap();
+    assert_eq!((a.every, a.cluster.as_str(), a.namespaces.clone(), a.exclude_namespaces.clone()), (15, "loja-42", vec!["loja".to_string(), "pag*".into()], vec!["*-test".to_string()]));
+    // desligado, nada; e só apm basta para subir
+    assert!(crate::config::parse(&format!("{base}apm.enabled = no\nhost_metrics.every = 60\nhost_metrics.key = k\n"), &none).unwrap().apm.is_none());
+    for (bad, says) in [
+        ("apm.enabled = talvez", "yes or no"),
+        ("apm.enabled = yes\napm.every = 10", "between 15 and 600"),
+        ("apm.enabled = yes\napm.every = 601", "between 15 and 600"),
+        ("apm.enabled = yes\napm.metrics_url = http://10.0.0.5:9400/metrics", "not on this machine"),
+        ("apm.enabled = yes\napm.metrics_url = http://127.0.0.1@evil.example:9400/metrics", "not on this machine"),
+        ("apm.enabled = yes\napm.metrics_url = ftp://127.0.0.1/metrics", "starting with http://"),
+        ("apm.enabled = yes\napm.namespaces = Loja", "not the name of a namespace"),
+        ("apm.enabled = yes\napm.exclude_namespaces = a*b", "not the name of a namespace"),
+        ("apm.enabled = yes\napm.cluster = um cluster", "not a name"),
+        ("apm.enabled = yes\napm.bogus = 1", "not a setting"),
+    ] {
+        let e = crate::config::parse(&format!("{base}{bad}\n"), &none).unwrap_err();
+        assert!(e.0.contains(says), "{bad}: {e}");
+    }
+    // outro endereço, só com a licença do arquivo da máquina
+    let c = crate::config::parse(&format!("{base}apm.enabled = yes\napm.allow_remote = yes\napm.metrics_url = http://10.0.0.5:9400/metrics\n"), &none).unwrap();
+    assert_eq!(c.apm.unwrap().metrics_url, "http://10.0.0.5:9400/metrics");
+    let remote = crate::config::Remote { key: "k".into(), every: 30, allow_file: false, allow_exec: false, allow_update: false };
+    assert!(crate::manage::refusal("apm.enabled = yes\napm.allow_remote = yes\n", &remote).is_some());
+    assert_eq!(crate::manage::refusal("apm.enabled = yes\napm.namespaces = loja\n", &remote), None);
+    assert!(crate::manage::effective("collector.key = k\napm.allow_remote = yes\n", "apm.enabled = yes\n").contains("apm.allow_remote = yes"));
+}

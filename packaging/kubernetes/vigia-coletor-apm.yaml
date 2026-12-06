@@ -1,0 +1,236 @@
+# As aplicações do cluster vistas sem instrumentar: um pod por nó (DaemonSet) com o coletor e,
+# ao lado dele, o Beyla (eBPF, Grafana, Apache 2.0), que mede as chamadas que entram e saem de
+# cada processo do nó e expõe métricas Prometheus na porta 9400 do pod. O coletor lê essa porta
+# por 127.0.0.1 e manda ao vigia os fatos `apm.red` e `apm.edge`.
+#
+# Ao lado de vigia-coletor.yaml (o namespace `vigia` vem dele), e não no lugar: aquele lê o
+# cluster pela API, uma vez; este roda em cada nó, porque o Beyla só vê os processos do nó dele.
+#
+#   1. troque o endereço do vigia, o nome do cluster e os namespaces nos dois ConfigMaps
+#      (`apm.namespaces` no do coletor e `discovery.instrument` no do Beyla dizem o mesmo);
+#   2. ponha a chave da fonte de observação no Secret;
+#   3. kubectl apply -f vigia-coletor-apm.yaml
+#
+# Permissões: o Beyla roda como root, mas sem `privileged`: só as capacidades que a
+# documentação dele pede para observar aplicações (BPF, PERFMON, SYS_PTRACE, NET_RAW,
+# DAC_READ_SEARCH, CHECKPOINT_RESTORE), e `hostPID` para ver os processos do nó. O contêiner
+# do coletor não ganha capacidade nenhuma e não roda como root.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: vigia-coletor-apm
+  namespace: vigia
+---
+# Só leitura. Cada permissão, para quê:
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: vigia-coletor-apm
+rules:
+  # o Beyla: os pods, os serviços e os nós, para pôr nas métricas o namespace, a carga e o
+  # nó de cada processo (k8s_namespace_name, k8s_deployment_name, ...).
+  - apiGroups: [""]
+    resources: ["pods", "services", "nodes"]
+    verbs: ["get", "list", "watch"]
+  # o Beyla: os ReplicaSets, para chegar ao Deployment dono do pod. O coletor: as cargas, para
+  # ler o rótulo app.kubernetes.io/part-of quando o Beyla não o deu.
+  - apiGroups: ["apps"]
+    resources: ["replicasets", "deployments", "statefulsets", "daemonsets"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: vigia-coletor-apm
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: vigia-coletor-apm
+subjects:
+  - kind: ServiceAccount
+    name: vigia-coletor-apm
+    namespace: vigia
+---
+# A chave da fonte de observação no vigia (a que recebe apm.red e apm.edge).
+apiVersion: v1
+kind: Secret
+metadata:
+  name: vigia-coletor-apm-key
+  namespace: vigia
+type: Opaque
+stringData:
+  key: TROQUE-PELA-CHAVE-DA-FONTE-OBSERVACAO
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: vigia-coletor-apm
+  namespace: vigia
+data:
+  # O arquivo da máquina do coletor: só as aplicações.
+  vigia-coletor.conf: |
+    vigia = https://vigia.example.com/api
+    name = k8s-prd-apm
+    dir = /var/lib/vigia-coletor
+    apm.enabled = yes
+    apm.key_file = /etc/vigia/key
+    apm.cluster = prd
+    apm.every = 60
+    # vazio, todos menos os de sistema (kube-system, kube-public, kube-node-lease, *-system)
+    apm.namespaces = loja, pagamentos
+  # O Beyla. A descoberta é por namespace (a mesma lista de apm.namespaces); as rotas que a
+  # aplicação não diz são generalizadas pela heurística (o que tem número vira `*`), e o
+  # coletor generaliza de novo antes de mandar. A seção `routes` só se diz neste arquivo.
+  beyla.yaml: |
+    discovery:
+      instrument:
+        - k8s_namespace: loja
+        - k8s_namespace: pagamentos
+      exclude_instrument:
+        - k8s_namespace: vigia
+    routes:
+      unmatched: heuristic
+    attributes:
+      kubernetes:
+        enable: true
+    prometheus_export:
+      port: 9400
+      features:
+        - application
+        - application_service_graph
+---
+# A porta das métricas do Beyla abre em todas as interfaces do pod (ele não sabe escutar só em
+# 127.0.0.1): nada de fora entra no pod. O coletor a lê por dentro, pelo loopback.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: vigia-coletor-apm
+  namespace: vigia
+spec:
+  podSelector:
+    matchLabels:
+      app: vigia-coletor-apm
+  policyTypes: ["Ingress"]
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: vigia-coletor-apm
+  namespace: vigia
+  labels:
+    app: vigia-coletor-apm
+spec:
+  selector:
+    matchLabels:
+      app: vigia-coletor-apm
+  template:
+    metadata:
+      labels:
+        app: vigia-coletor-apm
+    spec:
+      serviceAccountName: vigia-coletor-apm
+      # O Beyla precisa ver os processos do nó.
+      hostPID: true
+      tolerations:
+        - operator: Exists
+          effect: NoSchedule
+      containers:
+        - name: vigia-coletor
+          image: ghcr.io/andremarcelonunes/vigia-coletor:latest
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            requests:
+              cpu: 20m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          volumeMounts:
+            - name: config
+              mountPath: /etc/vigia-coletor.conf
+              subPath: vigia-coletor.conf
+              readOnly: true
+            - name: key
+              mountPath: /etc/vigia
+              readOnly: true
+            - name: state
+              mountPath: /var/lib/vigia-coletor
+        - name: beyla
+          # Beyla 2.8.5 (o ramo 2.x). Troque com cuidado: os nomes das métricas mudam entre as
+          # versões grandes, e o coletor lê os do 2.x.
+          image: grafana/beyla:2.8.5
+          terminationMessagePolicy: FallbackToLogsOnError
+          env:
+            - name: BEYLA_CONFIG_PATH
+              value: /etc/beyla/beyla.yaml
+            - name: BEYLA_PROMETHEUS_PORT
+              value: "9400"
+            - name: BEYLA_PROMETHEUS_FEATURES
+              value: application,application_service_graph
+            - name: BEYLA_KUBE_METADATA_ENABLE
+              value: "true"
+          securityContext:
+            runAsUser: 0
+            readOnlyRootFilesystem: true
+            privileged: false
+            capabilities:
+              drop: ["ALL"]
+              add:
+                - BPF                 # carregar os programas eBPF
+                - PERFMON             # e ligá-los aos eventos do kernel
+                - SYS_PTRACE          # entrar no namespace dos contêineres e ler os executáveis
+                - NET_RAW             # os filtros de socket que leem o HTTP
+                - DAC_READ_SEARCH     # abrir os executáveis (ELF) dos processos
+                - CHECKPOINT_RESTORE  # idem, por /proc/<pid>/map_files
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          volumeMounts:
+            - name: beyla-config
+              mountPath: /etc/beyla
+              readOnly: true
+            - name: var-run-beyla
+              mountPath: /var/run/beyla
+            - name: cgroup
+              mountPath: /sys/fs/cgroup
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: vigia-coletor-apm
+            items:
+              - key: vigia-coletor.conf
+                path: vigia-coletor.conf
+        - name: beyla-config
+          configMap:
+            name: vigia-coletor-apm
+            items:
+              - key: beyla.yaml
+                path: beyla.yaml
+        - name: key
+          secret:
+            secretName: vigia-coletor-apm-key
+            defaultMode: 0444
+        - name: var-run-beyla
+          emptyDir: {}
+        - name: cgroup
+          hostPath:
+            path: /sys/fs/cgroup
+        # A fila em disco; troque por um volume persistente para não perder o que estava na
+        # fila quando o pod é recriado.
+        - name: state
+          emptyDir:
+            sizeLimit: 256Mi
