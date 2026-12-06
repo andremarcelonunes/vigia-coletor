@@ -599,9 +599,9 @@ fn the_collector_is_told_what_to_do_from_afar() {
     use vigia_coletor::manage::Manager;
     let (url, vigia) = vigia();
     let dir = temp("managed");
-    // `heartbeat.off` é uma escolha da máquina sobre as entradas: sem ela, este coletor rodaria
-    // o padrão (medidas e descoberta da rede de quem roda o teste) até ser dito outra coisa.
-    let local = format!("vigia = {url}\nname = dc-sp\ndir = {}\ncollector.key = vgk_col\ncollector.every = 5\nheartbeat.off = yes\n", dir.display());
+    // Os padrões desligados no arquivo da máquina: sem isso, este coletor rodaria, junto do que
+    // lhe dizem, o sinal de vida, as medidas e a descoberta da rede de quem roda o teste.
+    let local = format!("vigia = {url}\nname = dc-sp\ndir = {}\ncollector.key = vgk_col\ncollector.every = 5\nheartbeat = no\nhost_metrics = no\nhost_inventory = no\ndiscovery = no\n", dir.display());
     let said = Arc::new(Mutex::new(Vec::<String>::new()));
     let start = |said: &Arc<Mutex<Vec<String>>>| {
         let (said, client) = (said.clone(), http(&url));

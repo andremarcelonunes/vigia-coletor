@@ -901,6 +901,10 @@ pub fn start(config: &Config, sink: Arc<dyn Sink>, log: Arc<dyn Fn(&str) + Send 
         let pod = cluster.as_ref().and_then(|_| Some((env("POD_NAMESPACE")?, env("POD_NAME")?)));
         let mut preflight = crate::apm::preflight::Preflight::new(crate::apm::preflight::Host::real(), cluster.as_ref().map(|_| apm.cluster.clone()), node,
                                                                   cluster.as_ref().and_then(|k| crate::kubernetes::Api::new(k).ok()), pod, health.clone(), shared.log.clone());
+        // Numa máquina, o journal das unidades do Beyla e do perfilador diz se o silêncio é falta de permissão.
+        if cluster.is_none() {
+            preflight.machine_log = Some(crate::apm::preflight::unit_journal);
+        }
         let spool = Spool::open(&config.dir.join("apm-preflight"), config.queue_bytes)?;
         telemetry(&mut running, &sink, &shared, apm.input.clone(), spool, "vigia-apm-preflight", crate::apm::preflight::CHECK,
                   move |_, emit| preflight.cycle(std::time::Instant::now(), SystemTime::now(), emit))?;

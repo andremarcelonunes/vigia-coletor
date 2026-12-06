@@ -587,7 +587,7 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
             "host_metrics.every", "host_metrics.source", "host_metrics.key", "host_metrics.key_file",
             "host_inventory.every", "host_inventory.source", "host_inventory.key", "host_inventory.key_file",
             "discovery.network", "discovery.every", "discovery.source", "discovery.key", "discovery.key_file", "discovery.snmp", "discovery.snmp_community", "discovery.ports",
-            "discovery.printers", "host_printers", "host_usb",
+            "discovery.printers", "host_printers", "host_usb", "heartbeat", "host_metrics", "host_inventory", "discovery",
             "kubernetes.every", "kubernetes.api", "kubernetes.token_file", "kubernetes.ca_file", "kubernetes.namespaces", "kubernetes.cluster", "kubernetes.source", "kubernetes.key", "kubernetes.key_file",
             "apm.enabled", "apm.metrics_url", "apm.every", "apm.namespaces", "apm.exclude_namespaces", "apm.cluster", "apm.application", "apm.include_containers", "apm.source", "apm.key", "apm.key_file", "apm.allow_remote", "apm.profiles", "apm.profiles_listen",
         ];
@@ -803,9 +803,18 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
     // O sinal de vida só existe com uma chave: é uma fonte à parte, de fatos.
     // Com a chave do coletor valendo para tudo, ele só existe se foi pedido: quem se apresenta
     // ao vigia já dá sinal de vida por ali.
+    // Um sim ou não, com o sim por omissão.
+    let yes = |key: &str| -> Result<bool, Invalid> {
+        match get(key).as_deref() {
+            None | Some("yes") => Ok(true),
+            Some("no") => Ok(false),
+            Some(other) => Err(Invalid(format!("`{key}`: {other:?} is not yes or no"))),
+        }
+    };
+    // `heartbeat = no` (ou `heartbeat.off`) o desliga, mesmo pedido.
     let asked = ["heartbeat.key", "heartbeat.key_file", "heartbeat.source", "heartbeat.every"].iter().any(|k| get(k).is_some());
     let heartbeat = match key_of("heartbeat")? {
-        Some(key) if get("heartbeat.off").is_none() && asked => Some(Input { udp: None, tcp: None, source: source_of("heartbeat", "coletor")?, key }),
+        Some(key) if yes("heartbeat")? && get("heartbeat.off").is_none() && asked => Some(Input { udp: None, tcp: None, source: source_of("heartbeat", "coletor")?, key }),
         _ => None,
     };
     let number = |key: &str, default: u64, min: u64, max: u64| -> Result<u64, Invalid> {
@@ -892,14 +901,6 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
         }
         snmp_polls.push(SnmpPoll { name: format!("snmp-poll-{n}"), destination, community, every: number(&format!("{prefix}.every"), 60, 15, 3600)?, input: telemetry_input(&prefix)?, names, wan: list("wan") });
     }
-    // Um sim ou não, com o sim por omissão.
-    let yes = |key: &str| -> Result<bool, Invalid> {
-        match get(key).as_deref() {
-            None | Some("yes") => Ok(true),
-            Some("no") => Ok(false),
-            Some(other) => Err(Invalid(format!("`{key}`: {other:?} is not yes or no"))),
-        }
-    };
     // As impressoras ditas uma a uma, lidas pelo Printer-MIB a cada 5 minutos por omissão.
     let mut printer_polls = Vec::new();
     let mut numbers: Vec<u32> = seen.keys().filter_map(|k| k.strip_prefix("printer_poll.")?.split_once('.')?.0.parse().ok()).collect();
@@ -920,7 +921,9 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
         printer_polls.push(SnmpPoll { name: format!("printer-poll-{n}"), destination, community, every: number(&format!("{prefix}.every"), 300, 60, 3600)?,
                                       input: telemetry_input(&prefix)?, names: Vec::new(), wan: Vec::new() });
     }
-    let host_metrics = if seen.keys().any(|key| key.starts_with("host_metrics.")) {
+    // Cada entrada padrão tem a sua chave de desligar: `host_metrics = no`, `host_inventory = no`,
+    // `discovery = no` (e `host_usb = no`, `host_printers = no`). Ela vence o que se disse da entrada.
+    let host_metrics = if yes("host_metrics")? && seen.keys().any(|key| key.starts_with("host_metrics.")) {
         if !cfg!(any(target_os = "linux", target_os = "macos", windows)) {
             return Err(Invalid("`host_metrics` is available on Linux, macOS and Windows".into()));
         }
@@ -928,7 +931,7 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
     } else { None };
     // A ficha da máquina vem com as medidas dela (de hora em hora, por omissão), ou sozinha;
     // `host_inventory.every = 0` a desliga. A fonte e a chave, se não ditas, são as das medidas.
-    let host_inventory = if seen.keys().any(|key| key.starts_with("host_inventory.") || key.starts_with("host_metrics.")) {
+    let host_inventory = if yes("host_inventory")? && seen.keys().any(|key| key.starts_with("host_inventory.") || key.starts_with("host_metrics.")) {
         if !cfg!(any(target_os = "linux", target_os = "macos", windows)) {
             return Err(Invalid("`host_inventory` is available on Linux, macOS and Windows".into()));
         }
@@ -952,7 +955,7 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
     let host_usb = if yes("host_usb")? && cfg!(any(target_os = "linux", target_os = "macos", windows)) {
         host_metrics.clone().or_else(|| host_inventory.as_ref().map(|i| HostMetrics { every: 60, input: i.input.clone() }))
     } else { None };
-    let discovery = if seen.keys().any(|key| key.starts_with("discovery.")) {
+    let discovery = if yes("discovery")? && seen.keys().any(|key| key.starts_with("discovery.")) {
         if !cfg!(any(target_os = "linux", target_os = "macos", windows)) {
             return Err(Invalid("`discovery` is available on Linux, macOS and Windows".into()));
         }

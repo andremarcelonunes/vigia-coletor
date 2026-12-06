@@ -469,11 +469,15 @@ descendente, no manifesto) e o sistema (`osImage`) e a arquitetura, de `GET /api
 Sem `/sys/fs/selinux` no contêiner, um rótulo SELinux no processo (`.../container_t`) diz que o
 SELinux está ligado, e ele é tomado como enforcing. Numa máquina, tudo vem dela mesma. O nível:
 1 para Bottlerocket ou SELinux em enforcing; 2 para kernel anterior ao 5.8, ou quando o Beyla
-nunca respondeu nos 2 minutos depois de o coletor subir, ou o perfilador não mandou pilhas em 5.
-No Kubernetes o silêncio é julgado pelo que o contêiner `beyla` ou `profiler` diz no pod
-(`POD_NAME`, `POD_NAMESPACE`; o fim do log entra na mensagem pelo `FallbackToLogsOnError`): falta
-de permissão ("operation not permitted", "capabilities") sobe o nível e vai junto ao motivo;
-outra coisa (morto por memória, imagem que não baixa) não sobe. O nível 3 não sai daqui. O log do
+nunca respondeu desde que o coletor subiu (ou o perfilador não mandou pilhas em 5 minutos) e o
+que ele diz é falta de permissão ("operation not permitted", "permission denied", EPERM,
+"capabilities"). No Kubernetes, isso vem do contêiner `beyla` ou `profiler` no pod (`POD_NAME`,
+`POD_NAMESPACE`; o fim do log entra na mensagem pelo `FallbackToLogsOnError`); numa máquina, do
+journal das unidades `vigia-beyla` e `vigia-perfilador` (`journalctl -u`, que o usuário do
+coletor lê com o grupo `systemd-journal` ou `adm`). Só o silêncio não sobe o nível: ao subir
+pela primeira vez o Beyla pode levar minutos instrumentando os processos, e o log diz
+"apm: aguardando o Beyla: ..." com o nível em 0; outra coisa (morto por memória, imagem que não
+baixa) também não sobe. O nível 3 não sai daqui. O log do
 coletor diz a mesma coisa numa linha ("apm: this node needs level 2: ...").
 
 **Numa máquina Linux, sem Kubernetes.** O mesmo coletor, com o Beyla e o perfilador como
@@ -707,20 +711,36 @@ collector.key_file = /etc/vigia-coletor.key
 - **Sem o vigia, segue com o que ouviu por último**, guardado em `dir/remote.conf`, inclusive
   depois de reiniciar.
 - As entradas do arquivo da máquina, se houver, valem só até a primeira versão chegar.
-  `snmp.names_file` e `snmp.mibs_dir` da máquina continuam valendo.
+  `snmp.names_file`, `snmp.mibs_dir` e as chaves que desligam um padrão (`discovery = no`)
+  da máquina continuam valendo.
 
-**Antes de ouvir qualquer coisa, o padrão.** Um coletor gerido que ainda não recebeu versão
-nenhuma e cujo arquivo da máquina não tem entradas (só `vigia`, `name`, `dir`, `log`, `proxy`,
-`ca_file` e `collector.*`, como o deixa o instalador) faz o que é seguro fazer sem ninguém
-pedir: `heartbeat.every = 30` (fonte `coletor`), `host_metrics.every = 60` e
-`discovery.every = 300` (fonte `observacao`) sobre a rede da interface da rota padrão,
-reduzida a `/24` quando é maior. Ele diz no log `running the defaults until told otherwise:
-host metrics and discovery of 192.168.0.0/24`; se a rede não se infere (sem rota padrão, ou
-uma rede que não é privada), roda sem a descoberta e diz isso. Assim que uma versão chega de
-longe, só ela vale, a não ser que não traga entrada nenhuma (texto vazio, ou só `site`
-e `heartbeat.*`): uma versão de longe sem nada dentro ainda significa o padrão. Quem não quer o padrão diz qualquer entrada no arquivo da máquina (até
-`heartbeat.off = yes`). No Windows o padrão é o mesmo: o sinal de vida, as medidas e a ficha
-da máquina, e a descoberta da rede inferida.
+**O padrão roda sempre, a não ser que se desligue.** Um coletor gerido (com `collector.key`)
+roda as entradas padrão junto do que lhe dizem, de longe ou no arquivo da máquina: o que vem
+de longe acrescenta ao padrão, nunca o tira calado. Uma versão só com `apm.*` (a que o motor
+escreve) ou com uma verificação sintética posta pela tela mantém as medidas, a ficha e a
+descoberta. Cada entrada padrão só sai pela sua chave de desligar, dita de longe ou no arquivo
+da máquina (a da máquina continua valendo depois que algo vem de longe, até de longe se dizer
+a mesma chave):
+
+| Entrada padrão | Ligada por padrão | Como desligar |
+|---|---|---|
+| Sinal de vida (`heartbeat.every = 30`, fonte `coletor`) | sim | `heartbeat = no` (ou `heartbeat.off = yes`) |
+| Medidas da máquina (`host_metrics.every = 60`, fonte `observacao`) | sim (Linux, macOS, Windows) | `host_metrics = no` |
+| Ficha da máquina (de hora em hora, com as medidas) | sim (Linux, macOS, Windows) | `host_inventory = no` (ou `host_inventory.every = 0`) |
+| Dispositivos USB da máquina | sim, com as medidas ou a ficha | `host_usb = no` |
+| Impressoras da máquina (CUPS, spooler) | sim, com as medidas ou a ficha | `host_printers = no` |
+| Descoberta da rede (`discovery.every = 300`, fonte `observacao`) | sim, na rede da rota padrão (Linux, macOS, Windows) | `discovery = no` |
+
+O que se diz de uma entrada padrão vale no lugar do padrão, chave por chave:
+`discovery.network = 10.1.0.0/24` troca a rede inferida, `discovery.every = 600` o ritmo,
+`discovery.snmp_community = coletor` a comunidade, sem precisar repetir a rede;
+`host_metrics.every = 30`, o ritmo das medidas. A rede inferida é a da interface da rota
+padrão, reduzida a `/24` quando é maior; se não se infere (sem rota padrão, ou uma rede que não
+é privada) e nenhuma é dita, não há descoberta, e os ajustes dela são ignorados sem recusar a
+versão. A cada configuração aplicada o log diz o que roda, por exemplo `running the defaults
+alongside what was told: the heartbeat, host metrics, host inventory, host USB, host printers,
+discovery of 192.168.0.0/24`, e o que está desligado. Um coletor que não é gerido de longe não
+tem padrão: roda só o que o arquivo dele diz.
 
 ## Limites
 

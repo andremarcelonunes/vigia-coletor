@@ -120,12 +120,26 @@ fn beyla_and_the_profiler_silent_by_permission_need_level_2_and_other_failures_d
     let tree = Tree::new("evidence", LAB);
     let seen = look(&tree.host(), "n", None);
     let refused = Some("Beyla sem resposta em http://127.0.0.1:9400/metrics (connection refused)".to_string());
-    // numa máquina, sem pod: o silêncio basta
+    // o silêncio sozinho não sobe o nível: o Beyla pode levar minutos instrumentando ao subir
     let e = evidence(refused.clone(), true, &|_| None);
+    assert_eq!(level(&seen, &e), (0, vec![]));
+    assert_eq!(e.waiting.len(), 2);
+    assert!(e.waiting[0].starts_with("aguardando o Beyla") && e.waiting[0].contains("connection refused"), "{e:?}");
+    assert!(e.waiting[1].starts_with("aguardando o perfilador"), "{e:?}");
+    // numa máquina, o journal da unidade que diz falta de permissão sobe o nível
+    let journal = |c: &str| (c == "beyla").then(|| "level=ERROR msg=\"can't start\" error=\"loading eBPF: operation not permitted\"".to_string());
+    let e = evidence(refused.clone(), false, &journal);
     let (l, reasons) = level(&seen, &e);
-    assert_eq!((l, reasons.len()), (2, 2));
-    assert!(reasons[0].contains("o Beyla não respondeu nos 2 min depois de subir") && reasons[0].contains("connection refused"), "{reasons:?}");
-    assert!(reasons[1].contains("perfilador não mandou pilhas em 5 min"), "{reasons:?}");
+    assert_eq!((l, reasons.len()), (2, 1));
+    assert!(reasons[0].contains("o Beyla não respondeu desde a subida") && reasons[0].contains("o beyla diz:") && reasons[0].contains("operation not permitted"), "{reasons:?}");
+    // e um journal que diz outra coisa (ainda instrumentando) é aguardar
+    let e = evidence(refused.clone(), false, &|_| Some("level=INFO msg=\"instrumenting process\" pid=812".into()));
+    assert_eq!(level(&seen, &e).0, 0);
+    assert!(e.waiting[0].contains("instrumenting process"), "{e:?}");
+    // do fim do log, a linha da permissão, mesmo que não seja a última
+    assert_eq!(last_said("a\nb: permission denied\nc\n\n").as_deref(), Some("b: permission denied"));
+    assert_eq!(last_said("a\nb\n").as_deref(), Some("b"));
+    assert_eq!(last_said("\n"), None);
     // no Kubernetes, o que o contêiner diz: a falta de permissão vai junto ao motivo
     let pod = crate::json::parse(r#"{"status":{"containerStatuses":[
         {"name":"beyla","state":{"waiting":{"reason":"CrashLoopBackOff"}},"lastState":{"terminated":{"reason":"Error","message":"time=... level=INFO msg=starting\nError: failed to load eBPF tracer: creating map: map create: operation not permitted\n"}}},
@@ -134,7 +148,7 @@ fn beyla_and_the_profiler_silent_by_permission_need_level_2_and_other_failures_d
     assert_eq!(container_said(&pod, "vigia-coletor"), None);
     assert_eq!(container_said(&pod, "profiler").as_deref(), Some("CrashLoopBackOff: OOMKilled"));
     let e = evidence(refused, true, &|c| container_said(&pod, c));
-    assert!(e.beyla.as_deref().unwrap().ends_with("o contêiner beyla diz: CrashLoopBackOff: Error: Error: failed to load eBPF tracer: creating map: map create: operation not permitted"), "{e:?}");
+    assert!(e.beyla.as_deref().unwrap().ends_with("o beyla diz: CrashLoopBackOff: Error: Error: failed to load eBPF tracer: creating map: map create: operation not permitted"), "{e:?}");
     // morto por memória não é permissão: o nível não sobe por ele
     assert_eq!(e.profiler, None);
     assert_eq!(level(&seen, &e).0, 2);
@@ -164,18 +178,17 @@ fn the_fact_goes_at_start_when_it_changes_and_every_hour() {
     p.cycle(t0 + Duration::from_secs(60), SystemTime::UNIX_EPOCH, &mut |f| out.push(f));
     assert_eq!(out.len(), 1);
     assert_eq!(asked.lock().unwrap().len(), 1);
-    // o Beyla nunca respondeu: depois de 2 min, o nível 2 sai na hora, sem esperar a hora
+    // o Beyla ainda não respondeu e o contêiner roda sem cair: aguardando, o nível fica em 0
     health.beyla(Err("Beyla sem resposta em http://127.0.0.1:9400/metrics (connection refused)".into()), t0 + Duration::from_secs(30));
     p.cycle(t0 + Duration::from_secs(150), SystemTime::UNIX_EPOCH, &mut |f| out.push(f));
-    assert_eq!(out.len(), 2);
-    let f = crate::json::parse(&out[1]).unwrap();
-    assert_eq!(f.get("level_needed").number(), Some(2.0));
+    assert_eq!(out.len(), 1);
     assert!(asked.lock().unwrap().iter().any(|a| a == "/api/v1/namespaces/vigia/pods/vigia-coletor-apm-x7k2p"));
-    assert!(logged.lock().unwrap().iter().any(|l| l.starts_with("apm: this node needs level 2: o Beyla não respondeu")), "{:?}", logged.lock().unwrap());
-    // ele respondeu: o nível volta a 0, e a cada hora o fato sai de novo
+    assert!(logged.lock().unwrap().iter().any(|l| l.starts_with("apm: aguardando o Beyla")), "{:?}", logged.lock().unwrap());
+    assert!(!logged.lock().unwrap().iter().any(|l| l.contains("needs level 2")), "{:?}", logged.lock().unwrap());
+    // ele respondeu: nada muda, e a cada hora o fato sai de novo
     health.beyla(Ok(()), t0 + Duration::from_secs(200));
     p.cycle(t0 + Duration::from_secs(210), SystemTime::UNIX_EPOCH, &mut |f| out.push(f));
-    assert_eq!((out.len(), crate::json::parse(&out[2]).unwrap().get("level_needed").number()), (3, Some(0.0)));
+    assert_eq!(out.len(), 1);
     p.cycle(t0 + Duration::from_secs(210) + EVERY, SystemTime::UNIX_EPOCH, &mut |f| out.push(f));
-    assert_eq!(out.len(), 4);
+    assert_eq!((out.len(), crate::json::parse(&out[1]).unwrap().get("level_needed").number()), (2, Some(0.0)));
 }

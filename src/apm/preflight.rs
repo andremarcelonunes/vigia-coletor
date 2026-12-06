@@ -12,8 +12,10 @@
 //!
 //! Os níveis (os de `packaging/kubernetes/apm` e de `packaging/linux`): 1 para Bottlerocket ou
 //! SELinux em enforcing; 2 para kernel anterior ao 5.8 (sem CAP_BPF nem CAP_PERFMON), ou quando o
-//! Beyla não respondeu nos 2 minutos depois de subir, ou o perfilador não mandou pilhas em 5,
-//! por falta de permissão. O 3 (privilegiado) não sai daqui: só quem viu o 2 falhar o pede.
+//! Beyla ou o perfilador calados dizem, no log ou na saída, que lhes falta permissão (EPERM,
+//! `operation not permitted`, `permission denied`). Só o silêncio não sobe o nível: o Beyla pode
+//! levar minutos instrumentando ao subir pela primeira vez, e isso é "aguardando o Beyla". O 3
+//! (privilegiado) não sai daqui: só quem viu o 2 falhar o pede.
 
 use super::health::Health;
 use crate::json::{Object, Value};
@@ -185,11 +187,13 @@ pub(crate) fn look(host: &Host, node: &str, info: Option<&NodeInfo>) -> Seen {
     }
 }
 
-/// O que se viu do Beyla e do perfilador que não sobem: o motivo, quando conta.
+/// O que se viu do Beyla e do perfilador que não sobem: o motivo, quando é falta de permissão;
+/// e o que só está calado, sem dizer por quê (aguardando: não sobe o nível).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Evidence {
     pub beyla: Option<String>,
     pub profiler: Option<String>,
+    pub waiting: Vec<String>,
 }
 
 /// O que o contêiner `name` do pod diz do seu estado: o motivo da espera (`CrashLoopBackOff`,
@@ -212,20 +216,51 @@ fn permission(said: &str) -> bool {
 }
 
 /// A evidência de falta de permissão: o Beyla que nunca respondeu desde a subida e o
-/// perfilador calado. No Kubernetes, o que o contêiner deles diz decide: se diz outra coisa
-/// (memória, imagem), não é permissão; se não diz nada, o silêncio basta.
+/// perfilador calado, quando o que eles dizem (o contêiner no Kubernetes, o journal da unidade
+/// numa máquina) é falta de permissão. Calado sem dizer nada, ou dizendo outra coisa (memória,
+/// imagem, ainda instrumentando), não é permissão: é aguardar, e o nível não sobe.
 pub(crate) fn evidence(beyla: Option<String>, profiler: bool, said: &dyn Fn(&str) -> Option<String>) -> Evidence {
-    let judged = |container: &str, what: String| -> Option<String> {
+    let mut waiting = Vec::new();
+    let mut judged = |container: &str, what: String, wait: String| -> Option<String> {
         match said(container) {
-            Some(s) if permission(&s) => Some(format!("{what}; o contêiner {container} diz: {s}")),
-            Some(_) => None,
-            None => Some(what),
+            Some(s) if permission(&s) => Some(format!("{what}; o {container} diz: {s}")),
+            Some(s) => {
+                waiting.push(format!("{wait}; o {container} diz: {s}"));
+                None
+            }
+            None => {
+                waiting.push(wait);
+                None
+            }
         }
     };
-    Evidence {
-        beyla: beyla.and_then(|why| judged("beyla", format!("o Beyla não respondeu nos 2 min depois de subir ({why}): sem permissão para o eBPF neste nível"))),
-        profiler: profiler.then(|| "o perfilador não mandou pilhas em 5 min: sem permissão para o eBPF neste nível".to_string()).and_then(|what| judged("profiler", what)),
-    }
+    let beyla = beyla.and_then(|why| judged("beyla", format!("o Beyla não respondeu desde a subida ({why}): sem permissão para o eBPF neste nível"),
+                                            format!("aguardando o Beyla: ainda não respondeu desde a subida ({why})")));
+    let profiler = if profiler {
+        judged("profiler", "o perfilador não mandou pilhas em 5 min: sem permissão para o eBPF neste nível".into(), "aguardando o perfilador: ainda sem pilhas".into())
+    } else { None };
+    Evidence { beyla, profiler, waiting }
+}
+
+/// Numa máquina, o que a unidade do systemd do Beyla ou do perfilador diz por último no journal:
+/// a linha de falta de permissão, se há, ou a última. `None` quando o journal não se lê (o
+/// usuário do coletor sem o grupo `systemd-journal` ou `adm`) ou está vazio.
+pub(crate) fn unit_journal(container: &str) -> Option<String> {
+    let unit = match container {
+        "beyla" => "vigia-beyla.service",
+        "profiler" => "vigia-perfilador.service",
+        _ => return None,
+    };
+    let out = std::process::Command::new("journalctl").args(["-u", unit, "-n", "50", "--no-pager", "-o", "cat", "-q"])
+        .stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output().ok()?;
+    last_said(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Do fim de um log: a última linha de falta de permissão, ou a última linha.
+fn last_said(log: &str) -> Option<String> {
+    let lines: Vec<&str> = log.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let line = lines.iter().rev().find(|l| permission(l)).or(lines.last())?;
+    Some(line.chars().take(300).collect())
 }
 
 /// O nível de que o nó precisa (0 a 2) e por quê.
@@ -283,14 +318,17 @@ pub(crate) struct Preflight {
     pub pod: Option<(String, String)>,
     pub health: Arc<Health>,
     pub log: Arc<dyn Fn(&str) + Send + Sync>,
+    /// Numa máquina, quem lê o que o Beyla e o perfilador disseram (o journal das unidades).
+    pub machine_log: Option<fn(&str) -> Option<String>>,
     info: Option<(Instant, Option<NodeInfo>)>,
     last: Option<(Instant, Seen, u8, Vec<String>)>,
     said: bool,
+    waiting: Vec<String>,
 }
 
 impl Preflight {
     pub(crate) fn new(host: Host, cluster: Option<String>, node: String, api: Option<crate::kubernetes::Api>, pod: Option<(String, String)>, health: Arc<Health>, log: Arc<dyn Fn(&str) + Send + Sync>) -> Preflight {
-        Preflight { host, cluster, node, api, pod, health, log, info: None, last: None, said: false }
+        Preflight { host, cluster, node, api, pod, health, log, machine_log: None, info: None, last: None, said: false, waiting: Vec::new() }
     }
 
     /// O nó pela API, relido a cada hora.
@@ -324,7 +362,14 @@ impl Preflight {
             }
             _ => None,
         };
-        let evidence = evidence(beyla, profiler, &|c| pod.as_ref().and_then(|p| container_said(p, c)));
+        let machine_log = if self.pod.is_none() && (beyla.is_some() || profiler) { self.machine_log } else { None };
+        let evidence = evidence(beyla, profiler, &|c| pod.as_ref().and_then(|p| container_said(p, c)).or_else(|| machine_log.and_then(|read| read(c))));
+        if evidence.waiting != self.waiting {
+            if !evidence.waiting.is_empty() {
+                (self.log)(&format!("apm: {}", evidence.waiting.join("; ")));
+            }
+            self.waiting = evidence.waiting.clone();
+        }
         let (level, reasons) = level(&seen, &evidence);
         let due = match &self.last {
             None => true,

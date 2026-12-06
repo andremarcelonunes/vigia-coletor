@@ -69,7 +69,12 @@ impl Health {
         let s = self.state();
         let mut out = Vec::new();
         if let Some((why, _)) = s.beyla.as_ref().filter(|(_, since)| now.saturating_duration_since(*since) >= BEYLA_QUIET) {
-            out.push(format!("APM: {why}; veja o log do contêiner beyla (sem as capacidades ou sem eBPF no kernel, talvez precise do nível 2)"));
+            // Ao subir pela primeira vez o Beyla pode levar minutos instrumentando: aguarda-se.
+            if s.answered {
+                out.push(format!("APM: {why}; veja o log do contêiner beyla (sem as capacidades ou sem eBPF no kernel, talvez precise do nível 2)"));
+            } else {
+                out.push(format!("APM: aguardando o Beyla ({why}); se não responder, veja o log do contêiner beyla"));
+            }
         }
         if s.profiler {
             let quiet = now.saturating_duration_since(s.stacks.unwrap_or(s.since));
@@ -106,9 +111,15 @@ mod tests {
         assert_eq!(h.problem(t0 + Duration::from_secs(861)), None);
         h.beyla(Err("Beyla sem resposta em http://127.0.0.1:9400/metrics (connection refused)".into()), t0 + Duration::from_secs(861));
         let p = h.problem(t0 + Duration::from_secs(801) + BEYLA_QUIET).unwrap();
+        // nunca respondeu: aguardando, sem falar de nível
+        assert!(p.starts_with("APM: aguardando o Beyla (Beyla sem resposta") && !p.contains("nível"), "{p}");
+        h.beyla(Ok(()), t0 + Duration::from_secs(900));
+        h.beyla(Err("Beyla sem resposta em http://127.0.0.1:9400/metrics (connection refused)".into()), t0 + Duration::from_secs(901));
+        let p = h.problem(t0 + Duration::from_secs(901) + BEYLA_QUIET).unwrap();
         assert!(p.starts_with("APM: Beyla sem resposta em http://127.0.0.1:9400/metrics") && p.contains("contêiner beyla") && !p.contains("perfilador"), "{p}");
-        h.beyla(Ok(()), t0 + Duration::from_secs(930));
-        assert_eq!(h.problem(t0 + Duration::from_secs(931)), None);
+        h.beyla(Ok(()), t0 + Duration::from_secs(1030));
+        h.stacks(t0 + Duration::from_secs(1030));
+        assert_eq!(h.problem(t0 + Duration::from_secs(1031)), None);
     }
 
     #[test]
