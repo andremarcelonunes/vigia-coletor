@@ -9,7 +9,8 @@
 //! A cada 5 s o coletor pergunta ao vigia (`GET /collectors/{name}/requests`) se há pedido de
 //! perfil. Para cada um, lê pela API do cluster os contêineres dos pods do serviço, junta por
 //! N segundos as pilhas deles numa árvore, e manda o fato `apm.profile` com a árvore
-//! (`{name, value, children}`, no máximo 2 000 quadros; o resto vira "outros"). Só nomes de
+//! (`{name, value, children}`, no máximo 2 000 quadros; o resto vira "outros"); um serviço sem
+//! contêiner neste nó volta como `elsewhere`, e o vigia oferece o pedido a outro coletor. Só nomes de
 //! função: o perfilador não lê argumentos nem variáveis.
 
 use crate::json::{Object, Value};
@@ -506,6 +507,11 @@ impl Poller {
             emit(fact(&r, &self.cluster, now, 0, "failed", Some(&why), &empty("")));
         }
         for r in asked {
+            // O serviço roda noutro nó: o vigia oferece o pedido a outro coletor do cluster.
+            if self.elsewhere(&r) {
+                emit(fact(&r, &self.cluster, now, 0, "elsewhere", Some("não roda neste nó"), &empty(&r.service)));
+                continue;
+            }
             if let Some(why) = self.refusal(&r) {
                 emit(fact(&r, &self.cluster, now, 0, "failed", Some(&why), &empty(&r.service)));
                 continue;
@@ -525,15 +531,16 @@ impl Poller {
         }
     }
 
+    /// O Beyla deste nó já leu e não viu o serviço: nenhum contêiner dele roda aqui.
+    fn elsewhere(&self, r: &Request) -> bool {
+        let local = self.local.lock().unwrap_or_else(|e| e.into_inner());
+        !local.is_empty() && !local.contains(&(r.namespace.clone(), r.service.clone()))
+    }
+
     fn refusal(&self, r: &Request) -> Option<String> {
         if !r.cluster.is_empty() && r.cluster != self.cluster {
             return Some(format!("o pedido é do cluster {}, e este coletor é do {}", r.cluster, self.cluster));
         }
-        let local = self.local.lock().unwrap_or_else(|e| e.into_inner());
-        if !local.is_empty() && !local.contains(&(r.namespace.clone(), r.service.clone())) {
-            return Some(format!("o serviço {}/{} não roda no nó deste coletor ({})", r.namespace, r.service, self.name));
-        }
-        drop(local);
         if self.profiles.lock().unwrap_or_else(|e| e.into_inner()).open.len() >= MAX_OPEN {
             return Some(format!("já há {MAX_OPEN} perfis abertos neste coletor"));
         }

@@ -230,10 +230,12 @@ fn the_poller_opens_profiles_from_the_requests_and_sends_them_when_done() {
     let mut out = Vec::new();
     poller.cycle(t(1000), &mut |f| out.push(f));
     assert_eq!(vigia.1.lock().unwrap()[0], "/collectors/k8s%20lab/requests k");
-    let failed: Vec<_> = out.iter().map(|f| crate::json::parse(f).unwrap()).collect();
-    assert_eq!(failed.len(), 2, "another cluster, and a service not on this node");
-    assert!(failed.iter().all(|f| f.get("state").text() == Some("failed")));
-    assert!(failed[1].get("reason").text().unwrap().contains("não roda no nó"));
+    let answered: Vec<_> = out.iter().map(|f| crate::json::parse(f).unwrap()).collect();
+    assert_eq!(answered.len(), 2, "another cluster, and a service not on this node");
+    assert_eq!((answered[0].get("request_id").text(), answered[0].get("state").text()), (Some("p-2"), Some("failed")));
+    // sem contêiner neste nó não é falha: o vigia oferece o pedido a outro coletor
+    assert_eq!((answered[1].get("request_id").text(), answered[1].get("state").text(), answered[1].get("reason").text()),
+               (Some("p-3"), Some("elsewhere"), Some("não roda neste nó")));
     assert_eq!(profiles.lock().unwrap().open[0].containers, [FRETE.to_string()].into_iter().collect());
     // as pilhas chegam, e o perfil sai depois da janela e da espera
     let v = crate::json::parse(&recorded(1_000_000_000_000)).unwrap();

@@ -351,9 +351,10 @@ o fato `apm.profile`: `request_id`, `cluster`, `namespace`, `service`, `at`, `se
 `samples`, `state` e `flame` (`{name, value, children}`, no máximo 2 000 quadros; os de menos
 amostras viram "outros"). Só nomes de função (ou, sem símbolo, o nome do arquivo); nunca
 argumentos ou variáveis. `state` é `done`; `unsupported` quando o perfilador não mandou nada
-durante o perfil (o kernel sem eBPF, sem as capacidades, o contêiner dele parado); `failed`
-quando o pedido é de outro cluster, o serviço não roda no nó deste coletor, ou os pods não
-puderam ser lidos. Um serviço que não usou CPU sai `done` com zero amostras e o motivo.
+durante o perfil (o kernel sem eBPF, sem as capacidades, o contêiner dele parado);
+`elsewhere` ("não roda neste nó") quando o serviço não tem contêiner no nó deste coletor, e o
+vigia oferece o pedido a outro coletor do cluster; `failed` quando o pedido é de outro
+cluster, malformado, ou os pods não puderam ser lidos. Um serviço que não usou CPU sai `done` com zero amostras e o motivo.
 `apm.profiles = no` desliga.
 
 **Instalar no Kubernetes.** [`packaging/kubernetes/vigia-coletor-apm.yaml`](packaging/kubernetes/vigia-coletor-apm.yaml)

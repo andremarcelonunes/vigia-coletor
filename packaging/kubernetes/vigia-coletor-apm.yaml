@@ -195,6 +195,10 @@ spec:
               readOnly: true
             - name: state
               mountPath: /var/lib/vigia-coletor
+        # O Beyla e o perfilador ficam sem `seccompProfile`: nem a documentação de um nem a do
+        # outro diz que o RuntimeDefault serve (o filtro padrão do runtime pode barrar a chamada
+        # bpf() sem SYS_ADMIN); o Beyla só mostra perfis próprios, pelo Security Profiles
+        # Operator. O coletor, que não precisa de nada disso, fica com o RuntimeDefault.
         - name: beyla
           # Beyla 2.8.5 (o ramo 2.x). Troque com cuidado: os nomes das métricas mudam entre as
           # versões grandes, e o coletor lê os do 2.x.
