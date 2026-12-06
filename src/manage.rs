@@ -787,6 +787,9 @@ mod tests {
         let local = format!("vigia = https://v\nname = k8s-apm\ndir = {}\napm.enabled = yes\napm.key = vgk_apm\napm.profiles = no\napm.metrics_url = http://127.0.0.1:1/metrics\n", dir.display());
         let heard = Arc::new(std::sync::Mutex::new(Vec::new()));
         let mut m = Manager::begin(&local, Box::new(|_: &str| None), Arc::new(Quiet), Arc::new(Hears(heard.clone())), Arc::new(|_: &str| {}), || None).unwrap();
+        // O monitor do APM também lê o Beyla, ao mesmo tempo: uma falha dele antes desta guardaria
+        // o "desde quando" de agora. Uma resposta antes zera, e a falha dita vale desde 2 min atrás.
+        m.running.as_ref().unwrap().apm_health.as_ref().unwrap().beyla(Ok(()), std::time::Instant::now());
         m.running.as_ref().unwrap().apm_health.as_ref().unwrap().beyla(Err("Beyla sem resposta em http://127.0.0.1:1/metrics (refused)".into()), std::time::Instant::now().checked_sub(crate::apm::health::BEYLA_QUIET).expect("the machine is up for more than two minutes"));
         m.report_apm();
         {
@@ -794,7 +797,7 @@ mod tests {
             let (name, key, status) = &heard[0];
             assert_eq!((name.as_str(), key.as_str()), ("k8s-apm", "vgk_apm"));
             let status = crate::json::parse(status).unwrap();
-            assert!(status.get("error").text().unwrap().starts_with("APM: aguardando o Beyla (Beyla sem resposta em http://127.0.0.1:1/metrics"), "{status:?}");
+            assert!(status.get("error").text().is_some_and(|e| e.starts_with("APM: Beyla sem resposta em http://127.0.0.1:1/metrics")), "{status:?}");
         }
         // o que o vigia respondeu não é aplicado: o coletor não é gerido de longe
         assert!(m.applied() == 0 && m.config().syslog.is_none());
