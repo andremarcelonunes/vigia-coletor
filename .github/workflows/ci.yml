@@ -134,6 +134,12 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y musl-tools rpm
       - run: rustup target add ${{ matrix.target }}
       - run: cargo build --release --locked --target ${{ matrix.target }}
+      # A lista de componentes (SBOM, CycloneDX) do programa deste alvo, para a equipe de
+      # segurança do cliente: guardada ao lado do programa, com o nome dele sem o .exe, que é
+      # como a prateleira do vigia (-collector-programs) a procura.
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-cyclonedx@0.5.10
       - id: version
         shell: bash
         run: echo "version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)" >> "$GITHUB_OUTPUT"
@@ -143,6 +149,11 @@ jobs:
           bin=target/${{ matrix.target }}/release/vigia-coletor
           [ -f "$bin.exe" ] && bin="$bin.exe"
           cp "$bin" "dist/${{ matrix.name }}"
+          sbom="dist/$(basename '${{ matrix.name }}' .exe).cdx.json"
+          cargo cyclonedx --format json --spec-version 1.5 --target ${{ matrix.target }} --override-filename sbom
+          mv sbom.json "$sbom"
+          jq -e '.bomFormat == "CycloneDX" and (.components | length) > 0' "$sbom" >/dev/null
+          echo "$sbom: $(jq '.components | length' "$sbom") componentes"
       # Linux: os pacotes .deb e .rpm, instalados aqui mesmo para conferir que instalam.
       - if: contains(matrix.target, 'musl')
         run: |
@@ -218,8 +229,11 @@ jobs:
     needs: binaries
     runs-on: ubuntu-latest
     permissions:
-      contents: read
+      contents: write
       packages: write
+      # só para atestar o SBOM da imagem publicada (sem segredo novo: é o token da rotina)
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -266,3 +280,87 @@ jobs:
           plataformas=$(jq -r '[.manifests[] | select(.platform.os == "linux") | .platform.architecture] | sort | join(",")' indice.json)
           echo "plataformas: $plataformas"
           test "$plataformas" = "amd64,arm64"
+      # As listas de componentes (SBOM, CycloneDX) de cada imagem, de cada arquitetura: a do
+      # coletor e as duas de terceiros que o manifesto de APM manda rodar (Beyla e o profiler).
+      # O syft é o da versão fixada. Numa etiqueta, lê-se a imagem publicada; à mão, a que foi
+      # construída aqui, que não sai daqui.
+      - uses: anchore/sbom-action/download-syft@v0.24.4
+        with:
+          syft-version: v1.57.2
+      - name: SBOM das imagens
+        run: |
+          mkdir sbom
+          tag=$(echo "${{ steps.tags.outputs.tags }}" | cut -d, -f1)
+          for arch in amd64 arm64; do
+            if [ "${{ startsWith(github.ref, 'refs/tags/v') }}" = "true" ]; then
+              source="registry:$tag"
+            else
+              docker buildx build --platform linux/$arch --load -t vigia-coletor:sbom-$arch imagem
+              source="docker:vigia-coletor:sbom-$arch"
+            fi
+            syft scan "$source" --platform linux/$arch -o cyclonedx-json@1.5=sbom/vigia-coletor-image-$arch.cdx.json
+            for ref in $(grep -oE 'image: (grafana/beyla|otel/opentelemetry-collector-ebpf-profiler):[0-9.]+' packaging/kubernetes/apm/base/vigia-coletor-apm.yaml | cut -d' ' -f2 | sort -u); do
+              nome=$(echo "$ref" | sed -e 's|.*/||' -e 's|:|-|')
+              syft scan "registry:$ref" --platform linux/$arch -o cyclonedx-json@1.5=sbom/$nome-$arch.cdx.json
+            done
+          done
+          ls -l sbom
+          test "$(ls sbom | wc -l)" = 6
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vigia-coletor-image-sboms
+          path: sbom/
+      - if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: sbom/*
+      # Atestado no registro: o SBOM de cada arquitetura preso ao resumo (digest) da imagem
+      # daquela arquitetura. Pode falhar sem derrubar o lançamento (um repositório privado, fora
+      # do plano que guarda atestados, não os aceita): o SBOM segue no lançamento do mesmo jeito.
+      - id: digests
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          for arch in amd64 arm64; do
+            echo "$arch=$(jq -r --arg a $arch '.manifests[] | select(.platform.os == "linux" and .platform.architecture == $a) | .digest' indice.json)" >> "$GITHUB_OUTPUT"
+          done
+          echo "name=$(echo ghcr.io/${{ github.repository }} | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
+      - if: startsWith(github.ref, 'refs/tags/v')
+        continue-on-error: true
+        uses: actions/attest-sbom@v4
+        with:
+          subject-name: ${{ steps.digests.outputs.name }}
+          subject-digest: ${{ steps.digests.outputs.amd64 }}
+          sbom-path: sbom/vigia-coletor-image-amd64.cdx.json
+          push-to-registry: true
+      - if: startsWith(github.ref, 'refs/tags/v')
+        continue-on-error: true
+        uses: actions/attest-sbom@v4
+        with:
+          subject-name: ${{ steps.digests.outputs.name }}
+          subject-digest: ${{ steps.digests.outputs.arm64 }}
+          sbom-path: sbom/vigia-coletor-image-arm64.cdx.json
+          push-to-registry: true
+
+  # Todas as listas de componentes que saíram desta rotina, conferidas com o validador do
+  # CycloneDX (a versão fixada).
+  sbom:
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    needs: image
+    runs-on: ubuntu-latest
+    env:
+      DOTNET_SYSTEM_GLOBALIZATION_INVARIANT: "1"
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: baixados
+      - run: |
+          curl -fsSL -o cyclonedx https://github.com/CycloneDX/cyclonedx-cli/releases/download/v0.33.1/cyclonedx-linux-x64
+          chmod +x cyclonedx
+          n=0
+          for f in $(find baixados -name '*.cdx.json' | sort); do
+            ./cyclonedx validate --input-file "$f" --input-format json --fail-on-errors
+            echo "$f: $(jq '.components | length' "$f") componentes, $(wc -c < "$f") bytes"
+            n=$((n + 1))
+          done
+          # 4 programas e 6 listas de imagens
+          test "$n" = 10

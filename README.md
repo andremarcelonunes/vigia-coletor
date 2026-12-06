@@ -722,6 +722,30 @@ Os dois scripts pedem um OpenSSL 3. O `openssl` do macOS é o LibreSSL, que não
 primeira versão assinada. Num laboratório, a máquina pode aceitar outra chave com
 `collector.update_key_file` (a pública, em base64) e assinar com a privada dela.
 
+## SBOM
+
+Cada versão traz a lista de todos os componentes que entrega (SBOM, CycloneDX em JSON), para a
+equipe de segurança do cliente. Estão junto dos binários, nos artefatos de cada rodada da rotina
+e, numa etiqueta de versão, no lançamento do GitHub:
+
+- `vigia-coletor-<sistema>-<arquitetura>.cdx.json`: o programa (as dependências do Rust do alvo);
+- `vigia-coletor-image-<amd64|arm64>.cdx.json`: a imagem de contêiner publicada;
+- `beyla-3.46.0-<arq>.cdx.json` e `opentelemetry-collector-ebpf-profiler-0.166.0-<arq>.cdx.json`:
+  as imagens de terceiros que o manifesto de APM manda rodar.
+
+A imagem publicada também leva o SBOM atestado no registro, quando o repositório aceita atestados.
+Para conferir, ou ver o que há de vulnerável nelas:
+
+```sh
+cyclonedx validate --input-file vigia-coletor-linux-x86_64.cdx.json --fail-on-errors
+syft convert vigia-coletor-linux-x86_64.cdx.json -o table      # a lista, em tabela
+grype sbom:vigia-coletor-linux-x86_64.cdx.json                  # as vulnerabilidades conhecidas
+```
+
+O vigia que tem o diretório de `-collector-programs` com esses arquivos ao lado dos programas os
+serve em `GET /collectors/program/sbom?os=linux&arch=x86_64`. `packaging/assinar.sh` assina também
+os `*.cdx.json` do diretório da versão.
+
 ## Desenvolver
 
 ```sh

@@ -2,7 +2,10 @@
 # Assina os programas de uma versão do coletor com a chave de lançamento.
 #   packaging/assinar.sh <chave privada> <diretório da versão>
 # Ao lado de cada vigia-coletor-<sistema>-<arquitetura>[.exe] do diretório, escreve um .sig com
-# a assinatura Ed25519 dos bytes do arquivo, em binário, 64 bytes. É o último passo de um
+# a assinatura Ed25519 dos bytes do arquivo, em binário, 64 bytes. Os SBOM (*.cdx.json, a lista
+# de componentes em CycloneDX que a rotina produz ao lado dos programas e das imagens) são
+# assinados também, quando estão no diretório: a prateleira do vigia os serve, e quem os recebe
+# confere que são os do lançamento. É o último passo de um
 # lançamento, à mão, com a chave offline: o vigia só oferece um programa que tem o .sig ao lado,
 # e o coletor só aceita um que a assinatura confere com a chave compilada nele.
 #
@@ -25,7 +28,7 @@ for file in "$dir"/vigia-coletor-*; do
   fi
   # Confere com a pública tirada da própria chave, para não publicar uma assinatura que não vale.
   "$openssl" pkeyutl -verify -inkey "$key" -rawin -in "$file" -sigfile "$file.sig" >/dev/null
-  echo "assinado: $file"
+  case "$file" in *.cdx.json) echo "assinado (SBOM): $file" ;; *) echo "assinado: $file" ;; esac
   signed=$((signed + 1))
 done
 if [ "$signed" = 0 ]; then
