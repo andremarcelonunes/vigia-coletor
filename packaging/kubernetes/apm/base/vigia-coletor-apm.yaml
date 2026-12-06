@@ -112,6 +112,10 @@ data:
   # O perfilador: as pilhas de todos os processos do nó, só para o coletor, sem compressão e
   # em JSON. Ele não abre porta nenhuma (nem a das métricas dele).
   profiler.yaml: |
+    # Onde os serviços esperam (fora da CPU): desligado aqui. No lab, a extensão `offcpu` com
+    # `threshold: 0.005` levou o perfilador de ~8 para ~17 milicores (média de 10 min; a memória
+    # igual, ~340 Mi), mais que o dobro: liga-se pela variante `apm/offcpu`. Sem ela, os perfis
+    # saem com `offcpu_state: unsupported`.
     receivers:
       profiling:
         samples_per_second: 19

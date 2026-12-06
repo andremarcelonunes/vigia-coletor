@@ -17,6 +17,13 @@
 //! serviço, o nome que o Beyla dá ao processo, e as pilhas que valem são as dos processos com
 //! esse nome de executável, esse `service.name`, ou na unidade do systemd com esse nome (lida
 //! em `/proc/<pid>/cgroup`). Lá `elsewhere` nunca se aplica: o serviço é desta máquina.
+//!
+//! Onde o serviço espera: com a extensão `offcpu` do perfilador ligada, ele manda também, num
+//! perfil à parte (o tipo de amostra `off_cpu`, em nanossegundos), as pilhas das threads no
+//! momento em que saíram da CPU, cada uma com quanto tempo ficou fora (rede, disco, lock,
+//! sono). O coletor junta essas numa segunda árvore, `offcpu`, com o valor em milissegundos de
+//! espera, ao lado da de CPU (`flame`, em amostras), e diz `offcpu_state`: `done`, ou
+//! `unsupported` com `offcpu_reason` quando nenhuma espera chegou do perfilador na janela.
 
 use crate::json::{Object, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -149,7 +156,8 @@ impl Node {
 }
 
 /// Uma pilha recebida: de que contêiner e carga, quando, quantas vezes, e os quadros da raiz
-/// para a folha.
+/// para a folha. Uma pilha fora da CPU (`off_cpu`) traz em `values`, para cada instante, os
+/// nanossegundos que a thread esperou.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Stack {
     pub container: String,
@@ -164,7 +172,14 @@ pub(crate) struct Stack {
     pub at: u64,
     pub value: u64,
     pub frames: Vec<String>,
+    /// Do perfil de tempo fora da CPU (o tipo de amostra `off_cpu`), não do de CPU.
+    pub off_cpu: bool,
+    /// Os valores da amostra, um por instante (no `off_cpu`, os nanossegundos de espera).
+    pub values: Vec<u64>,
 }
+
+/// O tipo de amostra do perfil que diz tempo fora da CPU (a extensão `offcpu` do perfilador).
+pub(crate) const OFF_CPU: &str = "off_cpu";
 
 /// Um índice: o OTLP em JSON põe os inteiros de 64 bits como texto, e omite o zero.
 fn index(v: &Value) -> usize {
@@ -241,6 +256,11 @@ pub(crate) fn stacks(request: &Value) -> Vec<Stack> {
         for sp in field(rp, "scopeProfiles", "scope_profiles").items() {
             for profile in sp.get("profiles").items() {
                 let time = int(field(profile, "timeUnixNano", "time_unix_nano")).unwrap_or(0);
+                // O tipo de amostra: um objeto (o OTLP de perfis a partir da v1.8), ou uma lista
+                // (antes dela), de que vale o primeiro.
+                let kind = field(profile, "sampleType", "sample_type");
+                let kind = kind.items().first().copied().unwrap_or(kind);
+                let off_cpu = string(index(field(kind, "typeStrindex", "type_strindex"))) == OFF_CPU;
                 for sample in profile.get("samples").items() {
                     let mut attrs = resource.clone();
                     for i in field(sample, "attributeIndices", "attribute_indices").items() {
@@ -256,11 +276,12 @@ pub(crate) fn stacks(request: &Value) -> Vec<Stack> {
                     // A primeira localização é a folha: da raiz para a folha é de trás para a frente.
                     let frames: Vec<String> = ids.iter().rev().flat_map(|l| frame_names(index(l))).collect();
                     let timestamps: Vec<u64> = field(sample, "timestampsUnixNano", "timestamps_unix_nano").items().iter().filter_map(|t| int(t)).collect();
-                    let value = sample.get("values").items().first().and_then(|v| int(v)).unwrap_or(1).max(1);
+                    let values: Vec<u64> = sample.get("values").items().iter().map(|v| int(v).unwrap_or(0)).collect();
+                    let value = values.first().copied().unwrap_or(1).max(1);
                     let a = |k: &str| attrs.get(k).cloned().unwrap_or_default();
                     let workloads = ["k8s.deployment.name", "k8s.statefulset.name", "k8s.daemonset.name", "service.name"].iter().map(|k| a(k)).filter(|w| !w.is_empty()).collect();
                     let pid = a("process.pid").parse().unwrap_or(0);
-                    out.push(Stack { container: a("container.id"), namespace: a("k8s.namespace.name"), pid, executable: a("process.executable.name"), workloads, timestamps, at: time, value, frames });
+                    out.push(Stack { container: a("container.id"), namespace: a("k8s.namespace.name"), pid, executable: a("process.executable.name"), workloads, timestamps, at: time, value, frames, off_cpu, values });
                 }
             }
         }
@@ -314,6 +335,11 @@ pub(crate) struct Window {
     pub samples: u64,
     /// Chegou alguma pilha do perfilador (de qualquer processo) durante a janela?
     pub heard: bool,
+    /// A árvore de espera, em nanossegundos, e o total dela.
+    pub offcpu: Node,
+    pub waited: u64,
+    /// Chegou alguma pilha fora da CPU (de qualquer processo) durante a janela?
+    pub offcpu_heard: bool,
 }
 
 fn nanos(t: SystemTime) -> u64 {
@@ -321,6 +347,11 @@ fn nanos(t: SystemTime) -> u64 {
 }
 
 impl Window {
+    pub(crate) fn new(request: Request, start: SystemTime, containers: HashSet<String>) -> Window {
+        let end = start + Duration::from_secs(request.seconds);
+        Window { request, start, end, containers, root: Node::default(), samples: 0, heard: false, offcpu: Node::default(), waited: 0, offcpu_heard: false }
+    }
+
     /// Se a pilha é do serviço. Numa máquina sem cluster, `unit` diz a unidade do systemd de um
     /// processo.
     fn wants(&self, s: &Stack, unit: Option<&mut dyn FnMut(u32) -> Option<String>>) -> bool {
@@ -334,6 +365,20 @@ impl Window {
 
     fn take(&mut self, s: &Stack) {
         let (from, to) = (nanos(self.start), nanos(self.end));
+        if s.off_cpu {
+            // Os nanossegundos de espera dos instantes da janela (o valor de cada instante, na
+            // mesma ordem); sem instantes, os do perfil inteiro, se ele é da janela.
+            let waited: u64 = if s.timestamps.is_empty() {
+                if (from..=to).contains(&s.at) { s.values.iter().sum() } else { 0 }
+            } else {
+                s.timestamps.iter().enumerate().filter(|(_, t)| (from..=to).contains(*t)).map(|(i, _)| s.values.get(i).copied().unwrap_or(0)).sum()
+            };
+            if waited > 0 {
+                self.offcpu.add(&s.frames, waited);
+                self.waited += waited;
+            }
+            return;
+        }
         let n = if s.timestamps.is_empty() {
             if (from..=to).contains(&s.at) { s.value } else { 0 }
         } else {
@@ -379,6 +424,7 @@ impl Profiles {
         for w in &mut self.open {
             if now >= w.start && now <= w.end + LAG {
                 w.heard = true;
+                w.offcpu_heard |= stacks.iter().any(|s| s.off_cpu);
             }
             for s in stacks {
                 let wanted = if self.machine.is_some() { w.wants(s, Some(&mut unit_of)) } else { w.wants(s, None) };
@@ -397,8 +443,15 @@ impl Profiles {
     }
 }
 
-/// O fato `apm.profile`.
-pub(crate) fn fact(r: &Request, cluster: &str, at: SystemTime, samples: u64, state: &str, reason: Option<&str>, flame: &str) -> String {
+/// A parte de espera de um fato: o estado, o motivo e a árvore.
+pub(crate) struct OffCpu<'a> {
+    pub state: &'a str,
+    pub reason: Option<&'a str>,
+    pub tree: String,
+}
+
+/// O fato `apm.profile`; `offcpu` só num perfil que aconteceu (`done` ou `unsupported`).
+pub(crate) fn fact(r: &Request, cluster: &str, at: SystemTime, samples: u64, state: &str, reason: Option<&str>, flame: &str, offcpu: Option<OffCpu>) -> String {
     let mut o = Object::new();
     o.str("type", "apm.profile").uint("schema_version", 1).str("resource_id", &format!("apm:{cluster}:{}/{}", r.namespace, r.service))
         .str("observed_at", &crate::event::rfc3339(SystemTime::now())).str("request_id", &r.id).str("cluster", cluster)
@@ -408,6 +461,13 @@ pub(crate) fn fact(r: &Request, cluster: &str, at: SystemTime, samples: u64, sta
         o.str("reason", reason);
     }
     o.raw("flame", flame);
+    if let Some(off) = offcpu {
+        o.str("offcpu_state", off.state);
+        if let Some(reason) = off.reason {
+            o.str("offcpu_reason", reason);
+        }
+        o.raw("offcpu", &off.tree);
+    }
     o.finish()
 }
 
@@ -416,17 +476,40 @@ fn empty(service: &str) -> String {
     Node::default().json(service, MAX_FRAMES)
 }
 
+/// A árvore de nanossegundos em milissegundos, arredondados; o quadro que fica com menos de
+/// meio milissegundo sai (a raiz fica sempre).
+pub(crate) fn millis(ns: &Node) -> Node {
+    fn ms(v: u64) -> u64 {
+        (v + 500_000) / 1_000_000
+    }
+    Node {
+        value: ms(ns.value),
+        children: ns.children.iter().filter(|(_, c)| ms(c.value) > 0).map(|(name, c)| (name.clone(), millis(c))).collect(),
+    }
+}
+
+/// Por que não há espera num perfil cujo perfilador mandou pilhas de CPU.
+const NO_OFFCPU: &str = "o perfilador não mandou tempo fora da CPU nesta máquina durante o perfil: a extensão offcpu dele não está ligada (a variante apm/offcpu do manifesto, ou extensions.offcpu e probes: [offcpu] no receptor profiling), ou o kernel não a deixa prender no finish_task_switch";
+
 /// O fato de um perfil que acabou: `done` com a árvore; `unsupported` quando o perfilador não
 /// mandou nada na janela (o kernel sem eBPF, sem as capacidades, ou o contêiner dele parado).
+/// A espera vai ao lado: `done` com a árvore em milissegundos, ou `unsupported` com o motivo.
 pub(crate) fn finished(w: &Window, cluster: &str) -> String {
+    let service = &w.request.service;
     if !w.heard {
-        return fact(&w.request, cluster, w.start, 0, "unsupported",
-                    Some("o perfilador eBPF não mandou pilhas nesta máquina durante o perfil: o kernel sem eBPF, sem as capacidades, ou o contêiner dele parado"),
-                    &empty(&w.request.service));
+        let why = "o perfilador eBPF não mandou pilhas nesta máquina durante o perfil: o kernel sem eBPF, sem as capacidades, ou o contêiner dele parado";
+        return fact(&w.request, cluster, w.start, 0, "unsupported", Some(why), &empty(service),
+                    Some(OffCpu { state: "unsupported", reason: Some(why), tree: empty(service) }));
     }
     let reason = (w.samples == 0).then_some(
         "nenhuma amostra do serviço: ele não usou CPU nestes segundos, ou a linguagem dele não é entendida pelo perfilador");
-    fact(&w.request, cluster, w.start, w.samples, "done", reason, &w.root.json(&w.request.service, MAX_FRAMES))
+    let offcpu = if !w.offcpu_heard {
+        OffCpu { state: "unsupported", reason: Some(NO_OFFCPU), tree: empty(service) }
+    } else {
+        let reason = (w.waited == 0).then_some("nenhuma espera do serviço amostrada nestes segundos: o perfilador guarda só uma parte das saídas da CPU (offcpu.threshold)");
+        OffCpu { state: "done", reason, tree: millis(&w.offcpu).json(service, MAX_FRAMES) }
+    };
+    fact(&w.request, cluster, w.start, w.samples, "done", reason, &w.root.json(service, MAX_FRAMES), Some(offcpu))
 }
 
 /// Recebe do perfilador, em `listener`, os pedidos OTLP/HTTP de perfis em JSON, até `stop`.
@@ -566,8 +649,8 @@ impl Poller {
         let done = self.profiles.lock().unwrap_or_else(|e| e.into_inner()).due(now);
         for w in done {
             let fact = finished(&w, &self.cluster);
-            (self.log)(&format!("apm: profile {} of {}/{} finished: {} samples from {} containers, {} bytes",
-                                w.request.id, w.request.namespace, w.request.service, w.samples, w.containers.len(), fact.len()));
+            (self.log)(&format!("apm: profile {} of {}/{} finished: {} samples and {} ms waiting from {} containers, {} bytes",
+                                w.request.id, w.request.namespace, w.request.service, w.samples, w.waited / 1_000_000, w.containers.len(), fact.len()));
             emit(fact);
         }
         let path = format!("/collectors/{}/requests", crate::kubernetes::encode(&self.name));
@@ -588,30 +671,29 @@ impl Poller {
         let (asked, bad) = requests(&body, self.machine);
         for (id, why) in bad {
             let r = Request { id, cluster: self.cluster.clone(), namespace: String::new(), service: String::new(), seconds: 0 };
-            emit(fact(&r, &self.cluster, now, 0, "failed", Some(&why), &empty("")));
+            emit(fact(&r, &self.cluster, now, 0, "failed", Some(&why), &empty(""), None));
         }
         for r in asked {
             // O serviço roda noutro nó: o vigia oferece o pedido a outro coletor do cluster.
             if self.elsewhere(&r) {
-                emit(fact(&r, &self.cluster, now, 0, "elsewhere", Some("não roda neste nó"), &empty(&r.service)));
+                emit(fact(&r, &self.cluster, now, 0, "elsewhere", Some("não roda neste nó"), &empty(&r.service), None));
                 continue;
             }
             if let Some(why) = self.refusal(&r) {
-                emit(fact(&r, &self.cluster, now, 0, "failed", Some(&why), &empty(&r.service)));
+                emit(fact(&r, &self.cluster, now, 0, "failed", Some(&why), &empty(&r.service), None));
                 continue;
             }
             let containers = match &self.api {
                 Some(api) => match containers(api, &r.namespace, &r.service) {
                     Ok(c) => c,
                     Err(e) => {
-                        emit(fact(&r, &self.cluster, now, 0, "failed", Some(&format!("os pods do serviço não puderam ser lidos pela API do cluster ({e})")), &empty(&r.service)));
+                        emit(fact(&r, &self.cluster, now, 0, "failed", Some(&format!("os pods do serviço não puderam ser lidos pela API do cluster ({e})")), &empty(&r.service), None));
                         continue;
                     }
                 },
                 None => HashSet::new(),
             };
-            let end = now + Duration::from_secs(r.seconds);
-            self.profiles.lock().unwrap_or_else(|e| e.into_inner()).open.push(Window { request: r, start: now, end, containers, root: Node::default(), samples: 0, heard: false });
+            self.profiles.lock().unwrap_or_else(|e| e.into_inner()).open.push(Window::new(r, now, containers));
         }
     }
 

@@ -376,6 +376,20 @@ vigia oferece o pedido a outro coletor do cluster; `failed` quando o pedido é d
 cluster, malformado, ou os pods não puderam ser lidos. Um serviço que não usou CPU sai `done` com zero amostras e o motivo.
 `apm.profiles = no` desliga.
 
+**Onde ele espera.** Com a extensão `offcpu` do perfilador (a variante
+`packaging/kubernetes/apm/offcpu`; numa máquina, as linhas comentadas de `vigia-perfilador.yaml`:
+`extensions.offcpu.threshold` e `probes: [offcpu]` no receptor `profiling`), ele manda também, num perfil à parte com o tipo de amostra `off_cpu` em
+nanossegundos, a pilha de uma thread quando ela volta à CPU e quanto tempo ficou fora dela
+(rede, disco, lock, sono). O coletor junta essas pilhas do serviço numa segunda árvore,
+`offcpu` (`{name, value, children}`, o valor em milissegundos de espera, não amostras), ao lado
+de `flame`, e diz `offcpu_state`: `done`, ou `unsupported` com `offcpu_reason` quando nenhuma
+espera chegou do perfilador na janela (a extensão desligada, ou o kernel sem o
+`finish_task_switch`). `threshold: 0.005` guarda uma em cada 200 saídas da CPU: o eBPF roda em
+toda troca de contexto, mas só desenrola a pilha dessa parte, então a árvore é uma amostra da
+espera, proporcional a ela. No lab (24 CPUs, ~125 mil trocas de contexto por segundo) o
+perfilador foi de ~8 para ~17 milicores com ela (média de 10 min, `kubectl top`), a memória igual
+(~340 Mi); por passar do dobro, ela vem desligada, e os perfis saem com `offcpu_state: unsupported`.
+
 **Instalar no Kubernetes.** [`packaging/kubernetes/apm/base/vigia-coletor-apm.yaml`](packaging/kubernetes/apm/base/vigia-coletor-apm.yaml)
 (`kubectl apply -k packaging/kubernetes/apm/base`)
 põe um pod por nó (DaemonSet) com três contêineres: o coletor, só com `apm.*`; o Beyla

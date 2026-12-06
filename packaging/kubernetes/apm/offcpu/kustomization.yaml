@@ -1,0 +1,52 @@
+# Onde os serviços esperam: a base com a extensão `offcpu` do perfilador ligada. Ele manda também
+# o tempo em que as threads ficam fora da CPU (rede, disco, lock, sono), num perfil à parte (o
+# tipo de amostra `off_cpu`, em nanossegundos), e o perfil sob demanda ganha a árvore `offcpu`
+# (milissegundos de espera) ao lado da de CPU, com `offcpu_state: done`.
+#
+# `threshold` é a parte das saídas da CPU que vira pilha (0,005: uma em 200). O eBPF da extensão
+# roda a cada troca de contexto, mas só desenrola a pilha dessa parte. No lab (24 CPUs, ~125 mil
+# trocas de contexto por segundo) o perfilador foi de ~8 para ~17 milicores, média de 10 min com
+# `kubectl top`, e a memória ficou igual (~340 Mi); num perfil de 60 s do serviço mais ocupado do
+# lab, ~560 ms de espera amostrados, com os quadros do epoll e dos futex. Por passar do dobro, a
+# base fica sem ela.
+#
+# Precisa do kernel com o `finish_task_switch` (todo kernel 5.x e 6.x) e das mesmas capacidades
+# da base. Para combinar com outra variante (bottlerocket, sys-admin), ponha esta no lugar de
+# `../base` nos `resources` dela.
+resources:
+  - ../base
+patches:
+  - target:
+      kind: ConfigMap
+      name: vigia-coletor-apm
+    patch: |-
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: vigia-coletor-apm
+        namespace: vigia
+      data:
+        profiler.yaml: |
+          extensions:
+            offcpu:
+              threshold: 0.005
+          receivers:
+            profiling:
+              samples_per_second: 19
+              probes: [offcpu]
+          exporters:
+            otlphttp/vigia:
+              endpoint: http://127.0.0.1:9401
+              encoding: json
+              compression: none
+          service:
+            extensions: [offcpu]
+            telemetry:
+              logs:
+                level: warn
+              metrics:
+                level: none
+            pipelines:
+              profiles:
+                receivers: [profiling]
+                exporters: [otlphttp/vigia]

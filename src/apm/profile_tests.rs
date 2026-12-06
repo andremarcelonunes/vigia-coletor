@@ -81,9 +81,8 @@ fn t(secs: u64) -> SystemTime {
 }
 
 fn window(containers: &[&str], start: u64, seconds: u64) -> Window {
-    Window { request: Request { id: "p-1".into(), cluster: "lab".into(), namespace: "loja".into(), service: "frete".into(), seconds },
-             start: t(start), end: t(start + seconds), containers: containers.iter().map(|c| c.to_string()).collect(),
-             root: Node::default(), samples: 0, heard: false }
+    Window::new(Request { id: "p-1".into(), cluster: "lab".into(), namespace: "loja".into(), service: "frete".into(), seconds },
+                t(start), containers.iter().map(|c| c.to_string()).collect())
 }
 
 #[test]
@@ -122,8 +121,8 @@ fn the_profiler_0_166_puts_resource_attributes_in_the_dictionary() {
     // um perfil do coredns pelo id do contêiner leva as duas amostras, com quadros de verdade
     let mut p = Profiles::default();
     let start = 1_796_565_750;
-    p.open.push(Window { request: Request { id: "p-2".into(), cluster: "lab".into(), namespace: "kube-system".into(), service: "coredns".into(), seconds: 30 },
-                         start: t(start), end: t(start + 30), containers: [COREDNS.to_string()].into(), root: Node::default(), samples: 0, heard: false });
+    p.open.push(Window::new(Request { id: "p-2".into(), cluster: "lab".into(), namespace: "kube-system".into(), service: "coredns".into(), seconds: 30 },
+                            t(start), [COREDNS.to_string()].into()));
     p.ingest(&s, t(start + 10));
     let done = p.due(t(start + 30) + LAG);
     let fact = finished(&done[0], "lab");
@@ -151,7 +150,7 @@ fn a_stack_too_deep_keeps_the_leaf_and_still_goes_as_an_object() {
     assert_eq!(depth, MAX_DEPTH);
     assert_eq!(node.value, 2);
     let r = Request { id: "p".into(), cluster: "lab".into(), namespace: "loja".into(), service: "frete".into(), seconds: 30 };
-    let fact = fact(&r, "lab", t(0), 2, "done", None, &root.json("frete", MAX_FRAMES));
+    let fact = fact(&r, "lab", t(0), 2, "done", None, &root.json("frete", MAX_FRAMES), None);
     // ficam os 99 quadros mais perto da folha: f201 a f299
     assert!(fact.contains(r#""name":"f299""#) && fact.contains(r#""name":"f201""#) && !fact.contains(r#""name":"f200""#));
     assert!(crate::json::is_object(&fact), "a deep flame must still pass as an object");
@@ -359,7 +358,7 @@ fn on_a_machine_the_service_is_found_by_its_systemd_unit_or_executable_and_never
     // pela unidade (o python do frete) e pelo executável (o java): nenhum contêiner na conta
     let mut p = Profiles { open: Vec::new(), machine: Some(proc.clone()) };
     for r in asked {
-        p.open.push(Window { request: r, start: t(1000), end: t(1010), containers: HashSet::new(), root: Node::default(), samples: 0, heard: false });
+        p.open.push(Window::new(r, t(1000), HashSet::new()));
     }
     let v = crate::json::parse(&recorded(1_000_000_000_000)).unwrap();
     p.ingest(&stacks(&v), t(1005));
@@ -388,4 +387,76 @@ fn on_a_machine_the_service_is_found_by_its_systemd_unit_or_executable_and_never
     poller.cycle(t(1000), &mut |f| out.push(f));
     assert!(out.is_empty(), "{out:?}");
     assert_eq!(profiles.lock().unwrap().open[0].request.service, "nginx");
+}
+
+#[test]
+fn the_wait_tree_is_in_milliseconds_and_without_the_extension_it_is_unsupported() {
+    let stack = |frames: &[&str], at: &[u64], ns: &[u64]| Stack {
+        container: FRETE.into(), namespace: String::new(), pid: 1, executable: "python3.12".into(), workloads: Vec::new(),
+        timestamps: at.to_vec(), at: 0, value: 1, frames: frames.iter().map(|f| f.to_string()).collect(), off_cpu: true, values: ns.to_vec(),
+    };
+    let s = 1_000_000_000u64;
+    let mut p = Profiles::default();
+    p.open.push(window(&[FRETE], 1000, 10));
+    p.ingest(&[
+        // 40 ms + 2,4 ms dentro da janela, e 900 ms depois dela (fica de fora)
+        stack(&["main", "consulta", "recv"], &[1001 * s, 1002 * s, 1020 * s], &[40_000_000, 2_400_000, 900_000_000]),
+        // 0,2 ms: some da árvore em milissegundos, mas conta no total
+        stack(&["main", "lock"], &[1003 * s], &[200_000]),
+    ], t(1005));
+    let w = &p.open[0];
+    assert_eq!((w.waited, w.samples, w.offcpu_heard), (42_600_000, 0, true));
+    let ms = millis(&w.offcpu);
+    assert_eq!((ms.value, ms.children["main"].value, ms.children["main"].children["consulta"].value), (43, 43, 42));
+    assert!(!ms.children["main"].children.contains_key("lock"));
+    let done = finished(&p.due(t(1100)).remove(0), "lab");
+    let f = crate::json::parse(&done).unwrap();
+    assert_eq!((f.get("state").text(), f.get("offcpu_state").text()), (Some("done"), Some("done")));
+    assert!(f.get("offcpu_reason").is_null());
+    assert_eq!((f.get("offcpu").get("name").text(), f.get("offcpu").get("value").number()), (Some("frete"), Some(43.0)));
+    // pilhas de CPU sem nenhuma de espera: o perfilador sem a extensão offcpu
+    let mut w = window(&[FRETE], 1000, 10);
+    w.heard = true;
+    let f = crate::json::parse(&finished(&w, "lab")).unwrap();
+    assert_eq!((f.get("state").text(), f.get("offcpu_state").text()), (Some("done"), Some("unsupported")));
+    assert!(f.get("offcpu_reason").text().unwrap().contains("extensão offcpu"));
+    assert_eq!(f.get("offcpu").get("children").items().len(), 0);
+    // e nada do perfilador: os dois sem suporte
+    let f = crate::json::parse(&finished(&window(&[FRETE], 1000, 10), "lab")).unwrap();
+    assert_eq!((f.get("state").text(), f.get("offcpu_state").text()), (Some("unsupported"), Some("unsupported")));
+    // um pedido recusado não diz espera nenhuma
+    let r = Request { id: "p".into(), cluster: "lab".into(), namespace: "loja".into(), service: "frete".into(), seconds: 30 };
+    assert!(!fact(&r, "lab", t(0), 0, "failed", Some("x"), &empty("frete"), None).contains("offcpu"));
+}
+
+/// Um pedido real do `otelcol-ebpf-profiler` 0.166.0 com a extensão `offcpu` ligada
+/// (`threshold: 0.005`), capturado num k3s e reduzido a um recurso, o coredns: no mesmo escopo,
+/// um perfil de espera (o tipo de amostra `off_cpu`, em nanossegundos, um valor por instante:
+/// 33,5 ms num futex, 0,44 ms no epoll, e dois sonos de 0,07 ms) e um de CPU (`samples`, duas
+/// amostras). A pilha de espera termina no kernel, em `finish_task_switch`.
+const PROFILER_0_166_OFFCPU: &str = include_str!("fixtures/profiler-0.166-offcpu.json");
+const COREDNS_OFFCPU: &str = "5e6f7a8b5e6f7a8b5e6f7a8b5e6f7a8b5e6f7a8b5e6f7a8b5e6f7a8b5e6f7a8b";
+
+#[test]
+fn the_profiler_0_166_with_offcpu_gives_a_second_tree_in_milliseconds() {
+    let v = crate::json::parse(PROFILER_0_166_OFFCPU).unwrap();
+    let s = stacks(&v);
+    assert_eq!((s.len(), s.iter().filter(|s| s.off_cpu).count()), (6, 4));
+    let epoll = s.iter().find(|s| s.off_cpu && s.values == [443_710]).unwrap();
+    assert_eq!(epoll.frames.first().map(String::as_str), Some("runtime.mcall"));
+    assert!(epoll.frames.ends_with(&["do_epoll_wait", "ep_poll", "schedule_hrtimeout_range", "schedule_hrtimeout_range_clock", "schedule", "finish_task_switch.isra.0"].map(String::from)), "{:?}", epoll.frames);
+    assert!(s.iter().filter(|s| !s.off_cpu).all(|s| s.values.is_empty() && s.container == COREDNS_OFFCPU));
+    let mut p = Profiles::default();
+    let start = 1_796_594_345;
+    p.open.push(Window::new(Request { id: "p-3".into(), cluster: "lab".into(), namespace: "kube-system".into(), service: "coredns".into(), seconds: 30 },
+                            t(start), [COREDNS_OFFCPU.to_string()].into()));
+    p.ingest(&s, t(start + 10));
+    let w = p.due(t(start + 30) + LAG).remove(0);
+    assert_eq!((w.samples, w.waited), (2, 33_514_744 + 443_710 + 72_404 + 71_563));
+    let fact = finished(&w, "lab");
+    assert!(fact.contains(r#""samples":2,"state":"done","flame":{"name":"coredns","value":2,"children":[{"name":"runtime.goexit","value":2,"#), "{fact}");
+    // a espera: 34,1 ms ao todo; o futex (33,5) e o epoll (0,4, que arredonda a zero e sai)
+    assert!(fact.contains(r#""offcpu_state":"done","offcpu":{"name":"coredns","value":34,"children":[{"name":"runtime.mstart","value":34,"#), "{fact}");
+    assert!(fact.contains(r#""name":"futex_wait","value":34,"#) && !fact.contains(r#""name":"ep_poll""#), "{fact}");
+    assert!(crate::json::is_object(&fact));
 }

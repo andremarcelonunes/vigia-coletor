@@ -1,14 +1,24 @@
 # /etc/vigia-perfilador.yaml: o perfilador manda as pilhas de todos os processos da máquina só
 # ao coletor, sem compressão e em JSON (o que o coletor lê). O mesmo de packaging/kubernetes.
+#
+# Onde os serviços esperam (fora da CPU): desligado. Para ligar, descomente `extensions`,
+# `probes` e `service.extensions`. `threshold` é a parte das saídas da CPU que vira pilha (0,005:
+# uma em 200); no lab levou o perfilador de ~8 para ~17 milicores. Sem ela, os perfis saem com
+# `offcpu_state: unsupported`.
+# extensions:
+#   offcpu:
+#     threshold: 0.005
 receivers:
   profiling:
     samples_per_second: 19
+    # probes: [offcpu]
 exporters:
   otlphttp/vigia:
     endpoint: http://127.0.0.1:9401
     encoding: json
     compression: none
 service:
+  # extensions: [offcpu]
   telemetry:
     logs:
       level: warn
