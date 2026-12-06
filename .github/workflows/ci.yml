@@ -350,8 +350,10 @@ jobs:
     env:
       DOTNET_SYSTEM_GLOBALIZATION_INVARIANT: "1"
     steps:
+      # Só os nossos: o buildx deixa um artefato dele, que não é arquivo de lista.
       - uses: actions/download-artifact@v4
         with:
+          pattern: vigia-coletor-*
           path: baixados
       - run: |
           curl -fsSL -o cyclonedx https://github.com/CycloneDX/cyclonedx-cli/releases/download/v0.33.1/cyclonedx-linux-x64
