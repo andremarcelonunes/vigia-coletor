@@ -19,7 +19,8 @@
 #      (`apm.namespaces` no do coletor e `discovery.instrument` no do Beyla dizem o mesmo) e o
 #      nome do cluster também em OTEL_EBPF_KUBE_CLUSTER_NAME, no contêiner do Beyla;
 #   2. ponha a chave da fonte de observação no Secret;
-#   3. kubectl apply -f vigia-coletor-apm.yaml
+#   3. kubectl apply -k packaging/kubernetes/apm/base (ou -f com este arquivo). As variantes
+#      ao lado (`../no-profiler`, sem o perfilador) partem desta.
 #
 # Permissões: o Beyla e o perfilador rodam como root, mas sem `privileged` e sem SYS_ADMIN: só
 # as capacidades que a documentação do Beyla pede para observar aplicações (BPF, PERFMON,
@@ -130,6 +131,19 @@ data:
   # troca o IP de destino pelo `service_name` do pod de destino, que é o mesmo para todos os pods
   # de uma aplicação (o rótulo dela), e o coletor não saberia qual carga foi chamada. Sem ele, o
   # destino fica como o processo o chamou (o nome do Service) ou como o IP, e o coletor resolve.
+  #
+  # O que se desliga, por nada disso ser lido (o coletor lê só as durações de
+  # http/rpc server e client, db_client e messaging, e o grafo do Beyla 2):
+  #   - `application_red` no lugar de `application`: sem os quatro histogramas de tamanho de
+  #     corpo (http_{server,client}_{request,response}_body_size_bytes);
+  #   - `instrumentations` sem `dns` (dns_lookup_duration_seconds) e sem `gpu`; as chamadas
+  #     HTTP, gRPC, de banco e de fila seguem todas, com os mesmos baldes de tempo;
+  #   - `meta_restrict_local_node`: o Beyla guarda só os pods e o nó deste nó (os rótulos k8s_*
+  #     de quem ele mede são todos daqui). O destino num pod de outro nó fica como o IP, que o
+  #     coletor resolve pela API até a carga, como já faz.
+  # No lab o texto das métricas caiu de ~6,0 MB para ~4,6 MB por leitura (2 400 séries a menos);
+  # a memória do Beyla quase não muda: ~410 Mi dela são os mapas eBPF (contados como `kernel`
+  # no cgroup), que nenhuma opção documentada encolhe sem perder o que ele mede.
   beyla.yaml: |
     discovery:
       instrument:
@@ -144,11 +158,13 @@ data:
     attributes:
       kubernetes:
         enable: true
+        meta_restrict_local_node: true
     metrics:
       features:
-        - application
+        - application_red
     prometheus_export:
       port: 9400
+      instrumentations: [http, grpc, sql, redis, kafka, mongo, memcached, nats, amqp, mqtt, couchbase, aerospike, sunrpc, genai]
 ---
 # A porta das métricas do Beyla abre em todas as interfaces do pod (ele não sabe escutar só em
 # 127.0.0.1): nada de fora entra no pod. O coletor a lê por dentro, pelo loopback.
@@ -233,7 +249,7 @@ spec:
             # No 3.x as métricas se escolhem em `metrics.features` (o `prometheus_export.features`
             # ficou para trás).
             - name: BEYLA_METRICS_FEATURES
-              value: application
+              value: application_red
             - name: BEYLA_KUBE_METADATA_ENABLE
               value: "true"
             # O nome do cluster em k8s_cluster_name: o Beyla não o acha sozinho fora das nuvens.
@@ -253,15 +269,17 @@ spec:
                 - NET_RAW             # os filtros de socket que leem o HTTP
                 - DAC_READ_SEARCH     # abrir os executáveis (ELF) dos processos
                 - CHECKPOINT_RESTORE  # idem, por /proc/<pid>/map_files
-          # Num nó com umas 50 cargas instrumentadas, o Beyla 3 fica em ~550 Mi; com 512 Mi de
-          # limite ele é morto (OOMKilled) ao subir.
+          # Medido no lab (umas 40 cargas instrumentadas, 10 min de `kubectl top`): ~550 Mi de
+          # memória em uso (145 Mi do processo, ~410 Mi de mapas eBPF; o cgroup chega a ~760 Mi
+          # com o cache dos executáveis, que o kernel devolve) e 0,2 a 0,25 CPU, 0,5 ao subir.
+          # Com 512 Mi de limite ele é morto (OOMKilled) ao subir.
           resources:
             requests:
-              cpu: 50m
-              memory: 512Mi
+              cpu: 200m
+              memory: 600Mi
             limits:
-              cpu: 500m
-              memory: 1536Mi
+              cpu: "1"
+              memory: 1Gi
           volumeMounts:
             - name: beyla-config
               mountPath: /etc/beyla
@@ -301,10 +319,13 @@ spec:
           # ... cannot allocate memory", e aquele trecho do processo fica sem símbolo. Não é o
           # tamanho do mapa (`map_scale_factor`, 2^20 entradas, ~8 mil usadas no lab; aumentá-lo
           # só gastaria mais) nem o memlock. Com 768 Mi sobra folga e o erro some.
+          # Em uso, ~300 a 330 Mi e 0,01 CPU com o nó calmo; com o nó ocupado (16 de carga no
+          # lab) até 0,4 CPU, pois amostra as CPUs que estão rodando. Acima do limite de CPU ele
+          # só atrasa as pilhas.
           resources:
             requests:
               cpu: 50m
-              memory: 256Mi
+              memory: 320Mi
             limits:
               cpu: 500m
               memory: 768Mi

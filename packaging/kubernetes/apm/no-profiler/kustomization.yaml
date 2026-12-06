@@ -1,0 +1,54 @@
+# Sem o perfilador: para quem não quer os perfis sob demanda (o flame graph). Tira o contêiner
+# `profiler` e os volumes dele, e diz ao coletor `apm.profiles = no` (ele não escuta a 9401 nem
+# pergunta ao vigia por pedidos de perfil; um pedido que chegar não é atendido). As métricas
+# (RED por serviço e rota) e as ligações seguem iguais. Economiza a memória do perfilador
+# (~720 Mi de cgroup no lab, quase tudo mapas eBPF e cache de executáveis) e as capacidades
+# SYSLOG e SYS_RESOURCE.
+#
+# O arquivo do coletor abaixo substitui o da base: diga nele o mesmo que lá (endereço, nome,
+# cluster, namespaces).
+resources:
+  - ../base
+patches:
+  - target:
+      kind: DaemonSet
+      name: vigia-coletor-apm
+    patch: |-
+      apiVersion: apps/v1
+      kind: DaemonSet
+      metadata:
+        name: vigia-coletor-apm
+        namespace: vigia
+      spec:
+        template:
+          spec:
+            containers:
+              - name: profiler
+                $patch: delete
+            volumes:
+              - name: profiler-config
+                $patch: delete
+              - name: tracefs
+                $patch: delete
+  - target:
+      kind: ConfigMap
+      name: vigia-coletor-apm
+    patch: |-
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: vigia-coletor-apm
+        namespace: vigia
+      data:
+        vigia-coletor.conf: |
+          vigia = https://vigia.example.com/api
+          name = k8s-prd-apm
+          dir = /var/lib/vigia-coletor
+          apm.enabled = yes
+          apm.key_file = /etc/vigia/key
+          apm.cluster = prd
+          apm.every = 60
+          # vazio, todos menos os de sistema (kube-system, kube-public, kube-node-lease, *-system)
+          apm.namespaces = loja, pagamentos
+          apm.profiles = no
+        profiler.yaml: null

@@ -373,7 +373,8 @@ vigia oferece o pedido a outro coletor do cluster; `failed` quando o pedido é d
 cluster, malformado, ou os pods não puderam ser lidos. Um serviço que não usou CPU sai `done` com zero amostras e o motivo.
 `apm.profiles = no` desliga.
 
-**Instalar no Kubernetes.** [`packaging/kubernetes/vigia-coletor-apm.yaml`](packaging/kubernetes/vigia-coletor-apm.yaml)
+**Instalar no Kubernetes.** [`packaging/kubernetes/apm/base/vigia-coletor-apm.yaml`](packaging/kubernetes/apm/base/vigia-coletor-apm.yaml)
+(`kubectl apply -k packaging/kubernetes/apm/base`)
 põe um pod por nó (DaemonSet) com três contêineres: o coletor, só com `apm.*`; o Beyla
 (`grafana/beyla:3.46.0`; o 2.8.5 não carrega num kernel 7.0), com a descoberta pelos mesmos
 namespaces, as rotas pela heurística, as métricas `application` (`metrics.features`, no 3.x) na
@@ -381,11 +382,30 @@ porta 9400, o nome do cluster em `OTEL_EBPF_KUBE_CLUSTER_NAME` e a resolução d
 DNS (`name_resolver.sources: [rdns]`: com a fonte `k8s`, o Beyla troca o IP de destino pelo
 `service_name`, que não diz a carga); e o perfilador
 (`otel/opentelemetry-collector-ebpf-profiler:0.166.0`). Vai ao lado de `vigia-coletor.yaml`,
-não no lugar dele. Memória: o Beyla 3 fica em ~550 Mi num nó com umas 50 cargas (limite de
-1 536 Mi; com 512 Mi é morto ao subir); o perfilador, em ~280 Mi de processo, mas o cgroup dele
-conta também os mapas eBPF (~240 Mi) e o cache dos executáveis que lê: com 512 Mi de limite ele
-vive no teto e o kernel recusa nós novos do mapa dos processos ("Failed to update
-pid_page_to_mapping_info ... cannot allocate memory", trechos sem símbolo); com 768 Mi, não.
+não no lugar dele.
+
+O que o pod gasta, medido no lab (um nó, umas 40 cargas instrumentadas em dois namespaces,
+`kubectl top` a cada minuto por 10 minutos; a memória é a em uso, sem o cache que o kernel
+devolve):
+
+| Contêiner | Memória | CPU | Pedido / limite no manifesto |
+|---|---|---|---|
+| coletor | ~21 Mi (33 Mi antes dos cortes) | 0,003 | 32 Mi / 128 Mi; 20m / 200m |
+| beyla | ~510 a 540 Mi (145 Mi do processo, ~410 Mi de mapas eBPF) | 0,19 a 0,26; 0,5 ao subir | 600 Mi / 1 Gi; 200m / 1 |
+| profiler | ~320 Mi (o cgroup chega a ~700 Mi com os mapas e o cache dos executáveis) | 0,013 com o nó calmo, ~0,34 com ele ocupado (carga 16) | 320 Mi / 768 Mi; 50m / 500m |
+
+A variante sem o perfilador (`packaging/kubernetes/apm/no-profiler`) é o pod sem a última
+linha: ~530 Mi e ~0,2 CPU. O Beyla não encolhe mais sem perder o que mede: o grosso são os
+mapas eBPF dele, que não têm opção de tamanho documentada. Desligado no manifesto, por nada
+disso ser lido: os histogramas de tamanho de corpo (`application_red` no lugar de
+`application`), as métricas de DNS (`instrumentations` sem `dns`) e os metadados de pods de
+outros nós (`meta_restrict_local_node`: o destino lá fica como IP, que o coletor resolve); o
+texto lido a cada minuto caiu de ~6,0 para ~4,6 MB, com os mesmos serviços, ligações e baldes
+de tempo (p50/p95/p99 iguais). O perfilador segue com todos os interpretadores, a 19 Hz, sem
+off-CPU. O limite dele é de 768 Mi e não menos: o cgroup conta também os mapas eBPF (~240 Mi)
+e o cache dos executáveis que ele lê, e com 512 Mi ele vivia no teto e o kernel recusava nós
+novos do mapa dos processos ("Failed to update pid_page_to_mapping_info ... cannot allocate
+memory", trechos sem símbolo).
 
 | Contêiner | Permissões | Para |
 |---|---|---|

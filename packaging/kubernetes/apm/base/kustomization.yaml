@@ -1,0 +1,6 @@
+# Nível 0, o padrão: o coletor sem capacidade nenhuma; o Beyla e o perfilador sem `privileged`,
+# só com as capacidades listadas no manifesto, `hostPID` no pod e o tracefs do nó só para ler.
+# É o que roda no lab (Ubuntu, kernel 7.0, perf_event_paranoid = 4) e num EKS com AL2023/AL2/
+# Ubuntu. `kubectl apply -k packaging/kubernetes/apm/base` (ou o arquivo sozinho, `-f`).
+resources:
+  - vigia-coletor-apm.yaml
