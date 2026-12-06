@@ -112,6 +112,9 @@ spec:
             allowPrivilegeEscalation: false
             capabilities:
               drop: ["ALL"]
+              # NET_RAW é para a verificação de ping: o ICMP sem privilégio do kernel vem
+              # desligado em muitas distribuições.
+              add: ["NET_RAW"]
           resources:
             requests:
               cpu: 20m

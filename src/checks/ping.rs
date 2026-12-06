@@ -99,6 +99,25 @@ pub(crate) fn judge(p: &Ping) -> (State, String) {
     }
 }
 
+/// O motivo quando o `ping` não deu a linha da perda: o erro dele (primeira linha, 120
+/// caracteres), e "nome não resolveu" só quando o erro diz que o nome é desconhecido.
+pub(crate) fn no_output_reason(out: &str, err: &str) -> String {
+    let line: String = err.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").chars().take(120).collect();
+    let lower = line.to_lowercase();
+    let unknown_name = ["unknown host", "name or service not known", "temporary failure in name resolution", "could not find host", "nome ou serviço desconhecido", "host desconhecido", "cannot resolve"]
+        .iter()
+        .any(|m| lower.contains(m));
+    if unknown_name {
+        format!("ping falhou: {line} (nome não resolveu)")
+    } else if !line.is_empty() {
+        format!("ping falhou: {line}")
+    } else if out.trim().is_empty() {
+        "ping sem saída".to_string()
+    } else {
+        "saída do ping não entendida".to_string()
+    }
+}
+
 pub(crate) fn check(check: &Check) -> Outcome {
     let args = args(&check.target, check.count);
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -109,7 +128,7 @@ pub(crate) fn check(check: &Check) -> Outcome {
     };
     let Some(p) = parse(&ran.out) else {
         // Sem a linha da perda: o nome não resolveu, ou o ping não entendeu o alvo.
-        return Outcome::critical(if ran.out.trim().is_empty() { "ping sem saída (nome não resolveu?)".to_string() } else { "saída do ping não entendida".to_string() });
+        return Outcome::critical(no_output_reason(&ran.out, &ran.err));
     };
     let mut out = Outcome::ok();
     let (state, reason) = judge(&p);
@@ -153,6 +172,17 @@ mod tests {
     }
 
     #[test]
+    fn the_reason_comes_from_the_stderr() {
+        assert_eq!(no_output_reason("", "ping: socket: Operation not permitted\n"), "ping falhou: ping: socket: Operation not permitted");
+        assert_eq!(no_output_reason("", "ping: nada.invalid: Name or service not known\n"), "ping falhou: ping: nada.invalid: Name or service not known (nome não resolveu)");
+        assert_eq!(no_output_reason("", "\n  ping: unknown host x\nmais\n"), "ping falhou: ping: unknown host x (nome não resolveu)");
+        assert_eq!(no_output_reason("", ""), "ping sem saída");
+        assert_eq!(no_output_reason("lixo", ""), "saída do ping não entendida");
+        let long = "e".repeat(300);
+        assert_eq!(no_output_reason("", &long).chars().count(), "ping falhou: ".chars().count() + 120);
+    }
+
+    #[test]
     fn loss_decides_the_state() {
         assert_eq!(judge(&Ping { loss: 100.0, rtt_ms: None }), (State::Critical, "perda 100%".into()));
         assert_eq!(judge(&Ping { loss: 33.3, rtt_ms: Some(2.0) }), (State::Warning, "perda 33.3%".into()));
@@ -165,7 +195,7 @@ mod tests {
         use crate::config::CheckKind;
         let out = check(&Check::new("local", CheckKind::Ping, "127.0.0.1"));
         // Numa máquina sem `ping` (um contêiner mínimo), não há o que conferir.
-        if out.reason.starts_with("ping não rodou") || out.reason.starts_with("ping sem saída") {
+        if out.reason.starts_with("ping não rodou") || out.reason.starts_with("ping sem saída") || out.reason.starts_with("ping falhou") {
             return;
         }
         assert_eq!(out.state, State::Ok, "{out:?}");

@@ -20,6 +20,8 @@ const MAX_OUTPUT: u64 = 1 << 20;
 pub(crate) struct Ran {
     pub code: Option<i32>,
     pub out: String,
+    /// O que foi para o erro padrão (só o começo).
+    pub err: String,
 }
 
 /// Roda um comando do sistema, sem entrada, em C (números com ponto, frases em inglês), e
@@ -43,7 +45,7 @@ pub(crate) fn run_for(program: &str, args: &[&str], wait: Duration) -> Option<Ra
     use std::io::Read;
     use std::process::{Command, Stdio};
     let mut command = Command::new(program);
-    command.args(args).env("LC_ALL", "C").env("LANG", "C").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    command.args(args).env("LC_ALL", "C").env("LANG", "C").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     // No Windows, sem abrir uma janela de console a cada pergunta.
     #[cfg(windows)]
     {
@@ -53,6 +55,15 @@ pub(crate) fn run_for(program: &str, args: &[&str], wait: Duration) -> Option<Ra
     }
     let mut child = command.spawn().ok()?;
     let stdout = child.stdout.take()?;
+    let stderr = child.stderr.take();
+    // O erro lê-se à parte, e pouco: serve para dizer por que falhou, e não pode encher o cano.
+    let err_reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(stderr) = stderr {
+            let _ = stderr.take(4096).read_to_end(&mut bytes);
+        }
+        String::from_utf8_lossy(&bytes).into_owned()
+    });
     let (tx, rx) = std::sync::mpsc::channel();
     // Quem lê fica preso até o fim da saída: num fio à parte, para a espera ter prazo.
     std::thread::spawn(move || {
@@ -73,7 +84,8 @@ pub(crate) fn run_for(program: &str, args: &[&str], wait: Duration) -> Option<Ra
             }
         }
     };
-    Some(Ran { code, out: String::from_utf8_lossy(&bytes?).into_owned() })
+    let err = err_reader.join().unwrap_or_default();
+    Some(Ran { code, out: String::from_utf8_lossy(&bytes?).into_owned(), err })
 }
 
 /// Um texto JSON, com as aspas.
