@@ -139,7 +139,10 @@ mod tests {
         assert_eq!(out.state, State::Ok, "{out:?}");
         assert!(out.response_ms.is_some());
         drop(listener);
-        let out = check(&Check::new("erp", CheckKind::Tcp, &format!("127.0.0.1:{port}")));
+        let out = crate::checks::probe_closed_port(
+            |port| check(&Check::new("erp", CheckKind::Tcp, &format!("127.0.0.1:{port}"))),
+            |o| o.reason == "conexão recusada",
+        );
         assert_eq!((out.state, out.reason.as_str()), (State::Critical, "conexão recusada"));
         let mut c = Check::new("erp", CheckKind::Tcp, "nao-existe.invalid:1433");
         c.timeout = 5;

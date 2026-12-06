@@ -324,10 +324,10 @@ mod tests {
 
     #[test]
     fn a_closed_port_and_a_bad_name_are_critical() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
-        let out = check(&http(port, "/"));
+        let out = crate::checks::probe_closed_port(
+            |port| check(&http(port, "/")),
+            |o| matches!(o.reason.as_str(), "conexão recusada" | "timeout"),
+        );
         assert_eq!(out.state, State::Critical, "{out:?}");
         if cfg!(windows) {
             // O Windows repete o SYN contra porta fechada por ~2 s antes de

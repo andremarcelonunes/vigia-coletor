@@ -517,10 +517,10 @@ pub(crate) mod tests {
     #[test]
     fn a_closed_tls_port_is_refused() {
         use crate::config::CheckKind;
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
-        let out = check(&Check::new("cert", CheckKind::Tls, &format!("127.0.0.1:{port}")));
+        let out = crate::checks::probe_closed_port(
+            |port| check(&Check::new("cert", CheckKind::Tls, &format!("127.0.0.1:{port}"))),
+            |o| o.reason == "conexão recusada",
+        );
         assert_eq!((out.state, out.reason.as_str()), (State::Critical, "conexão recusada"));
     }
 }

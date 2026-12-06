@@ -314,6 +314,28 @@ impl Scheduler {
     }
 }
 
+/// Test support: probe a port that nobody listens on.
+///
+/// A port freed by dropping a listener can be grabbed by a concurrently
+/// running test before the probe lands, so the probe is retried on a fresh
+/// port until it is refused; the race cannot repeat 20 times in a row.
+#[cfg(test)]
+pub(crate) fn probe_closed_port<T>(probe: impl Fn(u16) -> T, refused: impl Fn(&T) -> bool) -> T {
+    let mut last = None;
+    for _ in 0..20 {
+        let port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let out = probe(port);
+        if refused(&out) {
+            return out;
+        }
+        last = Some(out);
+    }
+    last.unwrap()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
