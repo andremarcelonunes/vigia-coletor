@@ -50,6 +50,11 @@ rules:
   - apiGroups: [""]
     resources: ["pods", "services", "nodes"]
     verbs: ["get", "list", "watch"]
+  # o coletor: as EndpointSlices, para saber que pod atende que porta de um Service (o redis
+  # que não declara a porta 6379 no contêiner, um Service sobre várias cargas).
+  - apiGroups: ["discovery.k8s.io"]
+    resources: ["endpointslices"]
+    verbs: ["get", "list", "watch"]
   # o Beyla: os ReplicaSets, para chegar ao Deployment dono do pod. O coletor: as cargas, para
   # ler o rótulo app.kubernetes.io/part-of quando o Beyla não o deu.
   - apiGroups: ["apps"]

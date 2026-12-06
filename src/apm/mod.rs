@@ -206,8 +206,9 @@ pub(crate) struct Who {
 pub(crate) trait PartOf {
     fn part_of(&mut self, namespace: &str, kind: &str, name: &str) -> Option<String>;
 
-    /// O destino `host` (na porta `port`) de uma chamada de um processo do namespace `namespace`.
-    fn peer(&mut self, _namespace: &str, _host: &str, _port: Option<u16>) -> Peer {
+    /// O destino `host` (na porta `port`) de uma chamada de um processo do namespace `namespace`;
+    /// `system`, o sistema de um banco ou fila (`redis`).
+    fn peer(&mut self, _namespace: &str, _host: &str, _port: Option<u16>, _system: Option<&str>) -> Peer {
         Peer::Unknown
     }
 }
@@ -220,8 +221,8 @@ impl PartOf for NoCluster {
         None
     }
 
-    fn peer(&mut self, namespace: &str, host: &str, port: Option<u16>) -> Peer {
-        Directory::default().resolve(namespace, host, port)
+    fn peer(&mut self, namespace: &str, host: &str, port: Option<u16>, system: Option<&str>) -> Peer {
+        Directory::default().resolve(namespace, host, port, system)
     }
 }
 
@@ -234,12 +235,13 @@ pub(crate) struct Workloads {
     log: Arc<dyn Fn(&str) + Send + Sync>,
     said: bool,
     said_peers: bool,
+    said_slices: bool,
 }
 
 impl Workloads {
     pub(crate) fn new(k: &Kubernetes, log: Arc<dyn Fn(&str) + Send + Sync>) -> Option<Workloads> {
         match crate::kubernetes::Api::new(k) {
-            Ok(api) => Some(Workloads { api, cache: HashMap::new(), directory: None, log, said: false, said_peers: false }),
+            Ok(api) => Some(Workloads { api, cache: HashMap::new(), directory: None, log, said: false, said_peers: false, said_slices: false }),
             Err(e) => {
                 log(&format!("apm: the cluster API cannot be used to read app.kubernetes.io/part-of ({e}); the namespace is the application"));
                 None
@@ -274,18 +276,30 @@ impl PartOf for Workloads {
         value
     }
 
-    fn peer(&mut self, namespace: &str, host: &str, port: Option<u16>) -> Peer {
+    fn peer(&mut self, namespace: &str, host: &str, port: Option<u16>, system: Option<&str>) -> Peer {
         if self.directory.as_ref().is_none_or(|(at, _)| at.elapsed() >= PEERS_TTL) {
             let deadline = Instant::now() + Duration::from_secs(20);
             let read = self.api.list("/api/v1/pods?fieldSelector=status.phase%3DRunning", deadline)
                 .and_then(|pods| Ok((pods, self.api.list("/api/v1/services", deadline)?)));
             match read {
                 Ok((pods, services)) => {
+                    // As EndpointSlices dizem que pod atende que porta; sem elas (um papel antigo,
+                    // sem a permissão), resolve-se pelo seletor e pelas portas dos contêineres.
+                    let slices = match self.api.list("/apis/discovery.k8s.io/v1/endpointslices", deadline) {
+                        Ok(slices) => slices,
+                        Err(e) => {
+                            if !self.said_slices {
+                                (self.log)(&format!("apm: the endpointslices of the cluster could not be listed ({e:?}); a Service is resolved by its selector only"));
+                                self.said_slices = true;
+                            }
+                            Vec::new()
+                        }
+                    };
                     if self.said_peers {
                         (self.log)("apm: the pods and services are read again; calls inside the cluster become edges");
                         self.said_peers = false;
                     }
-                    self.directory = Some((Instant::now(), Directory::of(&pods, &services)));
+                    self.directory = Some((Instant::now(), Directory::of(&pods, &services, &slices)));
                 }
                 Err(e) => {
                     if !self.said_peers {
@@ -298,7 +312,7 @@ impl PartOf for Workloads {
                 }
             }
         }
-        self.directory.as_ref().map(|(_, d)| d.resolve(namespace, host, port)).unwrap_or(Peer::Unknown)
+        self.directory.as_ref().map(|(_, d)| d.resolve(namespace, host, port, system)).unwrap_or(Peer::Unknown)
     }
 }
 
@@ -459,7 +473,9 @@ pub(crate) fn aggregate(apm: &Apm, now: &Scrape, before: &Scrape, cluster: &mut 
             ("service", if rpc { grpc_error(labels, true) } else { http_error(labels, true) })
         };
         let port = label(labels, "server_port").parse::<u16>().ok().filter(|p| *p > 0);
-        let edge = match cluster.peer(&me.namespace, host, port) {
+        let system = if db { first(labels, &["db_system_name", "db_system"]) } else if queue { first(labels, &["messaging_system"]) } else { "" };
+        let system_node = |me: Who| Edge { from: me, to_service: if system.is_empty() { kind.to_string() } else { system.to_string() }, to_namespace: None, to_application: None, kind };
+        let edge = match cluster.peer(&me.namespace, host, port, (!system.is_empty()).then_some(system)) {
             // O destino é uma carga do cluster: a ligação vai para ela (o próprio serviço não).
             Peer::Workload(t) if !(t.namespace == me.namespace && t.name == me.service) => {
                 let to = target_who(&t, cluster);
@@ -467,13 +483,19 @@ pub(crate) fn aggregate(apm: &Apm, now: &Scrape, before: &Scrape, cluster: &mut 
             }
             // O próprio pod ou a própria carga: um banco ou fila ao lado vira o sistema dele
             // (`redis`); HTTP e gRPC para si mesmo não são ligação.
-            Peer::Local | Peer::Workload(_) if db || queue => {
-                let system = first(labels, if db { &["db_system_name", "db_system"] } else { &["messaging_system"] });
-                Edge { from: me, to_service: if system.is_empty() { kind.to_string() } else { system.to_string() }, to_namespace: None, to_application: None, kind }
-            }
+            Peer::Local | Peer::Workload(_) if db || queue => system_node(me),
             Peer::Local | Peer::Workload(_) => continue,
+            // Um Service cuja carga não se sabe: a ligação vai para o nome dele, com o tipo do
+            // que se chamou; o Service com o nome do próprio serviço, num banco, é o sistema.
+            Peer::Service(ns, name) => {
+                if ns == me.namespace && name == me.service {
+                    if db || queue { system_node(me) } else { continue }
+                } else {
+                    let to = target_who(&peers::Target { namespace: ns, name, kind: "" }, cluster);
+                    Edge { from: me, to_service: to.service, to_namespace: Some(to.namespace), to_application: Some(to.application), kind }
+                }
+            }
             Peer::Unknown if db || queue => {
-                let system = first(labels, if db { &["db_system_name", "db_system"] } else { &["messaging_system"] });
                 let (to, ns) = destination(host, if system.is_empty() { kind } else { system });
                 Edge { from: me, to_service: to, to_application: ns.clone(), to_namespace: ns, kind }
             }

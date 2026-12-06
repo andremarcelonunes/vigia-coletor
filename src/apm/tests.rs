@@ -295,8 +295,8 @@ impl PartOf for Lab {
         None
     }
 
-    fn peer(&mut self, namespace: &str, host: &str, port: Option<u16>) -> Peer {
-        self.0.resolve(namespace, host, port)
+    fn peer(&mut self, namespace: &str, host: &str, port: Option<u16>, system: Option<&str>) -> Peer {
+        self.0.resolve(namespace, host, port, system)
     }
 }
 
@@ -312,7 +312,7 @@ fn lab() -> Lab {
     let services = items(r#"{"items":[
       {"metadata":{"name":"app-b","namespace":"loja"},"spec":{"selector":{"app":"app-b"},"clusterIP":"10.43.1.1"}},
       {"metadata":{"name":"app-d-db","namespace":"loja"},"spec":{"selector":{"app":"app-d-db"},"clusterIP":"10.43.1.2"}}]}"#);
-    Lab(peers::Directory::of(&pods, &services))
+    Lab(peers::Directory::of(&pods, &services, &[]))
 }
 
 #[test]
@@ -428,4 +428,34 @@ fn config_reads_and_validates_apm() {
     assert!(crate::manage::refusal("apm.enabled = yes\napm.allow_remote = yes\n", &remote).is_some());
     assert_eq!(crate::manage::refusal("apm.enabled = yes\napm.namespaces = loja\n", &remote), None);
     assert!(crate::manage::effective("collector.key = k\napm.allow_remote = yes\n", "apm.enabled = yes\n").contains("apm.allow_remote = yes"));
+}
+
+/// Um cluster em que todo destino é um Service cuja carga não se sabe.
+struct Ambiguous;
+
+impl PartOf for Ambiguous {
+    fn part_of(&mut self, _: &str, _: &str, _: &str) -> Option<String> {
+        None
+    }
+
+    fn peer(&mut self, namespace: &str, host: &str, _: Option<u16>, _: Option<&str>) -> Peer {
+        Peer::Service(namespace.to_string(), host.to_string())
+    }
+}
+
+#[test]
+fn a_service_whose_workload_is_unknown_is_an_edge_to_its_name_never_dropped() {
+    let call = |host: &str| format!("{},db_operation_name=\"GET\",db_system_name=\"redis\",error_type=\"\",server_address=\"{host}\",server_port=\"\"", pod("app-a", "loja", "loja"));
+    let mut t = hist("db_client_operation_duration_seconds", &call("cache"), [0, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4], 0.01);
+    // o Service com o nome de quem chama: num banco, o sistema
+    t += &hist("db_client_operation_duration_seconds", &call("app-a"), [0, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3], 0.01);
+    t += &hist("http_client_request_duration_seconds", &format!("{},http_request_method=\"GET\",http_response_status_code=\"200\",server_address=\"web\",server_port=\"\"", pod("app-a", "loja", "loja")),
+               [0, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2], 0.02);
+    let w = aggregate(&apm(), &scrape(&t), &Scrape::default(), &mut Ambiguous);
+    let edges: Vec<(String, Option<String>, &str, f64)> = w.edges.iter().map(|(e, t)| (e.to_service.clone(), e.to_namespace.clone(), e.kind, t.calls)).collect();
+    assert_eq!(edges, vec![
+        ("cache".to_string(), Some("loja".to_string()), "database", 4.0),
+        ("redis".to_string(), None, "database", 3.0),
+        ("web".to_string(), Some("loja".to_string()), "service", 2.0),
+    ], "{edges:?}");
 }
