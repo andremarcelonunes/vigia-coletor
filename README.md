@@ -756,6 +756,19 @@ Os dois scripts pedem um OpenSSL 3. O `openssl` do macOS é o LibreSSL, que não
 primeira versão assinada. Num laboratório, a máquina pode aceitar outra chave com
 `collector.update_key_file` (a pública, em base64) e assinar com a privada dela.
 
+### De onde vêm o Beyla e o perfilador no Linux
+
+O instalador de Linux com APM baixa `beyla-linux-<x86_64|arm64>` e `perfilador-linux-<x86_64|arm64>`,
+cada um com o seu `.sig`, da prateleira do vigia (`GET /collectors/{nome}/program?program=beyla|perfilador`).
+A rotina os produz nas mesmas versões que o manifesto de Kubernetes fixa (Beyla 3.46.0, perfilador
+0.166.0), no trabalho `apm`: o Beyla vem do tarball do lançamento no GitHub, conferido com o SHA-256 que o
+GitHub publica; o perfilador não tem lançamento com binário, e sai da imagem multi-arquitetura
+`otel/opentelemetry-collector-ebpf-profiler:0.166.0`, fixada pelo resumo (digest), com o programa de
+entrada copiado da imagem (o resumo vai no `perfilador-linux-<arq>.origem.txt`). Os dois saem com o SHA-256 e o
+SBOM, nos artefatos `vigia-coletor-apm-<arq>` e, numa etiqueta, no lançamento. Para a prateleira, copie-os para o
+diretório de `-collector-programs` ao lado dos `vigia-coletor-*` e rode `packaging/assinar.sh`, que assina
+também esses; o vigia só os oferece com o `.sig` ao lado.
+
 ## SBOM
 
 Cada versão traz a lista de todos os componentes que entrega (SBOM, CycloneDX em JSON), para a

@@ -229,6 +229,90 @@ jobs:
         with:
           files: dist/*
 
+  # Beyla e o perfilador eBPF, nas versões que o manifesto de APM fixa, como programas estáticos
+  # de Linux, com os nomes que a prateleira do vigia (-collector-programs) serve: o instalador de
+  # Linux com APM os baixa de GET /collectors/{nome}/program?program=beyla|perfilador.
+  # Beyla: do tarball da versão no GitHub, conferido com o SHA-256 que o GitHub publica para o
+  # arquivo. Perfilador: não há lançamento com binário; sai da imagem multi-arquitetura fixada
+  # pelo resumo (digest), com docker create + docker cp do programa de entrada da imagem.
+  apm:
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    needs: test
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: x86_64, goarch: amd64}
+          - {arch: arm64, goarch: arm64}
+    runs-on: ubuntu-latest
+    env:
+      BEYLA_VERSION: "3.46.0"
+      PROFILER_IMAGE: otel/opentelemetry-collector-ebpf-profiler:0.166.0
+      # O índice multi-arquitetura de 0.166.0; se a etiqueta andar, a rotina falha.
+      PROFILER_INDEX_DIGEST: sha256:77e3961436c096c505f9cf551a8b612cd56e5333bfb56adba5f1b22a2bde425d
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: anchore/sbom-action/download-syft@v0.24.4
+        with:
+          syft-version: v1.57.2
+      - name: Confere que as versões são as que o manifesto fixa
+        run: |
+          grep -q "image: grafana/beyla:$BEYLA_VERSION" packaging/kubernetes/apm/base/vigia-coletor-apm.yaml
+          grep -q "image: $PROFILER_IMAGE" packaging/kubernetes/apm/base/vigia-coletor-apm.yaml
+      - name: Beyla
+        run: |
+          mkdir -p dist beyla
+          tar_name="beyla-linux-${{ matrix.goarch }}-v$BEYLA_VERSION.tar.gz"
+          gh release download "v$BEYLA_VERSION" -R grafana/beyla -p "$tar_name" -D beyla
+          want=$(gh api "repos/grafana/beyla/releases/tags/v$BEYLA_VERSION" --jq ".assets[] | select(.name == \"$tar_name\") | .digest" | sed 's/^sha256://')
+          test -n "$want"
+          echo "$want  beyla/$tar_name" | sha256sum -c -
+          tar -xzf "beyla/$tar_name" -C beyla beyla
+          install -m 0755 beyla/beyla "dist/beyla-linux-${{ matrix.arch }}"
+      - name: Perfilador
+        run: |
+          arch=${{ matrix.goarch }}
+          index=$(docker buildx imagetools inspect "$PROFILER_IMAGE" --format '{{json .Manifest}}' | jq -r .digest)
+          test "$index" = "$PROFILER_INDEX_DIGEST"
+          image_digest=$(docker buildx imagetools inspect "$PROFILER_IMAGE" --raw | jq -r --arg a $arch '.manifests[] | select(.platform.os == "linux" and .platform.architecture == $a) | .digest')
+          test -n "$image_digest"
+          ref="${PROFILER_IMAGE%:*}@$image_digest"
+          docker pull --platform linux/$arch "$ref"
+          entry=$(docker image inspect "$ref" --format '{{index .Config.Entrypoint 0}}')
+          test -n "$entry"
+          id=$(docker create --platform linux/$arch "$ref")
+          docker cp "$id:$entry" "dist/perfilador-linux-${{ matrix.arch }}"
+          docker rm "$id"
+          chmod 0755 "dist/perfilador-linux-${{ matrix.arch }}"
+          printf 'image=%s\nindex=%s\nplatform=linux/%s\nentrypoint=%s\n' "${PROFILER_IMAGE%:*}@$image_digest" "$PROFILER_INDEX_DIGEST" "$arch" "$entry" | tee "dist/perfilador-linux-${{ matrix.arch }}.origem.txt"
+      - name: Confere, lista os componentes e guarda os SHA-256
+        run: |
+          cd dist
+          for p in beyla perfilador; do
+            f=$p-linux-${{ matrix.arch }}
+            file "$f"
+            file "$f" | grep -q ELF
+            case ${{ matrix.arch }} in x86_64) file "$f" | grep -q x86-64 ;; *) file "$f" | grep -q aarch64 ;; esac
+            if file "$f" | grep -q 'dynamically linked'; then echo "::warning::$f nao e estatico"; fi
+            syft scan "file:$f" -o cyclonedx-json@1.5=$f.cdx.json
+            jq -e '.bomFormat == "CycloneDX"' $f.cdx.json >/dev/null
+            echo "$f.cdx.json: $(jq '.components | length' $f.cdx.json) componentes"
+            sha256sum "$f" > "$f.sha256"
+            sha256sum "$f.cdx.json" > "$f.cdx.json.sha256"
+          done
+          ls -l
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vigia-coletor-apm-${{ matrix.arch }}
+          path: dist/
+      - if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+
   # A imagem de contêiner, das duas arquiteturas, a partir dos binários já construídos.
   image:
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
@@ -359,7 +443,7 @@ jobs:
   # CycloneDX (a versão fixada).
   sbom:
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
-    needs: image
+    needs: [image, apm]
     timeout-minutes: 15
     runs-on: ubuntu-latest
     env:
@@ -379,5 +463,5 @@ jobs:
             echo "$f: $(jq '.components | length' "$f") componentes, $(wc -c < "$f") bytes"
             n=$((n + 1))
           done
-          # 4 programas e 6 listas de imagens
-          test "$n" = 10
+          # 4 programas, 6 listas de imagens e 4 do Beyla e do perfilador
+          test "$n" = 14
