@@ -182,7 +182,19 @@ tela do coletor e vai para a fonte `observacao` do vigia, só para as regras.
   printer-state-reasons; `low_ink`/`no_ink` numa de tinta; e `off`), `reasons`, `supplies` (de marker-names, -colors, -levels
   e -types, nos mesmos campos do SNMP, com `kind`; -types vale nas duas grafias, a do IPP,
   `ink-cartridge`, e a do Printer-MIB que o cupsd repassa, `inkCartridge`; níveis negativos
-  ficam `unknown`, sem `level_percent`) e `accepting_jobs`; `jobs` é a soma. O CUPS deixa a
+  ficam `unknown`, sem `level_percent`) e `accepting_jobs`; `jobs` é a soma. Os motivos que o
+  CUPS põe pelo backend de um trabalho (sem papel, `media-needed`/`media-empty`, atolada,
+  tampa ou porta aberta, bandeja de saída cheia, bandeja de entrada faltando, e qualquer outro
+  que não seja de suprimento nem da fila) só valem enquanto a fila tem trabalho: o CUPS só os
+  tira quando um trabalho seguinte dá certo, e a impressora parada à espera, com papel e a fila
+  vazia, seguiria "Sem papel" para sempre. Com a fila vazia (`jobs = 0`) e `printer-state`
+  parada à espera, eles saem de `errors` e vão em `stale_reasons` (só para quem lê: nenhum
+  alerta sai dali; o motor não deve tratá-los como erro). Com trabalho na fila (parada ou não)
+  ou imprimindo, valem como sempre. Os de suprimento (`marker-supply-*`, `toner-*`,
+  `media-low`) dizem o nível, não o trabalho: ficam (`low_ink`/`no_ink`, `low_toner`...), e o
+  `offline-report` segue com a presença, abaixo. `stale_reasons` só vai quando há algum;
+  `reasons` segue com todos. As impressoras de rede lidas pela descoberta (IPP, SNMP) dizem o
+  que a própria impressora diz agora, e não mudam. O CUPS deixa a
   fila de uma impressora USB desligada parada à espera, como se nada fosse: numa fila USB
   (usb:// ou ippusb://), o coletor olha o barramento, o mesmo inventário do `host.usb`, e na
   dúvida fica com o que o CUPS diz. Com `serial=` no device-uri: ligada se um dispositivo tem

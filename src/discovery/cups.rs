@@ -497,6 +497,18 @@ pub(crate) fn errors(reasons: &[&str]) -> Vec<&'static str> {
     out
 }
 
+/// Um motivo que o CUPS põe na fila pelo backend de um trabalho (sem papel, atolada, tampa
+/// aberta, bandeja de saída cheia...) e só tira quando um trabalho seguinte dá certo. Não são:
+/// os suprimentos (marker-supply-*, toner-*, developer-*, opc-*, media-low), que dizem o nível
+/// e não o trabalho; `offline`, que a presença decide; e os da própria fila (`paused`,
+/// `moving-to-paused`, `shutdown`, os `cups-*`).
+fn job_time(reason: &str) -> bool {
+    let base = reason.strip_suffix("-error").or_else(|| reason.strip_suffix("-warning")).or_else(|| reason.strip_suffix("-report")).unwrap_or(reason);
+    let supply = ["marker-", "toner-", "developer-", "opc-"].iter().any(|p| base.starts_with(p)) || base == "media-low";
+    let queue = matches!(base, "offline" | "paused" | "moving-to-paused" | "shutdown") || base.starts_with("cups-");
+    !supply && !queue
+}
+
 /// marker-types, nos mesmos tipos dos suprimentos do SNMP. O cupsd passa adiante o que a
 /// impressora diz, às vezes no nome do Printer-MIB (`inkCartridge`, `tonerCartridge`) e não
 /// no do IPP (`ink-cartridge`): as duas grafias valem.
@@ -612,8 +624,13 @@ fn fact(queues: &[&(String, Attributes)], host: &str, observed: &str, ttl: u64, 
         kinds.push((marker, state));
     }
     let reasons: Vec<&str> = texts(attributes, "printer-state-reasons").into_iter().filter(|r| *r != "none").collect();
+    let jobs: Vec<u64> = queues.iter().filter_map(|(_, a)| numbers(a, "queued-job-count").first().and_then(|n| u64::try_from(*n).ok())).collect();
+    // Fila vazia e parada à espera: o que um trabalho deixou (sem papel, atolada, tampa aberta)
+    // não é de agora. O CUPS só limpa esses motivos quando um trabalho seguinte dá certo.
+    let quiet = !jobs.is_empty() && jobs.iter().sum::<u64>() == 0 && printer_state(attributes) == "idle";
+    let (stale, live): (Vec<&str>, Vec<&str>) = reasons.iter().copied().partition(|r| quiet && job_time(r));
     // Ligada e respondendo, o offline que ficou na fila não vale.
-    let current: Vec<&str> = reasons.iter().copied()
+    let current: Vec<&str> = live.into_iter()
         .filter(|r| !(presence == Presence::Present && matches!(state, "idle" | "printing") && r.starts_with("offline"))).collect();
     let mut found = errors(&current);
     if receipt {
@@ -629,8 +646,11 @@ fn fact(queues: &[&(String, Attributes)], host: &str, observed: &str, ttl: u64, 
         }
     }
     event.raw("errors", &quoted(found)).raw("reasons", &quoted(reasons.iter().copied()));
+    if !stale.is_empty() {
+        // Só para quem lê: nenhum alerta sai daqui.
+        event.raw("stale_reasons", &quoted(stale));
+    }
     event.raw("supplies", &format!("[{}]", supplies.join(",")));
-    let jobs: Vec<u64> = queues.iter().filter_map(|(_, a)| numbers(a, "queued-job-count").first().and_then(|n| u64::try_from(*n).ok())).collect();
     if !jobs.is_empty() {
         event.uint("jobs", jobs.iter().sum());
     }
@@ -930,7 +950,7 @@ mod tests {
         let queue = ippusb(&["offline-report", "media-needed"]);
         // Só um mouse no barramento: nenhuma impressora HP.
         let fact = with_bus(&queue, &[Device { vendor: Some("Logitech".into()), ..gadget("x") }]);
-        assert!(fact.contains(r#""status":"off","printer_state":"off","errors":["offline","no_paper","off"],"reasons":["offline-report","media-needed"]"#), "{fact}");
+        assert!(fact.contains(r#""status":"off","printer_state":"off","errors":["offline","off"],"reasons":["offline-report","media-needed"],"stale_reasons":["media-needed"]"#), "{fact}");
         assert!(!fact.contains("reachable") && !fact.contains("disconnected"), "{fact}");
         // Um teclado e uma dock da HP não são a impressora: desligada do mesmo jeito.
         let fact = with_bus(&ippusb(&["none"]), &[gadget("HP"), gadget("Hewlett-Packard")]);
@@ -972,7 +992,8 @@ mod tests {
         let fact = reaching(&printers[0], &[], Some(true));
         assert!(!fact.contains(r#""off""#), "{fact}");
         // O estado e os suprimentos são os da fila de rede.
-        assert!(fact.contains(r#""connection":"network","reachable":true,"model":"HP DeskJet 3510 series","status":"idle","printer_state":"idle","errors":["low_ink","offline","no_paper"],"#), "{fact}");
+        assert!(fact.contains(r#""connection":"network","reachable":true,"model":"HP DeskJet 3510 series","status":"idle","printer_state":"idle","errors":["low_ink","offline"],"#), "{fact}");
+        assert!(fact.contains(r#""stale_reasons":["media-needed"]"#), "{fact}");
         assert!(fact.contains(r#""name":"Black Ink""#), "{fact}");
         // A fila de rede parada continua dizendo que está parada.
         let mut stopped = queues.clone();
@@ -993,7 +1014,7 @@ mod tests {
         let printers = group(&queues);
         let fact = reaching(&printers[0], &[], Some(false));
         assert!(fact.contains(r#""connection":"usb+network","reachable":false,"model":"HP DeskJet 3510 series","status":"off","printer_state":"off","#), "{fact}");
-        assert!(fact.contains(r#""errors":["low_ink","offline","no_paper","off"],"#), "{fact}");
+        assert!(fact.contains(r#""errors":["low_ink","offline","off"],"#), "{fact}");
         assert!(!fact.contains("disconnected") && !fact.contains(r#""idle""#), "{fact}");
         // Os suprimentos são os últimos que se souberam.
         assert!(fact.contains(r#""name":"Black Ink""#), "{fact}");
@@ -1007,7 +1028,8 @@ mod tests {
         // Ligada no cabo: USB como antes, sem `reachable`, e o offline-report não vale.
         for network in [None, Some(false), Some(true)] {
             let fact = reaching(&printers[0], &plugged, network);
-            assert!(fact.contains(r#""connection":"usb","model":"HP DeskJet 3510 series","status":"idle","printer_state":"idle","errors":["low_ink","no_paper"],"#), "{fact}");
+            assert!(fact.contains(r#""connection":"usb","model":"HP DeskJet 3510 series","status":"idle","printer_state":"idle","errors":["low_ink"],"#), "{fact}");
+            assert!(fact.contains(r#""stale_reasons":["media-needed"]"#), "{fact}");
         }
         assert!(unanswered(&printers[0], Some(&Bus::new(&plugged, &[printers[0].clone()]))).is_empty());
         // Fora do barramento, as filas que se perguntam são as de rede.
@@ -1026,13 +1048,72 @@ mod tests {
         assert!(with.contains(r#""connection":"network","model":"HP DeskJet 3510 series","status":"idle","printer_state":"idle","errors":["offline"],"#), "{with}");
     }
 
+    /// Uma impressora USB de tinta qualquer, ligada no barramento, com o estado, os trabalhos e
+    /// os motivos dados.
+    fn plugged_inkjet(state: i32, jobs: i32, reasons: &[&str]) -> String {
+        let mut queue = deskjet("Inkjet", "usb://Acme/Inkjet%20100?serial=SN0001", reasons, true, jobs);
+        queue.1.insert("printer-state".into(), vec![Value::Int(state)]);
+        queue.1.insert("printer-make-and-model".into(), vec![Value::Text("Acme Inkjet 100".into())]);
+        let bus = [usb("Acme", "Inkjet 100", Some("SN0001"), None)];
+        with_bus(&queue, &bus)
+    }
+
+    #[test]
+    fn idle_with_an_empty_queue_what_the_last_job_left_is_stale() {
+        let fact = plugged_inkjet(3, 0, &["media-needed", "offline-report", "marker-supply-low-warning"]);
+        assert!(fact.contains(r#""status":"idle","printer_state":"idle","errors":["low_ink"],"#), "{fact}");
+        assert!(!fact.contains("no_paper"), "{fact}");
+        assert!(fact.contains(r#""reasons":["media-needed","offline-report","marker-supply-low-warning"],"stale_reasons":["media-needed"],"#), "{fact}");
+        // Atolada, tampa aberta, bandeja cheia: o mesmo.
+        let fact = plugged_inkjet(3, 0, &["media-jam-error", "door-open-report", "output-area-full-warning", "input-tray-missing", "other-error"]);
+        assert!(fact.contains(r#""errors":[],"#), "{fact}");
+        assert!(fact.contains(r#""stale_reasons":["media-jam-error","door-open-report","output-area-full-warning","input-tray-missing","other-error"]"#), "{fact}");
+    }
+
+    #[test]
+    fn with_jobs_waiting_the_paper_is_current() {
+        let fact = plugged_inkjet(3, 2, &["media-needed"]);
+        assert!(fact.contains(r#""errors":["no_paper"],"#), "{fact}");
+        assert!(!fact.contains("stale_reasons"), "{fact}");
+        // Parada com trabalhos na fila, idem.
+        let fact = plugged_inkjet(5, 1, &["media-needed"]);
+        assert!(fact.contains(r#""status":"stopped","printer_state":"stopped","errors":["no_paper"],"#), "{fact}");
+    }
+
+    #[test]
+    fn printing_a_jam_is_current() {
+        let fact = plugged_inkjet(4, 0, &["media-jam-error"]);
+        assert!(fact.contains(r#""status":"printing","printer_state":"printing","errors":["jammed"],"#), "{fact}");
+        assert!(!fact.contains("stale_reasons"), "{fact}");
+    }
+
+    #[test]
+    fn supply_states_are_never_stale() {
+        let fact = plugged_inkjet(3, 0, &["marker-supply-low-warning", "media-low-report"]);
+        assert!(fact.contains(r#""errors":["low_ink","low_paper"],"#), "{fact}");
+        assert!(!fact.contains("stale_reasons"), "{fact}");
+        let fact = plugged_inkjet(3, 0, &["marker-supply-empty-error"]);
+        assert!(fact.contains(r#""errors":["no_ink"],"#), "{fact}");
+        assert!(job_time("media-needed") && job_time("cover-open-error") && !job_time("toner-empty-error")
+            && !job_time("paused") && !job_time("offline-report") && !job_time("cups-missing-filter-warning"));
+    }
+
+    #[test]
+    fn off_with_paper_needed_is_off_and_not_out_of_paper() {
+        let mut queue = deskjet("Inkjet", "usb://Acme/Inkjet%20100?serial=SN0001", &["offline-report", "media-needed"], false, 0);
+        queue.1.insert("printer-make-and-model".into(), vec![Value::Text("Acme Inkjet 100".into())]);
+        let fact = with_bus(&queue, &[]);
+        assert!(fact.contains(r#""status":"off","printer_state":"off","errors":["offline","off"],"#), "{fact}");
+        assert!(fact.contains(r#""stale_reasons":["media-needed"]"#), "{fact}");
+    }
+
     #[test]
     fn a_plugged_usb_printer_is_not_offline_for_an_offline_report() {
         let queue = ippusb(&["offline-report", "media-needed"]);
         // Achada pelo fabricante: a única impressora HP no barramento e a única fila USB HP.
         let hp = [usb("HP", "Deskjet 3510 series", Some("XX0000000000"), None), gadget("HP")];
         let fact = with_bus(&queue, &hp);
-        assert!(fact.contains(r#""status":"idle","printer_state":"idle","errors":["no_paper"],"reasons":["offline-report","media-needed"]"#), "{fact}");
+        assert!(fact.contains(r#""status":"idle","printer_state":"idle","errors":[],"reasons":["offline-report","media-needed"],"stale_reasons":["media-needed"]"#), "{fact}");
         // Parada (printer-state 5), o offline fica: é a fila que diz.
         let mut stopped = ippusb(&["offline-report"]);
         stopped.1.insert("printer-state".into(), vec![Value::Int(5)]);
