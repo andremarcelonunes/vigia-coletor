@@ -91,6 +91,11 @@ mod platform {
             metrics.uint("memory_free_bytes", u64::from(vm.free_count) * page_size)
                 .uint("memory_compressed_bytes", u64::from(vm.compressor_page_count) * page_size);
         }
+        // A pressão de memória: o livre conta o cache de arquivos como usado, ela não.
+        if let Some(level) = read_sysctl::<libc::c_int>(c"kern.memorystatus_level")
+            .and_then(crate::host_inventory::memory_pressure_free_percent) {
+            metrics.uint("memory_pressure_free_percent", level);
+        }
         let mut ticks = [0u32; libc::CPU_STATE_MAX as usize];
         let mut count = libc::HOST_CPU_LOAD_INFO_COUNT;
         if unsafe { libc::host_statistics(host, libc::HOST_CPU_LOAD_INFO, ticks.as_mut_ptr().cast(), &mut count) } != 0
@@ -174,7 +179,11 @@ impl Monitor {
             if let Some(celsius) = inventory::temperature_c() { readable.raw("temperature_c", &celsius); }
             if let Some(top) = inventory::top() { readable.raw("top_processes", &top); }
             if let Some(free) = number("root_disk_free_bytes") { readable.raw("disk_free_gb", &inventory::gb(free as u64)); }
-            if let Some(swap) = inventory::swap_used_percent() { readable.raw("swap_used_percent", &swap); }
+            if let Some(level) = number("memory_pressure_free_percent") { readable.uint("memory_pressure_free_percent", level as u64); }
+            if let Some((total, used)) = inventory::swap() {
+                if let Some(percent) = inventory::swap_percent(total, used) { readable.raw("swap_used_percent", &percent); }
+                readable.uint("swap_total_bytes", total).uint("swap_used_bytes", used);
+            }
             if let Some(failed) = inventory::failed_services() { readable.uint("failed_services_count", failed.len() as u64); }
         }
         // No Windows, tudo numa chamada só do PowerShell; a carga não existe lá.
@@ -202,5 +211,20 @@ impl Monitor {
         }
         event.raw("metrics", &metrics.finish());
         event.finish()
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_fact_carries_swap_bytes_and_on_macos_the_memory_pressure() {
+        let fact = Monitor::default().cycle(60, SystemTime::UNIX_EPOCH);
+        assert!(fact.contains("\"swap_total_bytes\":"), "{fact}");
+        assert!(fact.contains("\"swap_used_bytes\":"), "{fact}");
+        let level = fact.matches("\"memory_pressure_free_percent\":").count();
+        // No topo do fato e em `metrics`; só o macOS tem.
+        assert_eq!(level, if cfg!(target_os = "macos") { 2 } else { 0 }, "{fact}");
     }
 }

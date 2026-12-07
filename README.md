@@ -75,8 +75,14 @@ tela do coletor e vai para a fonte `observacao` do vigia, só para as regras.
   `memory_used_percent`, `disk_used_percent`, `uptime_seconds`, `load_1m` e `load_5m`
   (`/proc/loadavg`; no macOS o `vm.loadavg`), `temperature_c` (a primeira zona térmica do
   Linux; no macOS fica de fora), `top_processes` (até 5 `{name, cpu_percent, memory_mb}`, pelo
-  `ps`), `disk_free_gb` (da raiz), `swap_used_percent` (quando há troca) e
-  `failed_services_count`. Linux, macOS e Windows (abaixo).
+  `ps`), `disk_free_gb` (da raiz), `swap_used_percent` (quando há troca),
+  `swap_total_bytes` e `swap_used_bytes` (inteiros, em bytes; `SwapTotal`/`SwapFree` de
+  `/proc/meminfo`, no macOS o `vm.swapusage`) e `failed_services_count`. Linux, macOS e
+  Windows (abaixo). No macOS o `memory_used_percent` conta o cache de arquivos como usado
+  (passa de 90% numa máquina sã) e a troca cresce em arquivos conforme precisa, então o sinal de
+  aperto é `memory_pressure_free_percent` (inteiro de 0 a 100, também em `metrics`): o
+  `kern.memorystatus_level`, a porcentagem da memória que o núcleo tem por livre — quanto mais
+  baixo, mais pressão. Só no macOS; o que não se lê fica de fora.
 - `host_inventory.every`: a ficha da máquina, no fato `host.inventory`, ao subir e de hora em
   hora (por omissão; `0` desliga). Vem com `host_metrics.*`, para a mesma fonte e com a mesma
   chave, a menos que `host_inventory.source` e `.key` digam outras; diz-se de longe como elas.

@@ -145,6 +145,24 @@ pub(crate) fn meminfo(text: &str, key: &str) -> Option<u64> {
     value.parse::<u64>().ok()?.checked_mul(1024)
 }
 
+/// A troca em bytes, `(total, usado)`, do total e do livre que o sistema diz (`SwapTotal` e
+/// `SwapFree` de `/proc/meminfo`; `xsu_total` e `xsu_avail` do `vm.swapusage` no macOS). Um
+/// livre maior que o total não é leitura que sirva.
+pub(crate) fn swap_bytes(total: u64, free: u64) -> Option<(u64, u64)> {
+    (free <= total).then(|| (total, total - free))
+}
+
+/// O quanto da troca está usado, em %, com uma casa; nada quando não há troca.
+pub(crate) fn swap_percent(total: u64, used: u64) -> Option<String> {
+    (total > 0).then(|| format!("{:.1}", 100.0 * used as f64 / total as f64))
+}
+
+/// O `kern.memorystatus_level` do macOS: a porcentagem da memória que o núcleo tem por livre
+/// (o contrário da pressão de memória). Fora de 0 a 100 não é leitura que sirva.
+pub(crate) fn memory_pressure_free_percent(level: i32) -> Option<u64> {
+    (0..=100).contains(&level).then_some(level as u64)
+}
+
 /// Quando a máquina ligou, em segundos desde 1970: a linha `btime` de `/proc/stat`.
 pub(crate) fn btime(text: &str) -> Option<u64> {
     text.lines().find_map(|line| line.strip_prefix("btime "))?.trim().parse().ok()
@@ -398,7 +416,7 @@ pub(crate) fn check_reboot(path: &std::path::Path, boot: u64) -> bool {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) use platform::{failed_services, inventory, swap_used_percent, temperature_c, top};
+pub(crate) use platform::{failed_services, inventory, swap, temperature_c, top};
 #[cfg(windows)]
 pub(crate) use crate::host_windows::inventory;
 
@@ -463,8 +481,8 @@ mod platform {
         (!found.is_empty()).then(|| top_processes(&found))
     }
 
-    /// O quanto da memória de troca está usado, quando há.
-    pub(crate) fn swap_used_percent() -> Option<String> {
+    /// A memória de troca, `(total, usado)` em bytes; `None` quando não se lê.
+    pub(crate) fn swap() -> Option<(u64, u64)> {
         #[cfg(target_os = "linux")]
         let (total, free) = {
             let text = std::fs::read_to_string("/proc/meminfo").ok()?;
@@ -475,7 +493,7 @@ mod platform {
             let usage = read_sysctl::<libc::xsw_usage>(c"vm.swapusage")?;
             (usage.xsu_total, usage.xsu_avail)
         };
-        (total > 0).then(|| format!("{:.1}", 100.0 * total.saturating_sub(free) as f64 / total as f64))
+        swap_bytes(total, free)
     }
 
     /// A temperatura da primeira zona térmica que se lê, em graus; só no Linux.
@@ -735,6 +753,22 @@ mod tests {
     }
 
     #[test]
+    fn reads_swap_and_memory_pressure() {
+        // 2 GiB de troca, 1,5 GiB usados.
+        assert_eq!(swap_bytes(2 << 30, 512 << 20), Some((2 << 30, 1536 << 20)));
+        assert_eq!(swap_bytes(0, 0), Some((0, 0)));
+        assert_eq!(swap_bytes(1 << 30, 2 << 30), None);
+        assert_eq!(swap_percent(2 << 30, 1536 << 20).as_deref(), Some("75.0"));
+        assert_eq!(swap_percent(1000, 0).as_deref(), Some("0.0"));
+        assert_eq!(swap_percent(0, 0), None);
+        assert_eq!(memory_pressure_free_percent(0), Some(0));
+        assert_eq!(memory_pressure_free_percent(42), Some(42));
+        assert_eq!(memory_pressure_free_percent(100), Some(100));
+        assert_eq!(memory_pressure_free_percent(-1), None);
+        assert_eq!(memory_pressure_free_percent(101), None);
+    }
+
+    #[test]
     fn reads_the_processor_memory_and_boot() {
         let intel = "processor\t: 0\nvendor_id\t: GenuineIntel\nmodel name\t: Intel(R) Core(TM) i5-8250U CPU @ 1.60GHz\n";
         assert_eq!(cpuinfo_model(intel).as_deref(), Some("Intel(R) Core(TM) i5-8250U CPU @ 1.60GHz"));
@@ -744,6 +778,8 @@ mod tests {
         assert_eq!(meminfo(memory, "MemTotal"), Some(8040516 * 1024));
         assert_eq!(meminfo(memory, "SwapFree"), Some(2097148 * 1024));
         assert_eq!(meminfo(memory, "Mem"), None);
+        let swap = swap_bytes(meminfo(memory, "SwapTotal").unwrap(), meminfo(memory, "SwapFree").unwrap());
+        assert_eq!(swap, Some((2097148 * 1024, 0)));
         assert_eq!(btime("cpu  1 2 3\nintr 5\nbtime 1764900000\nprocesses 9\n"), Some(1764900000));
     }
 
