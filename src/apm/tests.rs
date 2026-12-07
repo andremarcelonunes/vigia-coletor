@@ -606,3 +606,13 @@ fn the_fact_of_the_node_ports() {
     assert_eq!(nodeports_fact(&a, SystemTime::UNIX_EPOCH, &nodes, &ports),
         r#"{"type":"apm.nodeports","schema_version":1,"resource_id":"apm-nodeports:k3s","observed_at":"1970-01-01T00:00:00.000Z","ttl_seconds":360,"cluster":"k3s","nodes":[{"name":"no-1","addresses":["192.168.0.10","no-1"]}],"ports":[{"port":31088,"protocol":"TCP","namespace":"loja","service":"glpi-np","workload_namespace":"loja","workload":"glpi"},{"port":30099,"protocol":"TCP","namespace":"lab","service":"misto"}]}"#);
 }
+
+#[test]
+fn the_fact_of_the_node_ports_is_bounded() {
+    let a = apm();
+    let nodes: Vec<(String, Vec<String>)> = (0..80).map(|i| (format!("n{i}"), (0..20).map(|j| format!("10.0.{i}.{j}")).collect())).collect();
+    let ports: Vec<super::peers::NodePort> = (0..300).map(|i| super::peers::NodePort { port: 30000 + i, namespace: "x".into(), service: format!("s{i}"), target: None }).collect();
+    let v = crate::json::parse(&nodeports_fact(&a, SystemTime::UNIX_EPOCH, &nodes, &ports)).unwrap();
+    assert_eq!((v.get("nodes").items().len(), v.get("ports").items().len()), (MAX_NODES, MAX_NODE_PORTS));
+    assert_eq!(v.get("nodes").items()[0].get("addresses").items().len(), MAX_NODE_ADDRESSES);
+}

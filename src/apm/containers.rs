@@ -24,8 +24,9 @@ use std::time::{Duration, Instant};
 /// De quanto em quanto tempo se pergunta de novo ao Docker, e se relê o cgroup de um pid.
 const TTL: Duration = Duration::from_secs(60);
 #[cfg(unix)]
-/// O prazo de uma pergunta ao Docker.
-const ASK: Duration = Duration::from_secs(5);
+/// O prazo de uma pergunta ao Docker: curto, que ela corre no ciclo do APM e um Docker
+/// travado não pode segurá-lo; depois de uma falha, só se pergunta de novo no minuto seguinte.
+const ASK: Duration = Duration::from_secs(2);
 #[cfg(unix)]
 /// O teto da resposta do Docker.
 const MAX_ANSWER: u64 = 8 << 20;

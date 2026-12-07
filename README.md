@@ -594,12 +594,16 @@ fato `apm.processes`: os 20 processos que mais usaram a CPU desde a leitura ante
 serviço que o Beyla deu a ele, quando deu. É a lista que o vigia oferece para perfilar um
 processo qualquer da máquina, também um que não atende nada que o Beyla veja (um túnel, um
 agente): o pedido diz o `pid` (ou o `process`, o nome do executável) e as pilhas que valem são
-as desse processo. No Kubernetes um pedido assim volta `failed`: lá o perfil é por serviço.
+as desse processo. Cada processo da lista vai com o `start` (o campo 22 de `/proc/<pid>/stat`), e o
+pedido também: antes de abrir o perfil o coletor confere que o pid ainda é aquele processo, e
+recusa um que acabou ou cujo pid é agora de outro. O pedido diz o `collector` a quem se dirige;
+outro coletor do mesmo cluster o recusa. No Kubernetes um pedido assim volta `failed`: lá o
+perfil é por serviço.
 
 **As NodePorts do cluster.** No Kubernetes, a cada 2 minutos, com a lista de pods e Services, o
 coletor de aplicações lê os nós (`/api/v1/nodes`, que o papel já permite) e manda o fato
 `apm.nodeports`: os nós com os endereços deles e cada NodePort com o Service e a carga que a
-atende (quando uma só atende). O vigia liga assim a chamada de uma máquina a `<nó>:<porta>`
+atende (quando uma só atende), até 50 nós (8 endereços cada) e 200 portas. O vigia liga assim a chamada de uma máquina a `<nó>:<porta>`
 (um túnel na máquina do cluster, por exemplo) ao serviço do cluster que a atende.
 O destino de uma chamada fica pelo endereço, `host:porta` (o loopback com o nome da máquina:
 `localhost:6379` vira `<máquina>:6379`); o de fora segue `external`. Um pedido de perfil diz só o

@@ -490,3 +490,49 @@ fn on_a_machine_a_process_is_profiled_by_its_pid_or_its_executable() {
     assert!(crate::json::parse(&finished(&p.open[1], "vm-1", 19)).unwrap().get("pid").is_null());
     std::fs::remove_dir_all(proc).ok();
 }
+
+#[test]
+fn a_request_of_a_process_is_of_its_collector_and_of_that_very_process() {
+    let proc = std::env::temp_dir().join(format!("vigia-proc-start-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&proc);
+    std::fs::create_dir_all(proc.join("4242")).unwrap();
+    // starttime (campo 22) 5000
+    std::fs::write(proc.join("4242").join("stat"), "4242 (python3) S 1 4242 4242 0 -1 0 0 0 0 0 30 20 0 0 20 0 1 0 5000 1 1 1").unwrap();
+    struct Asks;
+    impl crate::sink::Sink for Asks {
+        fn send(&self, _: &str, _: &str, _: &[u8]) -> crate::sink::Outcome {
+            crate::sink::Outcome::Accepted
+        }
+        fn ask(&self, _: &str, _: &str) -> Result<String, String> {
+            Ok(r#"{"requests":[
+              {"id":"p-1","kind":"profile","cluster":"vm","service":"python3","seconds":10,"pid":4242,"start":5000,"collector":"vm-1"},
+              {"id":"p-2","kind":"profile","cluster":"vm","service":"python3","seconds":10,"pid":4242,"start":5000,"collector":"vm-2"},
+              {"id":"p-3","kind":"profile","cluster":"vm","service":"python3","seconds":10,"pid":4242,"start":4999,"collector":"vm-1"},
+              {"id":"p-4","kind":"profile","cluster":"vm","service":"pid 99","seconds":10,"pid":99,"collector":"vm-1"},
+              {"id":"p-5","kind":"profile","cluster":"outro","service":"python3","seconds":10,"pid":4242,"collector":"vm-1"}]}"#.into())
+        }
+    }
+    let profiles = Arc::new(Mutex::new(Profiles { open: Vec::new(), machine: Some(proc.clone()) }));
+    let mut poller = Poller { name: "vm-1".into(), key: "k".into(), cluster: "vm".into(), hz: 19, sink: Arc::new(Asks), profiles: profiles.clone(), local: Arc::default(),
+                              api: None, log: Arc::new(|_: &str| {}), said: None, machine: true };
+    let mut out = Vec::new();
+    poller.cycle(t(1000), &mut |f| out.push(f));
+    let open: Vec<String> = profiles.lock().unwrap().open.iter().map(|w| w.request.id.clone()).collect();
+    // o seu, e o seu de um cluster dito de outro jeito: é dele pelo nome
+    assert_eq!(open, ["p-1", "p-5"]);
+    let failed: Vec<(String, String)> = out.iter().map(|f| crate::json::parse(f).unwrap())
+        .map(|v| (v.get("request_id").text().unwrap().to_string(), v.get("reason").text().unwrap_or("").to_string())).collect();
+    assert_eq!(failed.len(), 3, "{failed:?}");
+    assert!(failed[0].0 == "p-2" && failed[0].1.contains("do coletor vm-2"), "{failed:?}");
+    assert!(failed[1].0 == "p-3" && failed[1].1.contains("outro processo"), "{failed:?}");
+    assert!(failed[2].0 == "p-4" && failed[2].1.contains("não roda mais"), "{failed:?}");
+    std::fs::remove_dir_all(proc).ok();
+}
+
+#[test]
+fn beylas_instance_outside_kubernetes_is_the_machine_and_the_pid() {
+    // Uma série como o Beyla 3.46 a expõe numa máquina (nomes trocados).
+    let line = r#"http_client_request_duration_seconds_count{container_name="",error_type="",http_request_method="GET",http_response_status_code="200",instance="maquina:4242",job="tunel",server_address="localhost",server_port="30088",service_name="tunel",service_namespace="",url_scheme="http"} 46"#;
+    let lines = crate::apm::expo::parse(line);
+    assert_eq!(crate::apm::containers::pid_of(&lines[0].labels), Some(4242));
+}

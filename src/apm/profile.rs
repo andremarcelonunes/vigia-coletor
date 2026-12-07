@@ -301,6 +301,10 @@ pub(crate) struct Request {
     pub seconds: u64,
     pub pid: u32,
     pub process: String,
+    /// Quando o processo começou (em tiques depois do boot): outro com o mesmo pid não é ele.
+    pub start: u64,
+    /// O único coletor a quem o pedido se dirige, quando diz: o da máquina do processo.
+    pub collector: String,
 }
 
 /// Os pedidos de perfil de uma resposta de `/collectors/{name}/requests`: os que se leem, e
@@ -326,7 +330,8 @@ pub(crate) fn requests(body: &str, machine: bool) -> (Vec<Request>, Vec<(String,
         } else if !(SECONDS.0 as f64..=SECONDS.1 as f64).contains(&seconds) {
             bad.push((id, format!("{seconds} s está fora do que se pede: de {} a {} s", SECONDS.0, SECONDS.1)));
         } else {
-            ok.push(Request { id, cluster: text("cluster"), namespace, service, seconds: seconds as u64, pid, process });
+            let start = r.get("start").number().filter(|n| *n >= 0.0).map(|n| n as u64).unwrap_or(0);
+            ok.push(Request { id, cluster: text("cluster"), namespace, service, seconds: seconds as u64, pid, process, start, collector: text("collector") });
         }
     }
     (ok, bad)
@@ -723,11 +728,27 @@ impl Poller {
     }
 
     fn refusal(&self, r: &Request) -> Option<String> {
-        if !r.cluster.is_empty() && r.cluster != self.cluster {
+        // Um pedido de outro coletor (o de outra máquina do mesmo cluster) não é para este.
+        if !r.collector.is_empty() && r.collector != self.name {
+            return Some(format!("o pedido é do coletor {}, e este é o {}", r.collector, self.name));
+        }
+        let mine = !r.collector.is_empty();
+        if !mine && !r.cluster.is_empty() && r.cluster != self.cluster {
             return Some(format!("o pedido é do cluster {}, e este coletor é do {}", r.cluster, self.cluster));
         }
-        if self.profiles.lock().unwrap_or_else(|e| e.into_inner()).open.len() >= MAX_OPEN {
+        let profiles = self.profiles.lock().unwrap_or_else(|e| e.into_inner());
+        if profiles.open.len() >= MAX_OPEN {
             return Some(format!("já há {MAX_OPEN} perfis abertos neste coletor"));
+        }
+        // O pid ainda é o processo pedido? Um que acabou, ou outro que ganhou o pid, não.
+        if let (true, Some(proc)) = (r.pid > 0, profiles.machine.as_deref()) {
+            match super::processes::started(proc, r.pid) {
+                None => return Some(format!("o processo {} não roda mais nesta máquina", r.pid)),
+                Some(start) if r.start > 0 && start != r.start => {
+                    return Some(format!("o pid {} é agora de outro processo: o pedido era de um que já acabou", r.pid))
+                }
+                _ => {}
+            }
         }
         None
     }

@@ -470,16 +470,21 @@ impl Workloads {
     }
 }
 
+/// Quantos nós, endereços de um nó e NodePorts vão no fato `apm.nodeports`, no máximo.
+pub(crate) const MAX_NODES: usize = 50;
+pub(crate) const MAX_NODE_ADDRESSES: usize = 8;
+pub(crate) const MAX_NODE_PORTS: usize = 200;
+
 /// O fato `apm.nodeports`: os nós do cluster e cada NodePort com o Service e a carga que a
 /// atende, para o vigia ligar a chamada de uma máquina a `nó:porta` ao serviço do cluster.
 pub(crate) fn nodeports_fact(apm: &Apm, at: SystemTime, nodes: &[(String, Vec<String>)], ports: &[peers::NodePort]) -> String {
-    let nodes: Vec<String> = nodes.iter().map(|(name, addresses)| {
-        let list: Vec<String> = addresses.iter().map(|a| { let mut s = String::new(); crate::json::text(&mut s, a); s }).collect();
+    let nodes: Vec<String> = nodes.iter().take(MAX_NODES).map(|(name, addresses)| {
+        let list: Vec<String> = addresses.iter().take(MAX_NODE_ADDRESSES).map(|a| { let mut s = String::new(); crate::json::text(&mut s, a); s }).collect();
         let mut o = Object::new();
         o.str("name", name).raw("addresses", &format!("[{}]", list.join(",")));
         o.finish()
     }).collect();
-    let ports: Vec<String> = ports.iter().map(|p| {
+    let ports: Vec<String> = ports.iter().take(MAX_NODE_PORTS).map(|p| {
         let mut o = Object::new();
         o.uint("port", u64::from(p.port)).str("protocol", "TCP").str("namespace", &p.namespace).str("service", &p.service);
         if let Some(t) = &p.target {
