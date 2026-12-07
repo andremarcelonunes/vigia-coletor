@@ -211,6 +211,52 @@ fn supply_type(code: Option<i64>) -> &'static str {
     }
 }
 
+/// Se o suprimento é tinta (`ink`) ou toner (`toner`), para quem prevê quando acaba: pelo tipo
+/// (já nos nomes de `supply_type`); quando o tipo não diz (`other`), pelo nome ("ink", "tinta",
+/// "toner"). O que é resíduo, cilindro ou fusor não é nenhum dos dois; sem saber, nada.
+pub(crate) fn supply_kind(kind: &str, name: &str) -> Option<&'static str> {
+    match kind {
+        "ink" => return Some("ink"),
+        "toner" => return Some("toner"),
+        "other" => {}
+        _ => return None,
+    }
+    let name = name.to_lowercase();
+    let words: Vec<&str> = name.split(|c: char| !c.is_alphanumeric()).collect();
+    if ["waste", "resíduo", "residuo", "drum", "cilindro", "fuser", "fusor"].iter().any(|w| name.contains(w)) {
+        None
+    } else if name.contains("toner") {
+        Some("toner")
+    } else if words.contains(&"ink") || name.contains("tinta") {
+        Some("ink")
+    } else {
+        None
+    }
+}
+
+/// Os erros de suprimento no nome do que acaba: `low_toner`/`no_toner` viram `low_ink`/`no_ink`
+/// quando quem está baixo ou vazio é tinta (ou, se nenhum diz, quando todos os que dizem são
+/// tinta). Toner, misto ou sem saber, fica `toner`, como sempre foi.
+pub(crate) fn marker_errors(errors: Vec<&'static str>, supplies: &[(Option<&'static str>, &'static str)]) -> Vec<&'static str> {
+    let known = |only_spent: bool| supplies.iter()
+        .filter(move |(kind, state)| kind.is_some() && (!only_spent || matches!(*state, "low" | "empty"))).map(|(kind, _)| *kind);
+    let spent: Vec<_> = known(true).collect();
+    let said: Vec<_> = if spent.is_empty() { known(false).collect() } else { spent };
+    let ink = !said.is_empty() && said.iter().all(|kind| *kind == Some("ink"));
+    let mut out = Vec::new();
+    for error in errors {
+        let named = match error {
+            "low_toner" if ink => "low_ink",
+            "no_toner" if ink => "no_ink",
+            other => other,
+        };
+        if !out.contains(&named) {
+            out.push(named);
+        }
+    }
+    out
+}
+
 /// Quanto resta: a porcentagem quando a capacidade é conhecida, e o estado. -3 é "resta
 /// algum" (ok, sem número), -2 é "não se sabe"; capacidade -1 (sem limite) ou -2 não dá
 /// porcentagem, mas um nível positivo ainda é ok e zero ainda é vazio.
@@ -280,27 +326,32 @@ pub(crate) fn observe(destination: SocketAddr, community: &str, device: Option<&
     });
     let detected = session.column(HR_PRINTER_ERRORS, stop);
     let serial = session.column(PRT_SERIAL, stop);
-    event.opt("model", model.as_deref()).opt("serial", first_of(&serial, index).and_then(text).as_deref())
-        .str("status", status(number(first_of(&states, index))))
-        .raw("errors", &quoted(first_of(&detected, index).map(octets).map(|o| errors(&o)).unwrap_or_default()));
+    let found = first_of(&detected, index).map(octets).map(|o| errors(&o)).unwrap_or_default();
 
     // Os suprimentos, com a cor pela tabela de corantes quando ela diz.
     let colorants: BTreeMap<Vec<u32>, String> = session.column(PRT_COLORANT_VALUE, stop).into_iter()
         .filter_map(|(index, value)| Some((index, text(&value)?))).collect();
-    let mut supplies = Vec::new();
+    let (mut supplies, mut kinds) = (Vec::new(), Vec::new());
     for (index, row) in session.table(SUPPLIES, stop) {
         let name = row.get("description").and_then(text).unwrap_or_else(|| format!("supply {}", index.last().unwrap_or(&0)));
         let colorant = number(row.get("colorant")).filter(|c| *c > 0)
             .and_then(|c| colorants.get(&vec![*index.first().unwrap_or(&1), c as u32]));
         let (percent, state) = level(number(row.get("level")), number(row.get("max")));
+        let kind = supply_type(number(row.get("type")));
+        let marker = supply_kind(kind, &name);
         let mut supply = Object::new();
-        supply.str("name", &name).str("type", supply_type(number(row.get("type"))))
+        supply.str("name", &name).str("type", kind).opt("kind", marker)
             .opt("color", colour(colorant.map(String::as_str), &name).as_deref());
         if let Some(percent) = percent { supply.uint("level_percent", percent); }
         supply.str("state", state);
         supplies.push(supply.finish());
+        kinds.push((marker, state));
     }
-    event.raw("supplies", &list(&supplies));
+    // Os erros só depois dos suprimentos: eles dizem se o que acaba é tinta ou toner.
+    event.opt("model", model.as_deref()).opt("serial", first_of(&serial, index).and_then(text).as_deref())
+        .str("status", status(number(first_of(&states, index))))
+        .raw("errors", &quoted(marker_errors(found, &kinds)))
+        .raw("supplies", &list(&supplies));
 
     let mut trays = Vec::new();
     for (index, row) in session.table(INPUTS, stop) {
@@ -521,10 +572,10 @@ mod tests {
         assert_eq!(tail, concat!(
             r#""device":"hp-recepcao","ip":"127.0.0.1","method":"snmp","connection":"network","host":"","model":"HP Color LaserJet MFP M479fdw","serial":"VNB3R12345","#,
             r#""status":"idle","errors":["low_toner","door_open","input_tray_empty"],"#,
-            r#""supplies":[{"name":"Black Cartridge HP W2020A","type":"toner","color":"black","level_percent":75,"state":"ok"},"#,
-            r#"{"name":"Cyan Cartridge HP W2021A","type":"toner","color":"cyan","level_percent":10,"state":"low"},"#,
-            r#"{"name":"Magenta Cartridge HP W2023A","type":"toner","color":"magenta","state":"ok"},"#,
-            r#"{"name":"Yellow Cartridge HP W2022A","type":"toner","color":"yellow","level_percent":0,"state":"empty"},"#,
+            r#""supplies":[{"name":"Black Cartridge HP W2020A","type":"toner","kind":"toner","color":"black","level_percent":75,"state":"ok"},"#,
+            r#"{"name":"Cyan Cartridge HP W2021A","type":"toner","kind":"toner","color":"cyan","level_percent":10,"state":"low"},"#,
+            r#"{"name":"Magenta Cartridge HP W2023A","type":"toner","kind":"toner","color":"magenta","state":"ok"},"#,
+            r#"{"name":"Yellow Cartridge HP W2022A","type":"toner","kind":"toner","color":"yellow","level_percent":0,"state":"empty"},"#,
             r#"{"name":"Fuser Kit","type":"fuser","state":"unknown"}],"#,
             r#""trays":[{"name":"Tray 1","state":"ok"},{"name":"Tray 2","level_percent":0,"state":"empty","media":"Letter"}],"#,
             r#""pages_total":46396,"#,
@@ -572,6 +623,59 @@ mod tests {
         // O valor como o SNMP o entrega: texto quando os bytes se leem, hexadecimal quando não.
         assert_eq!(errors(&octets(&Value::Text("@".into()))), ["no_paper"]);
         assert_eq!(errors(&octets(&Value::Bytes("0004".into()))), ["input_tray_empty"]);
+    }
+
+    /// A mesma HP, mas uma jato de tinta: os cartuchos são inkCartridge (6), e o low_toner que
+    /// o hrPrinterDetectedErrorState liga sai como low_ink.
+    #[test]
+    fn an_inkjet_says_ink_and_low_ink() {
+        let tree = hp().into_iter().map(|(oid, tag, value)| {
+            let cartridge = oid.starts_with("1.3.6.1.2.1.43.11.1.1.5.1.") && !oid.ends_with(".5");
+            (oid, tag, if cartridge { int(6).1 } else { value })
+        }).collect();
+        let (address, agent) = agent(tree);
+        let fact = observe(address, "public", Some("jato"), 900, BUDGET, &AtomicBool::new(false)).unwrap();
+        agent.join().unwrap();
+        assert!(fact.contains(r#""errors":["low_ink","door_open","input_tray_empty"],"#), "{fact}");
+        assert!(fact.contains(r#"{"name":"Cyan Cartridge HP W2021A","type":"ink","kind":"ink","color":"cyan","level_percent":10,"state":"low"}"#), "{fact}");
+        // O fusor não é tinta nem toner, e nenhum nível é negativo.
+        assert!(fact.contains(r#"{"name":"Fuser Kit","type":"fuser","state":"unknown"}"#), "{fact}");
+        assert!(!fact.contains(r#""level_percent":-"#), "{fact}");
+    }
+
+    #[test]
+    fn ink_or_toner_by_type_then_by_name() {
+        assert_eq!(supply_kind("ink", "Black"), Some("ink"));
+        assert_eq!(supply_kind("toner", "Black"), Some("toner"));
+        assert_eq!(supply_kind("other", "tri-color ink"), Some("ink"));
+        assert_eq!(supply_kind("other", "Cartucho de tinta preto"), Some("ink"));
+        assert_eq!(supply_kind("other", "Black Toner TN-1060"), Some("toner"));
+        assert_eq!(supply_kind("other", "TonerCartridge"), Some("toner"));
+        // O resíduo, o cilindro e o fusor não acabam como tinta ou toner; o tipo deles diz.
+        assert_eq!(supply_kind("other", "Waste Toner Box"), None);
+        assert_eq!(supply_kind("other", "Waste Ink Pad"), None);
+        assert_eq!(supply_kind("waste_toner", "Toner Collection Unit"), None);
+        assert_eq!(supply_kind("drum", "Drum Unit"), None);
+        assert_eq!(supply_kind("fuser", "Fuser Kit"), None);
+        // "ink" como palavra, não dentro de outra.
+        assert_eq!(supply_kind("other", "Pinkish Maintenance Kit"), None);
+        assert_eq!(supply_kind("other", "Supply 1"), None);
+    }
+
+    #[test]
+    fn supply_errors_are_named_after_what_runs_out() {
+        let errors = || vec!["low_toner", "no_toner", "no_paper"];
+        // Quem está baixo ou vazio é tinta: low_ink e no_ink.
+        assert_eq!(marker_errors(errors(), &[(Some("ink"), "ok"), (Some("ink"), "empty")]), ["low_ink", "no_ink", "no_paper"]);
+        // Ninguém baixo, mas todos os que dizem são tinta: a impressora é de tinta.
+        assert_eq!(marker_errors(errors(), &[(Some("ink"), "ok"), (None, "unknown")]), ["low_ink", "no_ink", "no_paper"]);
+        // Toner, misto ou sem saber: como sempre foi.
+        assert_eq!(marker_errors(errors(), &[(Some("toner"), "low")]), errors());
+        assert_eq!(marker_errors(errors(), &[(Some("ink"), "low"), (Some("toner"), "empty")]), errors());
+        assert_eq!(marker_errors(errors(), &[(None, "low")]), errors());
+        assert_eq!(marker_errors(errors(), &[]), errors());
+        // O baixo que é de toner vale mesmo numa colorida com um cartucho de tinta ok.
+        assert_eq!(marker_errors(vec!["low_toner"], &[(Some("ink"), "ok"), (Some("toner"), "low")]), ["low_toner"]);
     }
 
     #[test]

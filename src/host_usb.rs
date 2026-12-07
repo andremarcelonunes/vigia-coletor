@@ -50,9 +50,13 @@ pub(crate) fn class_of(code: u8) -> &'static str {
 /// mas o que está do outro lado é uma porta serial, como a da balança.
 const SERIAL_BRIDGES: &[&str] = &["0403", "067b", "10c4", "1a86"];
 
-/// A classe do dispositivo: a dele, quando diz uma; senão a primeira interface que diz; senão,
-/// se é um conversor serial, `serial`.
+/// A classe do dispositivo: impressora quando alguma interface é de impressora (0x07: a
+/// multifuncional é composta, com o scanner e o cartão ao lado); senão a dele, quando diz uma;
+/// senão a primeira interface que diz; senão, se é um conversor serial, `serial`.
 pub(crate) fn pick_class(device: Option<u8>, interfaces: &[u8], vendor_id: &str) -> &'static str {
+    if interfaces.contains(&0x07) {
+        return "printer";
+    }
     if let Some(code) = device.filter(|c| !matches!(c, 0x00 | 0xef | 0xff)) {
         return class_of(code);
     }
@@ -184,7 +188,11 @@ pub(crate) fn mac(v: &Value) -> Vec<Device> {
                 let product_id = item.get("product_id").text().and_then(hex4).unwrap_or_else(|| "0000".into());
                 // location_id: `0x00130000 / 2`, o caminho da porta.
                 let port = item.get("location_id").text().and_then(|l| l.split_whitespace().next()).unwrap_or("").to_string();
-                let class = guess_class(name.as_deref().unwrap_or(""), &vendor_id);
+                // O IEEE 1284 Device ID só vem de uma interface de impressora (0x07): `CLS:PRINTER`
+                // diz que é uma, mesmo com um nome que não diz (`Deskjet 3510 series`).
+                let printer = item.get("1284DeviceID").text().is_some_and(|id| id.split(';')
+                    .any(|field| field.trim().split_once(':').is_some_and(|(k, v)| k.trim() == "CLS" && v.trim().eq_ignore_ascii_case("PRINTER"))));
+                let class = if printer { "printer" } else { guess_class(name.as_deref().unwrap_or(""), &vendor_id) };
                 found.push((device(vendor_id, product_id, clean(item.get("manufacturer").text()), name, class,
                                    serial(item.get("serial_num").text()), &port, "ok"), port));
             }
@@ -286,7 +294,9 @@ pub(crate) fn windows(v: &Value) -> Vec<Device> {
             None => pick_class(device_code, &[], &vendor_id),
         };
         if class == "other" {
-            class = children.get(&(vendor_id.clone(), product_id.clone())).and_then(|c| c.iter().copied().find(|c| *c != "other"))
+            // Uma interface de impressora faz do composto uma impressora; senão, a primeira que diz.
+            let classes = children.get(&(vendor_id.clone(), product_id.clone()));
+            class = classes.and_then(|c| c.iter().copied().find(|c| *c == "printer").or_else(|| c.iter().copied().find(|c| *c != "other")))
                 .unwrap_or_else(|| pnp_class(item.get("class").text().unwrap_or("")));
         }
         if class == "other" && name.as_deref().is_some_and(|n| n.to_ascii_lowercase().contains("hub")) {
@@ -527,6 +537,39 @@ mod tests {
             r#""changes":{"appeared":["067b:2303@1-1.4"],"gone":["0781:5567:4C53"],"appeared_classes":["serial"],"gone_classes":["mass_storage"]}}"#));
         let windows = windows(&crate::json::parse(WINDOWS).unwrap());
         assert!(super::fact(&windows, &[], &[], "CAIXA-1", "x", 180).contains(r#""status":"error","count":5"#));
+    }
+
+    /// Uma multifuncional HP (impressora e scanner, com o cartão de memória) é composta: a
+    /// interface de impressora (0x07) faz dela impressora, em qualquer ordem e nos três sistemas.
+    #[test]
+    fn a_composite_printer_scanner_is_a_printer() {
+        assert_eq!(pick_class(Some(0x00), &[0xff, 0x07, 0xff], "03f0"), "printer");
+        assert_eq!(pick_class(Some(0x00), &[0x08, 0xff, 0x07], "03f0"), "printer");
+        assert_eq!(pick_class(Some(0xef), &[0x03, 0x07], "03f0"), "printer");
+        assert_eq!(pick_class(Some(0x00), &[0x08, 0xff], "03f0"), "mass_storage");
+
+        let mut sysfs = Sysfs::new();
+        for (name, files) in [("1-2", &[("idVendor", "03f0"), ("idProduct", "0000"), ("bDeviceClass", "00"), ("product", "Officejet")][..]),
+                              ("1-2:1.0", &[("bInterfaceClass", "08")][..]), ("1-2:1.1", &[("bInterfaceClass", "ff")][..]),
+                              ("1-2:1.2", &[("bInterfaceClass", "07")][..])] {
+            sysfs.insert(name.into(), files.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect());
+        }
+        assert_eq!(summary(&linux(&sysfs)), [("03f0:0000@1-2", "printer", "ok")]);
+
+        // O system_profiler não diz a classe; o IEEE 1284 Device ID (CLS:PRINTER) diz.
+        let mac_json = r#"{"SPUSBDataType":[{"_items":[
+ {"_name":"Deskjet 3500 series","1284DeviceID":"MFG:HP;MDL:Deskjet 3500 series;CMD:PCL3GUI,PJL;CLS:PRINTER;DES:X;","location_id":"0x00120000 / 4","manufacturer":"HP","product_id":"0x0000","serial_num":"XX0000000000","vendor_id":"0x03f0  (Hewlett Packard)"},
+ {"_name":"Deskjet 3500 series","location_id":"0x00140000 / 5","manufacturer":"HP","product_id":"0x0001","vendor_id":"0x03f0  (Hewlett Packard)"}],
+ "_name":"USB31Bus"}]}"#;
+        assert_eq!(summary(&mac(&crate::json::parse(mac_json).unwrap())),
+                   [("03f0:0000:XX0000000000", "printer", "ok"), ("03f0:0001@0x00140000", "other", "ok")]);
+
+        // No Windows, o pai composto com o scanner (Image) antes da interface de impressora.
+        let windows_json = r#"{"usb":[
+{"id":"USB\\VID_03F0&PID_0000\\XX0000000000","name":"Dispositivo Composto USB","maker":"(Controlador USB padrão)","class":"USB","status":"OK","code":0,"compat":["USB\\DevClass_00&SubClass_00&Prot_00","USB\\COMPOSITE"]},
+{"id":"USB\\VID_03F0&PID_0000&MI_00\\7&1&0&0000","name":"HP Deskjet 3500 series (scanner)","maker":"HP","class":"Image","status":"OK","code":0,"compat":["USB\\Class_FF&SubClass_CC&Prot_00","USB\\Class_FF"]},
+{"id":"USB\\VID_03F0&PID_0000&MI_01\\7&1&0&0001","name":"Suporte de Impressão USB","maker":"Microsoft","class":"USB","status":"OK","code":0,"compat":["USB\\Class_07&SubClass_01&Prot_02","USB\\Class_07"]}]}"#;
+        assert_eq!(summary(&windows(&crate::json::parse(windows_json).unwrap())), [("03f0:0000:XX0000000000", "printer", "ok")]);
     }
 
     #[test]

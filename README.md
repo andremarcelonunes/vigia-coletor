@@ -148,10 +148,13 @@ tela do coletor e vai para a fonte `observacao` do vigia, só para as regras.
   `warmup`), `errors` (os bits de hrPrinterDetectedErrorState: `low_paper`, `no_paper`,
   `low_toner`, `no_toner`, `door_open`, `jammed`, `offline`, `service_requested`,
   `input_tray_missing`, `output_tray_missing`, `marker_supply_missing`, `output_near_full`,
-  `output_full`, `input_tray_empty`, `overdue_prevent_maint`), `supplies` (`{name, type, color,
-  level_percent, state}`: `type` entre `toner`, `ink`, `drum`, `waste_toner`, `fuser` e `other`;
+  `output_full`, `input_tray_empty`, `overdue_prevent_maint`; numa impressora de tinta,
+  `low_ink` e `no_ink` no lugar de `low_toner` e `no_toner`, veja abaixo), `supplies` (`{name,
+  type, kind, color, level_percent, state}`: `type` entre `toner`, `ink`, `drum`,
+  `waste_toner`, `fuser` e `other`; `kind` `ink` ou `toner`, veja abaixo;
   `color` pela tabela de corantes ou pelo nome; `state` `ok`, `low` até 15%, `empty` ou
-  `unknown`; sem `level_percent` quando a impressora só diz "resta algum" ou não sabe),
+  `unknown`; sem `level_percent` quando a impressora só diz "resta algum" ou não sabe: nunca
+  um número negativo),
   `trays` (`{name, level_percent, state, media}`), `pages_total` (prtMarkerLifeCount), `alerts`
   (`{severity, text, code}`, só os críticos e os avisos de prtAlertTable), `uptime_seconds` e
   `console_text` (as linhas do painel, juntas por ` | `). Tudo o que der: sem Printer-MIB, o
@@ -166,9 +169,13 @@ tela do coletor e vai para a fonte `observacao` do vigia, só para as regras.
   senão a fila), `device` (a fila sem `_2`/`_3`, a de nome mais curto), `queues` (todas),
   `host`, `method = ipp`, `connection` (`usb` se alguma fila é, ou `network` ou `other`, pelo
   device-uri), `model`, `kind = receipt` na impressora de cupom (veja abaixo), e da fila que
-  mais diz: `status` (`idle`, `printing`, `stopped`), `errors` (os mesmos nomes, tirados de
-  printer-state-reasons), `reasons`, `supplies` (de marker-names, -colors, -levels e -types;
-  níveis negativos ficam `unknown`) e `accepting_jobs`; `jobs` é a soma. Sem CUPS, nada. No
+  mais diz: `status` e `printer_state` (o mesmo valor, de printer-state, como o
+  `printer_state` das impressoras de rede achadas pela descoberta: `idle`, `printing`,
+  `stopped` ou `unknown`), `errors` (os mesmos nomes, tirados de printer-state-reasons;
+  `low_ink`/`no_ink` numa de tinta), `reasons`, `supplies` (de marker-names, -colors, -levels
+  e -types, nos mesmos campos do SNMP, com `kind`; -types vale nas duas grafias, a do IPP,
+  `ink-cartridge`, e a do Printer-MIB que o cupsd repassa, `inkCartridge`; níveis negativos
+  ficam `unknown`, sem `level_percent`) e `accepting_jobs`; `jobs` é a soma. Sem CUPS, nada. No
   Windows, as impressoras do spooler (Win32_Printer, numa chamada do PowerShell com 20 s de
   prazo): USB, de rede ou compartilhadas, sem as virtuais (PDF, XPS, OneNote, fax), com
   `method = spooler`, `connection` pela porta (USB/DOT4, TCP/IP, WSD, `\\servidor\fila`),
@@ -187,19 +194,32 @@ tela do coletor e vai para a fonte `observacao` do vigia, só para as regras.
   `Daruma DR`, `Sweda`, `Diebold`, `POS` como palavra (POS-80, POS58; não PostScript),
   `Thermal`/`Térmica`, ou `Generic / Text Only` numa porta USB ou COM. Nela, `low_toner` e
   `no_toner` não valem e ficam de fora.
+  Tinta ou toner (SNMP e CUPS; o spooler do Windows não diz os suprimentos): cada suprimento
+  leva `kind = ink` quando o tipo é tinta (prtMarkerSuppliesType ink, inkCartridge e
+  inkRibbon; marker-types `ink`, `ink-cartridge`/`inkCartridge`), `kind = toner` quando é toner
+  (toner e tonerCartridge; `toner`, `toner-cartridge`/`tonerCartridge`) e, com o tipo `other`,
+  pelo nome (`ink` como palavra ou `tinta` é tinta; `toner` é toner; resíduo, cilindro e fusor
+  não são nenhum). Sem saber, sem `kind`. Os erros `low_toner` e `no_toner` saem como `low_ink`
+  e `no_ink` quando os suprimentos baixos ou vazios que dizem o `kind` são todos tinta (ou,
+  sem nenhum baixo, quando todos os que dizem são tinta); toner, misto ou sem saber ficam
+  `low_toner`/`no_toner`, como antes. No Windows, sem suprimentos, ficam sempre `low_toner` e
+  `no_toner`.
 - `host_usb = yes` (por omissão): os dispositivos USB da própria máquina (o PinPad, o leitor
   de código de barras, a balança, a impressora de cupom), no mesmo ritmo e para a mesma fonte
   de `host_metrics`. Um fato `host.usb` por ciclo, com `resource_id = host:<máquina>`,
   `device` (a máquina), `method = os`, `status` (`error` se algum dispositivo está com erro),
   `count`, `devices` (`{id, vendor_id, product_id, vendor, product, class, serial, status}`:
   `id` é `VID:PID:serial`, ou `VID:PID@porta` sem serial; `class` entre `hid`, `printer`,
-  `mass_storage`, `serial`, `audio`, `video`, `smart_card` e `other`, pela classe da interface,
-  e `serial` também para os conversores USB-serial FTDI, Prolific, Silicon Labs e WCH, que é
+  `mass_storage`, `serial`, `audio`, `video`, `smart_card` e `other`, pela classe da interface
+  (`printer` quando qualquer interface é de impressora, 0x07, como a multifuncional HP, que é
+  composta, com o scanner ao lado), e `serial` também para os conversores USB-serial FTDI, Prolific, Silicon Labs e WCH, que é
   como a balança chega; `status` `ok`, `error` ou `disabled`, os dois últimos só no Windows) e
   `changes` (`appeared` e `gone`, os ids, e `appeared_classes` e `gone_classes`, a classe de
   cada um na mesma ordem, contra a leitura anterior guardada em `<dir>/host-usb.json`; vazios
   na primeira vez). Os hubs ficam de fora. No Linux, pelo /sys/bus/usb/devices; no macOS,
-  pelo `system_profiler SPUSBDataType -json` (que não diz a classe: ela vem do nome); no
+  pelo `system_profiler SPUSBDataType -json` (que não diz a classe: `printer` quando o
+  aparelho diz um IEEE 1284 Device ID com `CLS:PRINTER`, que só vem de uma interface de
+  impressora; senão, ela vem do nome); no
   Windows, pelo `Get-PnpDevice -PresentOnly` e o nome que cada um diz pelo barramento, numa
   chamada do PowerShell com 20 s de prazo. Quando a leitura falha, não sai fato (para não
   dizer que tudo sumiu).

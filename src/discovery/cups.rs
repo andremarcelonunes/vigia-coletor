@@ -5,7 +5,7 @@
 use super::ipp::{self, Attributes, Value};
 use crate::event::rfc3339;
 use crate::json::{self, Object};
-use crate::snmp_poll::printer::{colour, level};
+use crate::snmp_poll::printer::{colour, level, marker_errors, supply_kind};
 use std::time::SystemTime;
 
 const CUPS_GET_PRINTERS: u16 = 0x4002;
@@ -178,16 +178,25 @@ pub(crate) fn errors(reasons: &[&str]) -> Vec<&'static str> {
     out
 }
 
-/// marker-types, nos mesmos tipos dos suprimentos do SNMP.
+/// marker-types, nos mesmos tipos dos suprimentos do SNMP. O cupsd passa adiante o que a
+/// impressora diz, às vezes no nome do Printer-MIB (`inkCartridge`, `tonerCartridge`) e não
+/// no do IPP (`ink-cartridge`): as duas grafias valem.
 fn supply_type(kind: &str) -> &'static str {
-    match kind {
-        "toner" | "toner-cartridge" => "toner",
-        "ink" | "ink-cartridge" | "ink-ribbon" => "ink",
-        "opc" | "photo-conductor" => "drum",
-        "waste-toner" => "waste_toner",
+    let kind: String = kind.chars().filter(|c| *c != '-' && *c != '_').map(|c| c.to_ascii_lowercase()).collect();
+    match kind.as_str() {
+        "toner" | "tonercartridge" | "mattetoner" => "toner",
+        "ink" | "inkcartridge" | "inkribbon" | "matteink" => "ink",
+        "opc" | "photoconductor" => "drum",
+        "wastetoner" => "waste_toner",
         "fuser" => "fuser",
         _ => "other",
     }
+}
+
+/// printer-state, nos valores do `printer_state` das impressoras de rede: 3 parada à espera,
+/// 4 imprimindo, 5 parada.
+fn printer_state(attributes: &Attributes) -> &'static str {
+    match numbers(attributes, "printer-state").first() { Some(3) => "idle", Some(4) => "printing", Some(5) => "stopped", _ => "unknown" }
 }
 
 /// marker-colors é um #RRGGBB: os quatro do processo têm nome; os outros, o nome do suprimento diz.
@@ -232,31 +241,35 @@ fn fact(queues: &[&(String, Attributes)], host: &str, observed: &str, ttl: u64) 
     event.str("type", "printer.status").uint("schema_version", 1).str("resource_id", &format!("printer:{host}:{}", printer_id(queues)))
         .str("observed_at", observed).uint("ttl_seconds", ttl).str("device", device).raw("queues", &quoted(names)).str("host", host).str("method", "ipp")
         .str("connection", attached).opt("model", model).opt("kind", receipt.then_some("receipt"));
-    // printer-state: 3 parada à espera, 4 imprimindo, 5 parada.
-    event.str("status", match numbers(attributes, "printer-state").first() { Some(3) => "idle", Some(4) => "printing", Some(5) => "stopped", _ => "unknown" });
+    // O status é o printer_state das impressoras de rede, com o nome de sempre aqui; os dois vão.
+    let state = printer_state(attributes);
+    event.str("status", state).str("printer_state", state);
+    let (names, colors, levels, types) = (texts(attributes, "marker-names"), texts(attributes, "marker-colors"), numbers(attributes, "marker-levels"), texts(attributes, "marker-types"));
+    let (mut supplies, mut kinds) = (Vec::new(), Vec::new());
+    for (index, name) in names.iter().enumerate() {
+        // marker-levels vai de 0 a 100; -1, -2 e -3 não dizem quanto: sem level_percent.
+        let (percent, state) = match levels.get(index) {
+            Some(&n) if n >= 0 => level(Some(n.into()), Some(100)),
+            _ => (None, "unknown"),
+        };
+        let named = colors.get(index).and_then(|rgb| named_colour(rgb));
+        let kind = supply_type(types.get(index).copied().unwrap_or(""));
+        let marker = supply_kind(kind, name);
+        let mut supply = Object::new();
+        supply.str("name", name).str("type", kind).opt("kind", marker).opt("color", colour(named, name).as_deref());
+        if let Some(percent) = percent { supply.uint("level_percent", percent); }
+        supply.str("state", state);
+        supplies.push(supply.finish());
+        kinds.push((marker, state));
+    }
     let reasons: Vec<&str> = texts(attributes, "printer-state-reasons").into_iter().filter(|r| *r != "none").collect();
     let mut found = errors(&reasons);
     if receipt {
         // A térmica não tem toner.
         found.retain(|e| !matches!(*e, "low_toner" | "no_toner"));
     }
-    event.raw("errors", &quoted(found)).raw("reasons", &quoted(reasons.iter().copied()));
-    let (names, colors, levels, kinds) = (texts(attributes, "marker-names"), texts(attributes, "marker-colors"), numbers(attributes, "marker-levels"), texts(attributes, "marker-types"));
-    let mut supplies = Vec::new();
-    for (index, name) in names.iter().enumerate() {
-        // marker-levels vai de 0 a 100; -1, -2 e -3 não dizem quanto.
-        let (percent, state) = match levels.get(index) {
-            Some(&n) if n >= 0 => level(Some(n.into()), Some(100)),
-            _ => (None, "unknown"),
-        };
-        let named = colors.get(index).and_then(|rgb| named_colour(rgb));
-        let mut supply = Object::new();
-        supply.str("name", name).str("type", supply_type(kinds.get(index).copied().unwrap_or("")))
-            .opt("color", colour(named, name).as_deref());
-        if let Some(percent) = percent { supply.uint("level_percent", percent); }
-        supply.str("state", state);
-        supplies.push(supply.finish());
-    }
+    // Tinta ou toner, pelo que os suprimentos dizem.
+    event.raw("errors", &quoted(marker_errors(found, &kinds))).raw("reasons", &quoted(reasons.iter().copied()));
     event.raw("supplies", &format!("[{}]", supplies.join(",")));
     let jobs: Vec<u64> = queues.iter().filter_map(|(_, a)| numbers(a, "queued-job-count").first().and_then(|n| u64::try_from(*n).ok())).collect();
     if !jobs.is_empty() {
@@ -325,12 +338,12 @@ mod tests {
 
     const USB_HP_FACT: &str = concat!(
         r#""device":"HP_Color_LaserJet_M255","queues":["HP_Color_LaserJet_M255"],"host":"caixa-1","method":"ipp","connection":"usb","#,
-        r#""model":"HP Color LaserJet Pro M255dw, hpcups 3.22.10","status":"idle","errors":["low_toner","no_paper"],"#,
+        r#""model":"HP Color LaserJet Pro M255dw, hpcups 3.22.10","status":"idle","printer_state":"idle","errors":["low_toner","no_paper"],"#,
         r#""reasons":["toner-low-report","media-empty-warning"],"#,
-        r#""supplies":[{"name":"Black Cartridge HP 206A","type":"toner","color":"black","level_percent":64,"state":"ok"},"#,
-        r#"{"name":"Cyan Cartridge HP 206A","type":"toner","color":"cyan","level_percent":9,"state":"low"},"#,
-        r#"{"name":"Magenta Cartridge HP 206A","type":"toner","color":"magenta","level_percent":0,"state":"empty"},"#,
-        r#"{"name":"Yellow Cartridge HP 206A","type":"toner","color":"yellow","state":"unknown"},"#,
+        r#""supplies":[{"name":"Black Cartridge HP 206A","type":"toner","kind":"toner","color":"black","level_percent":64,"state":"ok"},"#,
+        r#"{"name":"Cyan Cartridge HP 206A","type":"toner","kind":"toner","color":"cyan","level_percent":9,"state":"low"},"#,
+        r#"{"name":"Magenta Cartridge HP 206A","type":"toner","kind":"toner","color":"magenta","level_percent":0,"state":"empty"},"#,
+        r#"{"name":"Yellow Cartridge HP 206A","type":"toner","kind":"toner","color":"yellow","state":"unknown"},"#,
         r#"{"name":"Imaging Drum","type":"drum","state":"unknown"}],"#,
         r#""jobs":2,"accepting_jobs":true}"#);
 
@@ -392,7 +405,7 @@ mod tests {
         assert_eq!(facts.len(), 2);
         assert!(facts[0].ends_with(&format!(",{USB_HP_FACT}")), "{}", facts[0]);
         assert!(facts[1].contains(r#""resource_id":"printer:caixa-1:Fila da recepcao","#), "{}", facts[1]);
-        assert!(facts[1].ends_with(r#""device":"Fila da recepcao","queues":["Fila da recepcao"],"host":"caixa-1","method":"ipp","connection":"network","status":"stopped","errors":["offline"],"reasons":["paused"],"supplies":[]}"#), "{}", facts[1]);
+        assert!(facts[1].ends_with(r#""device":"Fila da recepcao","queues":["Fila da recepcao"],"host":"caixa-1","method":"ipp","connection":"network","status":"stopped","printer_state":"stopped","errors":["offline"],"reasons":["paused"],"supplies":[]}"#), "{}", facts[1]);
     }
 
     /// Uma fila da HP Deskjet 3510 do laboratório: o mesmo uuid no device-uri e no printer-uuid.
@@ -433,8 +446,8 @@ mod tests {
         assert!(fact.contains(&format!(r#""resource_id":"printer:mac-lab:{uuid}","#)), "{fact}");
         assert!(fact.contains(r#""device":"HP_DeskJet_3510_series","queues":["HP_DeskJet_3510_series","HP_DeskJet_3510_series_2","HP_DeskJet_3510_series_3"],"#), "{fact}");
         // USB porque duas filas são; o estado e os suprimentos da que mais disse (a dnssd); os trabalhos somados.
-        assert!(fact.contains(r#""connection":"usb","model":"HP DeskJet 3510 series","status":"idle","errors":["low_toner"],"reasons":["marker-supply-low-warning"]"#), "{fact}");
-        assert!(fact.contains(r#""name":"Tri-color Ink","type":"ink","#) && fact.contains(r#""level_percent":10,"state":"low"}]"#), "{fact}");
+        assert!(fact.contains(r#""connection":"usb","model":"HP DeskJet 3510 series","status":"idle","printer_state":"idle","errors":["low_ink"],"reasons":["marker-supply-low-warning"]"#), "{fact}");
+        assert!(fact.contains(r#""name":"Tri-color Ink","type":"ink","kind":"ink","#) && fact.contains(r#""level_percent":10,"state":"low"}]"#), "{fact}");
         assert!(fact.ends_with(r#""jobs":3}"#), "{fact}");
     }
 
@@ -464,12 +477,45 @@ mod tests {
             (0x41, "printer-make-and-model", b"EPSON TM-T20".to_vec()), (0x44, "printer-state-reasons", b"media-empty-error".to_vec()),
             (0x44, "", b"toner-empty-warning".to_vec())]])).unwrap()[0].clone());
         let fact = fact(&[&epson], "caixa-1", "t", 180);
-        assert!(fact.contains(r#""model":"EPSON TM-T20","kind":"receipt","status":"unknown","errors":["no_paper"],"#), "{fact}");
+        assert!(fact.contains(r#""model":"EPSON TM-T20","kind":"receipt","status":"unknown","printer_state":"unknown","errors":["no_paper"],"#), "{fact}");
         let text = ("Cupom".to_string(), ipp::printers(&response(&[vec![(0x45, "device-uri", b"serial:/dev/ttyS0?baud=9600".to_vec()),
             (0x41, "printer-make-and-model", b"Generic Text-Only Printer".to_vec())]])).unwrap()[0].clone());
         assert!(super::fact(&[&text], "caixa-1", "t", 180).contains(r#""kind":"receipt""#));
         let hp = ("HP".to_string(), ipp::printers(&response(&[usb_hp()])).unwrap()[0].clone());
-        assert!(!super::fact(&[&hp], "caixa-1", "t", 180).contains("kind"));
+        // A HP não é de cupom: o kind dela é o dos suprimentos, não o da impressora.
+        assert!(!super::fact(&[&hp], "caixa-1", "t", 180).contains(r#""kind":"receipt""#));
+    }
+
+    /// Uma jato de tinta USB como o cupsd do macOS a dá: marker-types no nome do Printer-MIB
+    /// (`inkCartridge`), os nomes em minúsculas, o preto vazio e nenhum nível negativo.
+    #[test]
+    fn an_inkjet_through_cups_says_ink() {
+        let int = |n: i32| n.to_be_bytes().to_vec();
+        let group = vec![
+            (0x23, "printer-state", int(4)),
+            (0x44, "printer-state-reasons", b"marker-supply-low-warning".to_vec()), (0x44, "", b"offline-report".to_vec()),
+            (0x44, "", b"media-needed".to_vec()), (0x44, "", b"toner-empty-error".to_vec()),
+            (0x45, "device-uri", b"usb://HP/Deskjet%203510%20series?serial=XX0000000000".to_vec()),
+            (0x42, "marker-names", b"tri-color ink".to_vec()), (0x42, "", b"black ink".to_vec()), (0x42, "", b"maintenance".to_vec()),
+            (0x42, "marker-colors", b"#00FFFF#FF00FF#FFFF00".to_vec()), (0x42, "", b"#000000".to_vec()), (0x42, "", b"none".to_vec()),
+            (0x21, "marker-levels", int(20)), (0x21, "", int(0)), (0x21, "", int(-2)),
+            (0x44, "marker-types", b"inkCartridge".to_vec()), (0x44, "", b"inkCartridge".to_vec()), (0x44, "", b"other".to_vec()),
+        ];
+        let queue = ("Deskjet".to_string(), ipp::printers(&response(&[group])).unwrap()[0].clone());
+        let fact = fact(&[&queue], "mac-1", "t", 180);
+        assert!(fact.contains(r#""status":"printing","printer_state":"printing","errors":["low_ink","offline","no_paper","no_ink"],"#), "{fact}");
+        assert!(fact.contains(concat!(r#""supplies":[{"name":"tri-color ink","type":"ink","kind":"ink","level_percent":20,"state":"ok"},"#,
+            r#"{"name":"black ink","type":"ink","kind":"ink","color":"black","level_percent":0,"state":"empty"},"#,
+            r#"{"name":"maintenance","type":"other","state":"unknown"}]"#)), "{fact}");
+    }
+
+    #[test]
+    fn marker_types_in_both_spellings() {
+        for (said, kind) in [("ink-cartridge", "ink"), ("inkCartridge", "ink"), ("ink", "ink"), ("ink-ribbon", "ink"), ("toner", "toner"),
+                             ("toner-cartridge", "toner"), ("tonerCartridge", "toner"), ("opc", "drum"), ("photo-conductor", "drum"),
+                             ("waste-toner", "waste_toner"), ("wasteToner", "waste_toner"), ("fuser", "fuser"), ("other", "other"), ("", "other")] {
+            assert_eq!(supply_type(said), kind, "{said}");
+        }
     }
 
     #[test]
