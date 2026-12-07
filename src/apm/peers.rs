@@ -126,6 +126,35 @@ pub(crate) struct Directory {
     /// As imagens dos contêineres de cada carga.
     images: HashMap<Target, HashSet<String>>,
     namespaces: HashSet<String>,
+    /// As NodePorts: a porta nos nós, o Service (namespace, nome) e a porta dele.
+    node_ports: Vec<(u16, String, String, u16)>,
+}
+
+/// Uma NodePort do cluster: a porta aberta em todos os nós, o Service dela e a carga que a
+/// atende, quando uma só atende.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NodePort {
+    pub port: u16,
+    pub namespace: String,
+    pub service: String,
+    pub target: Option<Target>,
+}
+
+/// Os nós do cluster, da lista de `/api/v1/nodes`: o nome e os endereços (`status.addresses`:
+/// InternalIP, ExternalIP, Hostname), cada um uma vez.
+pub(crate) fn nodes(list: &[Value]) -> Vec<(String, Vec<String>)> {
+    list.iter().filter_map(|n| {
+        let name = n.get("metadata").get("name").text()?.to_string();
+        let mut addresses: Vec<String> = Vec::new();
+        for a in n.get("status").get("addresses").items() {
+            if let Some(t) = a.get("address").text().filter(|t| !t.is_empty()) {
+                if !addresses.iter().any(|x| x == t) {
+                    addresses.push(t.to_string());
+                }
+            }
+        }
+        Some((name, addresses))
+    }).collect()
 }
 
 fn tcp(port: &Value) -> bool {
@@ -209,6 +238,9 @@ impl Directory {
             service.all.extend(slices.into_iter().flat_map(|s| s.values().flatten().cloned()));
             for p in spec.get("ports").items() {
                 let Some(port) = p.get("port").number().map(|n| n as u16) else { continue };
+                if let Some(node_port) = p.get("nodePort").number().filter(|n| *n > 0.0 && *n < 65536.0).filter(|_| tcp(p)) {
+                    d.node_ports.push((node_port as u16, namespace.to_string(), name.to_string(), port));
+                }
                 let target_port = p.get("targetPort");
                 let serves = |ports: &Vec<(u64, String)>| match (target_port.number(), target_port.text()) {
                     (Some(n), _) => ports.iter().any(|(c, _)| *c == n as u64),
@@ -228,6 +260,17 @@ impl Directory {
             d.services.insert(key, service);
         }
         d
+    }
+
+    /// As NodePorts do cluster, cada uma com a carga que a atende quando uma só atende.
+    pub(crate) fn node_ports(&self) -> Vec<NodePort> {
+        let mut out: Vec<NodePort> = self.node_ports.iter().map(|(node_port, namespace, service, port)| {
+            let target = self.services.get(&(namespace.clone(), service.clone())).and_then(|s| s.target(Some(*port)));
+            NodePort { port: *node_port, namespace: namespace.clone(), service: service.clone(), target }
+        }).collect();
+        out.sort_by(|a, b| a.port.cmp(&b.port));
+        out.dedup_by(|a, b| a.port == b.port);
+        out
     }
 
     /// A carga atende o sistema `name`? Numa porta de costume dele ou com uma imagem dele;
@@ -389,6 +432,27 @@ mod tests {
         // dois pedaços com um namespace que não existe: é um nome de fora
         assert_eq!(d.resolve("loja", "frete.com", None, None), Peer::Unknown);
         assert_eq!(d.resolve("loja", "api.correios.com.br", None, None), Peer::Unknown);
+    }
+
+    #[test]
+    fn the_node_ports_reach_the_workload_that_answers_them() {
+        let items = |t: &str| crate::json::parse(t).unwrap().get("items").items().into_iter().cloned().collect::<Vec<_>>();
+        let services = r#"{"items":[
+          {"metadata":{"name":"frete-np","namespace":"loja"},"spec":{"type":"NodePort","selector":{"app":"frete"},"ports":[{"port":80,"targetPort":8080,"nodePort":31088}]}},
+          {"metadata":{"name":"loja-np","namespace":"loja"},"spec":{"type":"NodePort","selector":{"parte":"loja"},"ports":[{"name":"http","port":80,"targetPort":"http","nodePort":30080},{"name":"dns","port":53,"protocol":"UDP","nodePort":30053}]}},
+          {"metadata":{"name":"misto-np","namespace":"loja"},"spec":{"type":"NodePort","selector":{},"ports":[{"port":80,"nodePort":30099}]}},
+          {"metadata":{"name":"frete","namespace":"loja"},"spec":{"selector":{"app":"frete"},"ports":[{"port":80}]}}
+        ]}"#;
+        let d = Directory::of(&items(PODS), &items(services), &[]);
+        let frete = Target { namespace: "loja".into(), name: "frete".into(), kind: "deployments" };
+        let web = Target { namespace: "loja".into(), name: "web".into(), kind: "deployments" };
+        assert_eq!(d.node_ports(), vec![
+            NodePort { port: 30080, namespace: "loja".into(), service: "loja-np".into(), target: Some(web) },
+            NodePort { port: 30099, namespace: "loja".into(), service: "misto-np".into(), target: None },
+            NodePort { port: 31088, namespace: "loja".into(), service: "frete-np".into(), target: Some(frete) },
+        ]);
+        let list = items(r#"{"items":[{"metadata":{"name":"no-1"},"status":{"addresses":[{"type":"InternalIP","address":"192.168.0.10"},{"type":"Hostname","address":"no-1"},{"type":"Hostname","address":"no-1"}]}},{"status":{}}]}"#);
+        assert_eq!(nodes(&list), vec![("no-1".to_string(), vec!["192.168.0.10".to_string(), "no-1".to_string()])]);
     }
 
     #[test]

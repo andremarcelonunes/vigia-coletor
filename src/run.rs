@@ -70,6 +70,11 @@ impl Running {
             (dropped + s.dropped, pending + s.pending_bytes())
         })
     }
+
+    /// Eventos à espera de entrega, em todas as filas.
+    pub fn queued_events(&self) -> u64 {
+        self.spools.iter().map(|s| s.lock().unwrap_or_else(|e| e.into_inner()).pending_events()).sum()
+    }
 }
 
 struct Shared {

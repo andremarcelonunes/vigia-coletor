@@ -15,10 +15,12 @@
 //! cabeçalho, parâmetro ou valor de SQL: o Beyla não os põe nas métricas, e a rota é
 //! generalizada de novo aqui (`route`).
 
+pub(crate) mod containers;
 pub(crate) mod expo;
 pub(crate) mod health;
 pub(crate) mod peers;
 pub(crate) mod preflight;
+pub(crate) mod processes;
 pub(crate) mod profile;
 pub(crate) mod route;
 
@@ -219,6 +221,37 @@ pub(crate) trait PartOf {
     fn machine(&self) -> Option<(&str, &str)> {
         None
     }
+
+    /// Numa máquina com `apm.include_containers = docker`: onde roda o processo de uma série.
+    fn container(&mut self, _labels: &BTreeMap<String, String>) -> Seen {
+        Seen::Host
+    }
+
+    /// Numa máquina com `apm.include_containers = docker`: o contêiner que publica a porta.
+    fn published(&mut self, _port: u16) -> Option<String> {
+        None
+    }
+
+    /// Os fatos de mais a mandar neste ciclo, além das janelas (`apm.nodeports` no cluster).
+    fn more_facts(&mut self, _apm: &Apm, _at: SystemTime) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// O que houver para dizer no log, uma vez.
+    fn said(&mut self) -> Option<String> {
+        None
+    }
+}
+
+/// Onde roda o processo de uma série numa máquina com `apm.include_containers = docker`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Seen {
+    /// Na máquina: o serviço que o Beyla deu.
+    Host,
+    /// Num pod de um cluster da máquina: fica de fora.
+    Skip,
+    /// Num contêiner fora do Kubernetes: o serviço é o nome dele.
+    Named(String),
 }
 
 /// Uma máquina Linux comum com o Beyla ao lado, sem cluster: o serviço é o `service_name` do
@@ -228,20 +261,39 @@ pub(crate) trait PartOf {
 pub(crate) struct Machine {
     pub name: String,
     pub application: String,
+    /// Com `apm.include_containers = docker`: onde roda cada processo e o nome dos contêineres.
+    pub containers: Option<containers::Containers>,
+    told: bool,
+}
+
+/// Um host é o loopback?
+fn loopback(host: &str) -> bool {
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    bare == "localhost" || bare.ends_with(".localhost") || bare.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 impl Machine {
     pub(crate) fn new(apm: &Apm) -> Machine {
         let name = preflight::hostname();
-        Machine { application: apm.application.clone().unwrap_or_else(|| name.clone()), name }
+        let containers = apm.docker_only.then(|| containers::Containers::new(std::path::Path::new("/proc"), &apm.docker_socket));
+        Machine { application: apm.application.clone().unwrap_or_else(|| name.clone()), name, containers, told: false }
+    }
+
+    /// Só o nome e a aplicação, sem os contêineres.
+    pub(crate) fn plain(name: &str, application: &str) -> Machine {
+        Machine { name: name.to_string(), application: application.to_string(), containers: None, told: false }
+    }
+
+    /// O host é esta máquina: o loopback ou o nome dela.
+    fn local(&self, host: &str) -> bool {
+        let host = host.trim().trim_end_matches('.');
+        loopback(&host.to_ascii_lowercase()) || host.eq_ignore_ascii_case(&self.name)
     }
 
     /// O destino pelo endereço: `host:porta`, ou só o host sem porta.
     fn address(&self, host: &str, port: Option<u16>) -> String {
         let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
-        let bare = host.trim_start_matches('[').trim_end_matches(']');
-        let loopback = bare == "localhost" || bare.ends_with(".localhost") || bare.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
-        let host = if loopback { self.name.to_ascii_lowercase() } else { host };
+        let host = if loopback(&host) { self.name.to_ascii_lowercase() } else { host };
         match port {
             Some(p) => format!("{host}:{p}"),
             None => host,
@@ -256,6 +308,38 @@ impl PartOf for Machine {
 
     fn machine(&self) -> Option<(&str, &str)> {
         Some((&self.name, &self.application))
+    }
+
+    fn container(&mut self, labels: &BTreeMap<String, String>) -> Seen {
+        let Some(c) = self.containers.as_mut() else { return Seen::Host };
+        let Some(pid) = containers::pid_of(labels) else {
+            // Sem o pid não se sabe onde roda: o que diz que é de contêiner fica de fora.
+            return if contained(labels) { Seen::Skip } else { Seen::Host };
+        };
+        match c.place_of(pid) {
+            containers::Place::Host => Seen::Host,
+            containers::Place::Pod => Seen::Skip,
+            containers::Place::Container(id) => Seen::Named(c.name(&id)),
+        }
+    }
+
+    fn published(&mut self, port: u16) -> Option<String> {
+        self.containers.as_mut()?.published(port)
+    }
+
+    fn said(&mut self) -> Option<String> {
+        let why = self.containers.as_ref()?.said.clone();
+        match why {
+            Some(w) if !self.told => {
+                self.told = true;
+                Some(w)
+            }
+            Some(_) => None,
+            None => {
+                self.told = false;
+                None
+            }
+        }
     }
 }
 
@@ -278,6 +362,9 @@ pub(crate) struct Workloads {
     cache: HashMap<(String, String, String), (Instant, Option<String>)>,
     /// Os pods e Services do cluster, e quando foram lidos.
     directory: Option<(Instant, Directory)>,
+    /// Os nós do cluster, lidos com a lista de pods e Services; e se ainda não foram ditos.
+    nodes: Vec<(String, Vec<String>)>,
+    nodes_new: bool,
     log: Arc<dyn Fn(&str) + Send + Sync>,
     said: bool,
     said_peers: bool,
@@ -287,7 +374,7 @@ pub(crate) struct Workloads {
 impl Workloads {
     pub(crate) fn new(k: &Kubernetes, log: Arc<dyn Fn(&str) + Send + Sync>) -> Option<Workloads> {
         match crate::kubernetes::Api::new(k) {
-            Ok(api) => Some(Workloads { api, cache: HashMap::new(), directory: None, log, said: false, said_peers: false, said_slices: false }),
+            Ok(api) => Some(Workloads { api, cache: HashMap::new(), directory: None, nodes: Vec::new(), nodes_new: false, log, said: false, said_peers: false, said_slices: false }),
             Err(e) => {
                 log(&format!("apm: the cluster API cannot be used to read app.kubernetes.io/part-of ({e}); the namespace is the application"));
                 None
@@ -323,6 +410,24 @@ impl PartOf for Workloads {
     }
 
     fn peer(&mut self, namespace: &str, host: &str, port: Option<u16>, system: Option<&str>) -> Peer {
+        self.refresh();
+        self.directory.as_ref().map(|(_, d)| d.resolve(namespace, host, port, system)).unwrap_or(Peer::Unknown)
+    }
+
+    fn more_facts(&mut self, apm: &Apm, at: SystemTime) -> Vec<String> {
+        self.refresh();
+        if !self.nodes_new {
+            return Vec::new();
+        }
+        self.nodes_new = false;
+        let Some((_, d)) = &self.directory else { return Vec::new() };
+        vec![nodeports_fact(apm, at, &self.nodes, &d.node_ports())]
+    }
+}
+
+impl Workloads {
+    /// Relê os pods, os Services, as EndpointSlices e os nós, a cada `PEERS_TTL`.
+    fn refresh(&mut self) {
         if self.directory.as_ref().is_none_or(|(at, _)| at.elapsed() >= PEERS_TTL) {
             let deadline = Instant::now() + Duration::from_secs(20);
             let read = self.api.list("/api/v1/pods?fieldSelector=status.phase%3DRunning", deadline)
@@ -346,6 +451,10 @@ impl PartOf for Workloads {
                         self.said_peers = false;
                     }
                     self.directory = Some((Instant::now(), Directory::of(&pods, &services, &slices)));
+                    // Os nós, para as NodePorts: sem eles (um papel antigo), nada se diz delas.
+                    if let Ok(list) = self.api.list("/api/v1/nodes", deadline) {
+                        (self.nodes, self.nodes_new) = (peers::nodes(&list), true);
+                    }
                 }
                 Err(e) => {
                     if !self.said_peers {
@@ -358,8 +467,31 @@ impl PartOf for Workloads {
                 }
             }
         }
-        self.directory.as_ref().map(|(_, d)| d.resolve(namespace, host, port, system)).unwrap_or(Peer::Unknown)
     }
+}
+
+/// O fato `apm.nodeports`: os nós do cluster e cada NodePort com o Service e a carga que a
+/// atende, para o vigia ligar a chamada de uma máquina a `nó:porta` ao serviço do cluster.
+pub(crate) fn nodeports_fact(apm: &Apm, at: SystemTime, nodes: &[(String, Vec<String>)], ports: &[peers::NodePort]) -> String {
+    let nodes: Vec<String> = nodes.iter().map(|(name, addresses)| {
+        let list: Vec<String> = addresses.iter().map(|a| { let mut s = String::new(); crate::json::text(&mut s, a); s }).collect();
+        let mut o = Object::new();
+        o.str("name", name).raw("addresses", &format!("[{}]", list.join(",")));
+        o.finish()
+    }).collect();
+    let ports: Vec<String> = ports.iter().map(|p| {
+        let mut o = Object::new();
+        o.uint("port", u64::from(p.port)).str("protocol", "TCP").str("namespace", &p.namespace).str("service", &p.service);
+        if let Some(t) = &p.target {
+            o.str("workload_namespace", &t.namespace).str("workload", &t.name);
+        }
+        o.finish()
+    }).collect();
+    let mut o = Object::new();
+    o.str("type", "apm.nodeports").uint("schema_version", 1).str("resource_id", &format!("apm-nodeports:{}", apm.cluster))
+        .str("observed_at", &rfc3339(at)).uint("ttl_seconds", PEERS_TTL.as_secs() * 3).str("cluster", &apm.cluster)
+        .raw("nodes", &format!("[{}]", nodes.join(","))).raw("ports", &format!("[{}]", ports.join(",")));
+    o.finish()
 }
 
 fn label<'a>(labels: &'a BTreeMap<String, String>, name: &str) -> &'a str {
@@ -474,7 +606,7 @@ pub(crate) struct Windowed {
 pub(crate) fn aggregate(apm: &Apm, now: &Scrape, before: &Scrape, cluster: &mut dyn PartOf) -> Windowed {
     let mut out = Windowed::default();
     // Numa máquina sem cluster os namespaces não existem: tudo o que o Beyla mede é observado.
-    let on_machine = cluster.machine().map(|(name, application)| Machine { name: name.to_string(), application: application.to_string() });
+    let on_machine = cluster.machine().map(|(name, application)| Machine::plain(name, application));
     let observed = |apm: &Apm, namespace: &str| on_machine.is_some() || watched(apm, namespace);
     // Quem é cada serviço pelo nome que o Beyla dá no grafo (`service_name` e
     // `service_namespace`), e pela carga (namespace e nome): a carga, o namespace e a aplicação.
@@ -484,10 +616,11 @@ pub(crate) fn aggregate(apm: &Apm, now: &Scrape, before: &Scrape, cluster: &mut 
         if !(SERVER.contains(&name.as_str()) || CLIENT_HTTP.contains(&name.as_str()) || name == CLIENT_DB || CLIENT_QUEUE.contains(&name.as_str())) {
             continue;
         }
-        if on_machine.is_some() && !apm.include_containers && contained(labels) {
-            continue;
-        }
-        if let Some(me) = who(labels, cluster) {
+        let Some(renamed) = machine_place(apm, on_machine.is_some(), labels, cluster) else { continue };
+        if let Some(mut me) = who(labels, cluster) {
+            if let Some(n) = renamed {
+                me.service = n;
+            }
             known.entry((label(labels, "service_name").to_string(), label(labels, "service_namespace").to_string())).or_insert_with(|| me.clone());
             by_workload.entry((me.namespace.clone(), me.service.clone())).or_insert(me);
         }
@@ -508,10 +641,11 @@ pub(crate) fn aggregate(apm: &Apm, now: &Scrape, before: &Scrape, cluster: &mut 
         if !(server || client_http || db || queue) {
             continue;
         }
-        if on_machine.is_some() && !apm.include_containers && contained(labels) {
-            continue;
+        let Some(renamed) = machine_place(apm, on_machine.is_some(), labels, cluster) else { continue };
+        let Some(mut me) = who(labels, cluster) else { continue };
+        if let Some(n) = renamed {
+            me.service = n;
         }
-        let Some(me) = who(labels, cluster) else { continue };
         if !observed(apm, &me.namespace) {
             continue;
         }
@@ -549,7 +683,9 @@ pub(crate) fn aggregate(apm: &Apm, now: &Scrape, before: &Scrape, cluster: &mut 
             } else if !(db || queue) && !internal(host) {
                 Edge { from: me, to_service: host.to_ascii_lowercase(), to_namespace: None, to_application: None, kind: "external" }
             } else {
-                Edge { from: me, to_service: m.address(host, port), to_namespace: None, to_application: None, kind }
+                // Uma porta da máquina que um contêiner publica: a ligação vai para ele.
+                let to = if apm.docker_only && m.local(host) { port.and_then(|p| cluster.published(p)) } else { None };
+                Edge { from: me, to_service: to.unwrap_or_else(|| m.address(host, port)), to_namespace: None, to_application: None, kind }
             };
             out.edges.entry(edge).or_default().add(&w, error);
             continue;
@@ -628,6 +764,25 @@ pub(crate) fn aggregate(apm: &Apm, now: &Scrape, before: &Scrape, cluster: &mut 
     out
 }
 
+/// Se uma série entra numa máquina, e com que nome: `None` fica de fora (um pod, ou um
+/// contêiner sem `apm.include_containers`); `Some(Some(nome))` é um contêiner, pelo nome dele.
+fn machine_place(apm: &Apm, on_machine: bool, labels: &BTreeMap<String, String>, cluster: &mut dyn PartOf) -> Option<Option<String>> {
+    if !on_machine {
+        return Some(None);
+    }
+    if apm.docker_only {
+        return match cluster.container(labels) {
+            Seen::Skip => None,
+            Seen::Host => Some(None),
+            Seen::Named(n) => Some(Some(n)),
+        };
+    }
+    if !apm.include_containers && contained(labels) {
+        return None;
+    }
+    Some(None)
+}
+
 fn who_json(w: &Who) -> String {
     let mut o = Object::new();
     o.str("service", &w.service).str("namespace", &w.namespace).str("application", &w.application);
@@ -683,6 +838,27 @@ fn local_services(s: &Scrape, part_of: &mut dyn PartOf) -> std::collections::BTr
         .filter_map(|(_, labels)| who(labels, part_of)).map(|w| (w.namespace, w.service)).collect()
 }
 
+/// O serviço de cada processo que o Beyla vê, pelo pid do rótulo `instance`: o nome do
+/// contêiner, com `apm.include_containers = docker`, senão o `service_name`.
+fn services_by_pid(s: &Scrape, part_of: &mut dyn PartOf) -> BTreeMap<u32, String> {
+    let mut out = BTreeMap::new();
+    for (_, labels) in s.histograms.keys() {
+        let Some(pid) = containers::pid_of(labels) else { continue };
+        if out.contains_key(&pid) {
+            continue;
+        }
+        let name = match part_of.container(labels) {
+            Seen::Named(n) => n,
+            Seen::Skip => continue,
+            Seen::Host => label(labels, "service_name").to_string(),
+        };
+        if !name.is_empty() {
+            out.insert(pid, name);
+        }
+    }
+    out
+}
+
 /// A API do cluster pela conta de serviço do pod, quando o coletor roda dentro de um.
 pub(crate) fn in_cluster(apm: &Apm) -> Option<Kubernetes> {
     let account = std::path::Path::new(crate::config::SERVICE_ACCOUNT);
@@ -711,6 +887,8 @@ pub(crate) struct Monitor {
     pub(crate) local: Arc<std::sync::Mutex<std::collections::BTreeSet<(String, String)>>>,
     /// Como estão o Beyla e o perfilador, para o estado que o coletor diz ao vigia.
     pub(crate) health: Arc<health::Health>,
+    /// Numa máquina: os processos que mais usam a CPU, para o perfil de qualquer um.
+    top: Option<processes::Top>,
 }
 
 impl Monitor {
@@ -727,7 +905,9 @@ impl Monitor {
             },
         };
         let health = Arc::new(health::Health::new(apm.profiles.is_some(), std::time::Instant::now()));
-        Monitor { apm, agent, before: None, part_of, log, said: None, local: Arc::default(), health }
+        let proc = std::path::Path::new("/proc");
+        let top = (cluster.is_none() && proc.join("self").join("stat").exists()).then(|| processes::Top::new(proc));
+        Monitor { apm, agent, before: None, part_of, log, said: None, local: Arc::default(), health, top }
     }
 
     fn read(&self) -> Result<String, String> {
@@ -764,6 +944,20 @@ impl Monitor {
             let w = aggregate(&self.apm, &now, before, self.part_of.as_mut());
             for fact in facts(&self.apm, &w, at, window) {
                 emit(fact);
+            }
+        }
+        for fact in self.part_of.more_facts(&self.apm, at) {
+            emit(fact);
+        }
+        if let Some(why) = self.part_of.said() {
+            (self.log)(&why);
+        }
+        if let (Some(top), Some((node, _))) = (self.top.as_mut(), self.part_of.machine()) {
+            let busy = top.sample();
+            if !busy.is_empty() {
+                let node = node.to_string();
+                let services = services_by_pid(&now, self.part_of.as_mut());
+                emit(processes::fact(&self.apm.cluster, &node, self.apm.every * 3, at, &busy, &services));
             }
         }
         self.before = Some((now, at));

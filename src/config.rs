@@ -119,6 +119,11 @@ pub struct Apm {
     /// `container_*` ficam de fora, para o pod não contar duas vezes (a da máquina e a do
     /// cluster). No Kubernetes não se usa.
     pub include_containers: bool,
+    /// Com `apm.include_containers = docker`: entram só os contêineres fora do Kubernetes, e os
+    /// pods de um cluster da máquina ficam de fora pelo cgroup do processo; cada contêiner com o
+    /// nome que o Docker dá (`apm.docker_socket`, por omissão `/var/run/docker.sock`).
+    pub docker_only: bool,
+    pub docker_socket: std::path::PathBuf,
     /// Onde o coletor recebe do perfilador eBPF as pilhas (OTLP/HTTP em JSON), só em
     /// 127.0.0.1; `None` com `apm.profiles = no`.
     pub profiles: Option<SocketAddr>,
@@ -593,7 +598,7 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
             "discovery.network", "discovery.every", "discovery.source", "discovery.key", "discovery.key_file", "discovery.snmp", "discovery.snmp_community", "discovery.ports",
             "discovery.printers", "host_printers", "host_usb", "heartbeat", "host_metrics", "host_inventory", "discovery",
             "kubernetes.every", "kubernetes.api", "kubernetes.token_file", "kubernetes.ca_file", "kubernetes.namespaces", "kubernetes.cluster", "kubernetes.source", "kubernetes.key", "kubernetes.key_file",
-            "apm.enabled", "apm.metrics_url", "apm.every", "apm.namespaces", "apm.exclude_namespaces", "apm.cluster", "apm.application", "apm.include_containers", "apm.source", "apm.key", "apm.key_file", "apm.allow_remote", "apm.profiles", "apm.profiles_listen", "apm.profiles_hz",
+            "apm.enabled", "apm.metrics_url", "apm.every", "apm.namespaces", "apm.exclude_namespaces", "apm.cluster", "apm.application", "apm.include_containers", "apm.docker_socket", "apm.source", "apm.key", "apm.key_file", "apm.allow_remote", "apm.profiles", "apm.profiles_listen", "apm.profiles_hz",
         ];
         // Os arquivos são numerados: file.1.path, file.1.match, file.1.severity.
         let numbered = key.strip_prefix("file.").and_then(|r| r.split_once('.')).is_some_and(|(n, f)| n.parse::<u32>().is_ok() && matches!(f, "path" | "match" | "exclude" | "severity"));
@@ -1258,11 +1263,16 @@ fn apm_of(get: &Lookup, telemetry_input: &dyn Fn(&str) -> Result<Input, Invalid>
         return Err(Invalid(format!("`apm.application`: {a:?} is not a name: letters, digits, '_', '-' or '.', up to 64")));
     }
     // O perfil sob demanda: as pilhas chegam do perfilador ao lado, só pelo loopback.
-    let include_containers = match get("apm.include_containers").as_deref() {
-        None | Some("no") => false,
-        Some("yes") => true,
-        Some(other) => return Err(Invalid(format!("`apm.include_containers`: {other:?} is not yes or no"))),
+    let (include_containers, docker_only) = match get("apm.include_containers").as_deref() {
+        None | Some("no") => (false, false),
+        Some("yes") => (true, false),
+        Some("docker") => (true, true),
+        Some(other) => return Err(Invalid(format!("`apm.include_containers`: {other:?} is not yes, no or docker"))),
     };
+    let docker_socket = std::path::PathBuf::from(get("apm.docker_socket").unwrap_or_else(|| "/var/run/docker.sock".into()));
+    if !docker_socket.is_absolute() {
+        return Err(Invalid(format!("`apm.docker_socket`: {:?} is not an absolute path", docker_socket.display().to_string())));
+    }
     let profiles = match get("apm.profiles").as_deref() {
         None | Some("yes") => {
             let listen = get("apm.profiles_listen").unwrap_or_else(|| "127.0.0.1:9401".into());
@@ -1282,7 +1292,7 @@ fn apm_of(get: &Lookup, telemetry_input: &dyn Fn(&str) -> Result<Input, Invalid>
             _ => return Err(Invalid(format!("`apm.profiles_hz`: {v:?} is not a number of samples per second from 1 to 1000"))),
         },
     };
-    Ok(Some(Apm { every, metrics_url, namespaces, exclude_namespaces, cluster, application, include_containers, profiles, profiles_hz, input: telemetry_input("apm")? }))
+    Ok(Some(Apm { every, metrics_url, namespaces, exclude_namespaces, cluster, application, include_containers, docker_only, docker_socket, profiles, profiles_hz, input: telemetry_input("apm")? }))
 }
 
 type Lookup<'a> = dyn Fn(&str) -> Option<String> + 'a;

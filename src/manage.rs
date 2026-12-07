@@ -415,6 +415,8 @@ impl Manager {
             o.str("error", &error);
         }
         o.uint("received", received).uint("sent", sent).uint("dropped", dropped).uint("queued_bytes", queued);
+        // Quantos eventos esperam na fila: o vigia mostra quando o coletor deixa de falar com ele.
+        o.uint("queued_events", self.running.as_ref().map(|r| r.queued_events()).unwrap_or(0));
         o.finish()
     }
 
@@ -798,6 +800,7 @@ mod tests {
             assert_eq!((name.as_str(), key.as_str()), ("k8s-apm", "vgk_apm"));
             let status = crate::json::parse(status).unwrap();
             assert!(status.get("error").text().is_some_and(|e| e.starts_with("APM: Beyla sem resposta em http://127.0.0.1:1/metrics")), "{status:?}");
+            assert_eq!(status.get("queued_events").number(), Some(0.0), "{status:?}");
         }
         // o que o vigia respondeu não é aplicado: o coletor não é gerido de longe
         assert!(m.applied() == 0 && m.config().syslog.is_none());

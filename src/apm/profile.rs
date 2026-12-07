@@ -289,14 +289,18 @@ pub(crate) fn stacks(request: &Value) -> Vec<Stack> {
     out
 }
 
-/// Um pedido de perfil, como o vigia o entrega.
-#[derive(Debug, Clone, PartialEq)]
+/// Um pedido de perfil, como o vigia o entrega. Numa máquina, `pid` ou `process` pedem um
+/// processo qualquer dela (também um que não atende nada que o Beyla veja), pelo pid ou pelo
+/// nome do executável, em vez do serviço.
+#[derive(Debug, Clone, PartialEq, Default)]
 pub(crate) struct Request {
     pub id: String,
     pub cluster: String,
     pub namespace: String,
     pub service: String,
     pub seconds: u64,
+    pub pid: u32,
+    pub process: String,
 }
 
 /// Os pedidos de perfil de uma resposta de `/collectors/{name}/requests`: os que se leem, e
@@ -313,12 +317,16 @@ pub(crate) fn requests(body: &str, machine: bool) -> (Vec<Request>, Vec<(String,
         let text = |k: &str| r.get(k).text().unwrap_or("").to_string();
         let seconds = r.get("seconds").number().unwrap_or(30.0);
         let (namespace, service) = (text("namespace"), text("service"));
-        if service.is_empty() || (namespace.is_empty() && !machine) {
+        let pid = r.get("pid").number().filter(|n| *n >= 1.0 && *n <= u32::MAX as f64).map(|n| n as u32).unwrap_or(0);
+        let process = text("process");
+        if (pid > 0 || !process.is_empty()) && !machine {
+            bad.push((id, "o perfil de um processo pelo pid ou pelo nome é só numa máquina; no Kubernetes, é por serviço".into()));
+        } else if service.is_empty() || (namespace.is_empty() && !machine) {
             bad.push((id, "o pedido não diz o serviço e o namespace".into()));
         } else if !(SECONDS.0 as f64..=SECONDS.1 as f64).contains(&seconds) {
             bad.push((id, format!("{seconds} s está fora do que se pede: de {} a {} s", SECONDS.0, SECONDS.1)));
         } else {
-            ok.push(Request { id, cluster: text("cluster"), namespace, service, seconds: seconds as u64 });
+            ok.push(Request { id, cluster: text("cluster"), namespace, service, seconds: seconds as u64, pid, process });
         }
     }
     (ok, bad)
@@ -357,6 +365,9 @@ impl Window {
     fn wants(&self, s: &Stack, unit: Option<&mut dyn FnMut(u32) -> Option<String>>) -> bool {
         let service = &self.request.service;
         match unit {
+            // Um processo pedido pelo pid, ou pelo nome do executável.
+            Some(_) if self.request.pid > 0 => s.pid == self.request.pid,
+            Some(_) if !self.request.process.is_empty() => s.executable == self.request.process,
             Some(unit) => s.workloads.iter().any(|w| w == service) || s.executable == *service || (s.pid > 0 && unit(s.pid).as_deref() == Some(service.as_str())),
             None => (!s.container.is_empty() && self.containers.contains(&s.container))
                 || (s.namespace == self.request.namespace && s.workloads.iter().any(|w| w == service)),
@@ -457,6 +468,9 @@ pub(crate) fn fact(r: &Request, cluster: &str, hz: u32, at: SystemTime, samples:
         .str("observed_at", &crate::event::rfc3339(SystemTime::now())).str("request_id", &r.id).str("cluster", cluster)
         .str("namespace", &r.namespace).str("service", &r.service).str("at", &crate::event::rfc3339(at)).uint("seconds", r.seconds)
         .uint("samples", samples).uint("hz", u64::from(hz)).str("state", state);
+    if r.pid > 0 {
+        o.uint("pid", u64::from(r.pid));
+    }
     if let Some(reason) = reason {
         o.str("reason", reason);
     }
@@ -672,7 +686,7 @@ impl Poller {
         };
         let (asked, bad) = requests(&body, self.machine);
         for (id, why) in bad {
-            let r = Request { id, cluster: self.cluster.clone(), namespace: String::new(), service: String::new(), seconds: 0 };
+            let r = Request { id, cluster: self.cluster.clone(), ..Request::default() };
             emit(fact(&r, &self.cluster, self.hz, now, 0, "failed", Some(&why), &empty(""), None));
         }
         for r in asked {

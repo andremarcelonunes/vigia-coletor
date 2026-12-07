@@ -81,7 +81,7 @@ fn t(secs: u64) -> SystemTime {
 }
 
 fn window(containers: &[&str], start: u64, seconds: u64) -> Window {
-    Window::new(Request { id: "p-1".into(), cluster: "lab".into(), namespace: "loja".into(), service: "frete".into(), seconds },
+    Window::new(Request { id: "p-1".into(), cluster: "lab".into(), namespace: "loja".into(), service: "frete".into(), seconds, ..Default::default() },
                 t(start), containers.iter().map(|c| c.to_string()).collect())
 }
 
@@ -121,7 +121,7 @@ fn the_profiler_0_166_puts_resource_attributes_in_the_dictionary() {
     // um perfil do coredns pelo id do contêiner leva as duas amostras, com quadros de verdade
     let mut p = Profiles::default();
     let start = 1_796_565_750;
-    p.open.push(Window::new(Request { id: "p-2".into(), cluster: "lab".into(), namespace: "kube-system".into(), service: "coredns".into(), seconds: 30 },
+    p.open.push(Window::new(Request { id: "p-2".into(), cluster: "lab".into(), namespace: "kube-system".into(), service: "coredns".into(), seconds: 30, ..Default::default() },
                             t(start), [COREDNS.to_string()].into()));
     p.ingest(&s, t(start + 10));
     let done = p.due(t(start + 30) + LAG);
@@ -150,7 +150,7 @@ fn a_stack_too_deep_keeps_the_leaf_and_still_goes_as_an_object() {
     }
     assert_eq!(depth, MAX_DEPTH);
     assert_eq!(node.value, 2);
-    let r = Request { id: "p".into(), cluster: "lab".into(), namespace: "loja".into(), service: "frete".into(), seconds: 30 };
+    let r = Request { id: "p".into(), cluster: "lab".into(), namespace: "loja".into(), service: "frete".into(), seconds: 30, ..Default::default() };
     let fact = fact(&r, "lab", 19, t(0), 2, "done", None, &root.json("frete", MAX_FRAMES), None);
     // ficam os 99 quadros mais perto da folha: f201 a f299
     assert!(fact.contains(r#""name":"f299""#) && fact.contains(r#""name":"f201""#) && !fact.contains(r#""name":"f200""#));
@@ -248,7 +248,7 @@ fn requests_are_read_and_bad_ones_answered() {
         {"id":"x","kind":"other"},
         {"id":"p-2","kind":"profile","cluster":"lab","namespace":"loja","seconds":30},
         {"id":"p-3","kind":"profile","cluster":"lab","namespace":"loja","service":"frete","seconds":3600}]}"#, false);
-    assert_eq!(ok, [Request { id: "p-1".into(), cluster: "lab".into(), namespace: "loja".into(), service: "frete".into(), seconds: 30 }]);
+    assert_eq!(ok, [Request { id: "p-1".into(), cluster: "lab".into(), namespace: "loja".into(), service: "frete".into(), seconds: 30, ..Default::default() }]);
     assert_eq!(bad.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["p-2", "p-3"]);
     assert_eq!(requests("", false).0.len() + requests("{}", false).0.len(), 0);
 }
@@ -426,7 +426,7 @@ fn the_wait_tree_is_in_milliseconds_and_without_the_extension_it_is_unsupported(
     let f = crate::json::parse(&finished(&window(&[FRETE], 1000, 10), "lab", 19)).unwrap();
     assert_eq!((f.get("state").text(), f.get("offcpu_state").text()), (Some("unsupported"), Some("unsupported")));
     // um pedido recusado não diz espera nenhuma
-    let r = Request { id: "p".into(), cluster: "lab".into(), namespace: "loja".into(), service: "frete".into(), seconds: 30 };
+    let r = Request { id: "p".into(), cluster: "lab".into(), namespace: "loja".into(), service: "frete".into(), seconds: 30, ..Default::default() };
     assert!(!fact(&r, "lab", 19, t(0), 0, "failed", Some("x"), &empty("frete"), None).contains("offcpu"));
 }
 
@@ -449,7 +449,7 @@ fn the_profiler_0_166_with_offcpu_gives_a_second_tree_in_milliseconds() {
     assert!(s.iter().filter(|s| !s.off_cpu).all(|s| s.values.is_empty() && s.container == COREDNS_OFFCPU));
     let mut p = Profiles::default();
     let start = 1_796_594_345;
-    p.open.push(Window::new(Request { id: "p-3".into(), cluster: "lab".into(), namespace: "kube-system".into(), service: "coredns".into(), seconds: 30 },
+    p.open.push(Window::new(Request { id: "p-3".into(), cluster: "lab".into(), namespace: "kube-system".into(), service: "coredns".into(), seconds: 30, ..Default::default() },
                             t(start), [COREDNS_OFFCPU.to_string()].into()));
     p.ingest(&s, t(start + 10));
     let w = p.due(t(start + 30) + LAG).remove(0);
@@ -460,4 +460,33 @@ fn the_profiler_0_166_with_offcpu_gives_a_second_tree_in_milliseconds() {
     assert!(fact.contains(r#""offcpu_state":"done","offcpu":{"name":"coredns","value":34,"children":[{"name":"runtime.mstart","value":34,"#), "{fact}");
     assert!(fact.contains(r#""name":"futex_wait","value":34,"#) && !fact.contains(r#""name":"ep_poll""#), "{fact}");
     assert!(crate::json::is_object(&fact));
+}
+
+#[test]
+fn on_a_machine_a_process_is_profiled_by_its_pid_or_its_executable() {
+    let body = r#"{"requests":[
+        {"id":"p-1","kind":"profile","cluster":"vm-1","service":"python3.12","seconds":10,"pid":48213,"process":"python3.12"},
+        {"id":"p-2","kind":"profile","cluster":"vm-1","service":"java","seconds":10,"process":"java"},
+        {"id":"p-3","kind":"profile","cluster":"vm-1","service":"pid 1","seconds":10,"pid":1}]}"#;
+    // No Kubernetes, o perfil de um processo é recusado: lá é por serviço.
+    let (asked, bad) = requests(body, false);
+    assert!(asked.is_empty());
+    assert!(bad.iter().all(|(_, why)| why.contains("só numa máquina")), "{bad:?}");
+    let (asked, bad) = requests(body, true);
+    assert!(bad.is_empty());
+    assert_eq!((asked[0].pid, asked[0].process.as_str(), asked[1].pid, asked[2].pid), (48213, "python3.12", 0, 1));
+    let proc = std::env::temp_dir().join(format!("vigia-proc-pid-{}", std::process::id()));
+    std::fs::create_dir_all(&proc).unwrap();
+    let mut p = Profiles { open: Vec::new(), machine: Some(proc.clone()) };
+    for r in asked {
+        p.open.push(Window::new(r, t(1000), HashSet::new()));
+    }
+    let v = crate::json::parse(&recorded(1_000_000_000_000)).unwrap();
+    p.ingest(&stacks(&v), t(1005));
+    // o python pelo pid, o java pelo executável, o pid 1 sem pilha nenhuma
+    assert_eq!((p.open[0].samples, p.open[1].samples, p.open[2].samples), (4, 1, 0));
+    let f = crate::json::parse(&finished(&p.open[0], "vm-1", 19)).unwrap();
+    assert_eq!((f.get("pid").number(), f.get("service").text()), (Some(48213.0), Some("python3.12")));
+    assert!(crate::json::parse(&finished(&p.open[1], "vm-1", 19)).unwrap().get("pid").is_null());
+    std::fs::remove_dir_all(proc).ok();
 }

@@ -403,7 +403,8 @@ apm.namespaces = loja, pag*                        # vazio, todos menos os de si
 apm.exclude_namespaces = *-test
 apm.cluster = prd                                  # por omissão o site, senão o nome do coletor
 apm.application = erp                              # só fora do Kubernetes; por omissão o nome da máquina
-apm.include_containers = no                        # só fora do Kubernetes; yes inclui os processos em contêineres
+apm.include_containers = no                        # só fora do Kubernetes; yes inclui os processos em contêineres; docker, só os do Docker
+apm.docker_socket = /var/run/docker.sock           # com docker: onde perguntar o nome dos contêineres
 ```
 
 Os namespaces de sistema (`kube-system`, `kube-public`, `kube-node-lease` e `*-system`) ficam
@@ -574,6 +575,32 @@ mesmo pod não contar duas vezes numa máquina que também roda o APM do Kuberne
 exclui (`containers_only` em `exclude_instrument`) e, por garantia, o coletor descarta toda
 série com rótulo `k8s_*` ou `container_*`. `apm.include_containers = yes` os inclui (e se tira
 a entrada `containers_only` do `vigia-beyla.yaml`).
+`apm.include_containers = docker` inclui os contêineres do Docker (ou de outro runtime fora do
+Kubernetes) e deixa os pods de fora: o rótulo `instance` de cada série é `<máquina>:<pid>`, e o
+cgroup do processo (`/proc/<pid>/cgroup`) diz onde ele roda: debaixo de `kubepods`, um pod, que
+fica de fora; num escopo de contêiner (`docker-<id>.scope`, `/docker/<id>`, `libpod-<id>.scope`,
+`nerdctl-<id>.scope`), um contêiner. O serviço de um contêiner é o do Compose
+(`com.docker.compose.service`), senão o nome dele, que o coletor pergunta ao Docker pelo socket
+(`apm.docker_socket`, a cada minuto); sem acesso a ele, `container-<id curto>`. Uma chamada a
+uma porta da máquina que um contêiner publica (`localhost:8100`, pelo `docker-proxy`) vira a
+ligação para o contêiner. Para isso o `vigia-beyla.yaml` vê os contêineres, deixa de fora o
+`docker-proxy` (quem atende é o contêiner), e o coletor precisa do grupo `docker` e da família
+`AF_UNIX` na unidade; o instalador do vigia faz as três coisas com `include_containers: "docker"`.
+O grupo `docker` vale tanto quanto root na máquina: é escolha de quem instala.
+
+**Os processos da máquina.** Fora do Kubernetes, a cada leitura do Beyla o coletor manda o
+fato `apm.processes`: os 20 processos que mais usaram a CPU desde a leitura anterior (de
+`/proc/<pid>/stat` e `statm`), com o pid, o nome, a CPU em % de um núcleo, a memória, e o
+serviço que o Beyla deu a ele, quando deu. É a lista que o vigia oferece para perfilar um
+processo qualquer da máquina, também um que não atende nada que o Beyla veja (um túnel, um
+agente): o pedido diz o `pid` (ou o `process`, o nome do executável) e as pilhas que valem são
+as desse processo. No Kubernetes um pedido assim volta `failed`: lá o perfil é por serviço.
+
+**As NodePorts do cluster.** No Kubernetes, a cada 2 minutos, com a lista de pods e Services, o
+coletor de aplicações lê os nós (`/api/v1/nodes`, que o papel já permite) e manda o fato
+`apm.nodeports`: os nós com os endereços deles e cada NodePort com o Service e a carga que a
+atende (quando uma só atende). O vigia liga assim a chamada de uma máquina a `<nó>:<porta>`
+(um túnel na máquina do cluster, por exemplo) ao serviço do cluster que a atende.
 O destino de uma chamada fica pelo endereço, `host:porta` (o loopback com o nome da máquina:
 `localhost:6379` vira `<máquina>:6379`); o de fora segue `external`. Um pedido de perfil diz só o
 serviço, e as pilhas que valem são as dos processos com esse executável, esse `service.name`, ou

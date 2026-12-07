@@ -28,6 +28,36 @@ pub struct Spool {
     cursor: Position,
     /// Quantos eventos foram largados por a fila estar cheia.
     pub dropped: u64,
+    /// Quantos eventos esperam entrega: contados ao abrir, e depois a cada um que entra e sai.
+    pending: u64,
+}
+
+/// Quantas linhas inteiras há num segmento a partir de um ponto; 0 quando não se lê.
+fn lines_from(path: &Path, offset: u64, until: Option<u64>) -> u64 {
+    use std::io::Read;
+    let Ok(mut f) = File::open(path) else { return 0 };
+    if f.seek(SeekFrom::Start(offset)).is_err() {
+        return 0;
+    }
+    let mut left = until.map(|u| u.saturating_sub(offset));
+    let mut buf = vec![0u8; 64 << 10];
+    let mut n = 0;
+    loop {
+        let want = left.map_or(buf.len(), |l| (l as usize).min(buf.len()));
+        if want == 0 {
+            break;
+        }
+        match f.read(&mut buf[..want]) {
+            Ok(0) | Err(_) => break,
+            Ok(got) => {
+                n += buf[..got].iter().filter(|b| **b == b'\n').count() as u64;
+                if let Some(l) = left.as_mut() {
+                    *l -= got as u64;
+                }
+            }
+        }
+    }
+    n
 }
 
 fn segment_path(dir: &Path, n: u64) -> PathBuf {
@@ -64,7 +94,9 @@ impl Spool {
                 }
             }
         }
-        Ok(Spool { dir: dir.to_path_buf(), max_bytes: max_bytes.max(SEGMENT_BYTES), writing, written, file: None, cursor, dropped: 0 })
+        let pending = existing.iter().filter(|n| **n >= cursor.segment)
+            .map(|n| lines_from(&segment_path(dir, *n), if *n == cursor.segment { cursor.offset } else { 0 }, None)).sum();
+        Ok(Spool { dir: dir.to_path_buf(), max_bytes: max_bytes.max(SEGMENT_BYTES), writing, written, file: None, cursor, dropped: 0, pending })
     }
 
     /// Guarda um evento. Só devolve depois de o sistema ter recebido os bytes.
@@ -84,6 +116,7 @@ impl Spool {
         whole.push(b'\n');
         self.file.as_mut().expect("just opened").write_all(&whole)?;
         self.written += whole.len() as u64;
+        self.pending += 1;
         Ok(())
     }
 
@@ -109,6 +142,7 @@ impl Spool {
         }
         self.file.as_mut().expect("just opened").write_all(&whole)?;
         self.written += whole.len() as u64;
+        self.pending += lines.len() as u64;
         Ok(())
     }
 
@@ -126,7 +160,9 @@ impl Spool {
             if self.cursor.segment <= oldest {
                 if let Ok(mut f) = File::open(segment_path(&self.dir, oldest)) {
                     f.seek(SeekFrom::Start(from))?;
-                    self.dropped += BufReader::new(f).lines().count() as u64;
+                    let lost = BufReader::new(f).lines().count() as u64;
+                    self.dropped += lost;
+                    self.pending = self.pending.saturating_sub(lost);
                 }
                 self.cursor = Position { segment: oldest + 1, offset: 0 };
                 self.save_cursor()?;
@@ -187,6 +223,14 @@ impl Spool {
         if to <= self.cursor {
             return Ok(());
         }
+        // As linhas entregues: do cursor até `to`, segmento a segmento.
+        let mut delivered = 0;
+        for n in self.cursor.segment..=to.segment {
+            let from = if n == self.cursor.segment { self.cursor.offset } else { 0 };
+            let until = (n == to.segment).then_some(to.offset);
+            delivered += lines_from(&segment_path(&self.dir, n), from, until);
+        }
+        self.pending = self.pending.saturating_sub(delivered);
         self.cursor = to;
         self.save_cursor()?;
         for n in segments(&self.dir)? {
@@ -202,6 +246,11 @@ impl Spool {
         let tmp = self.dir.join("cursor.tmp");
         fs::write(&tmp, format!("{} {}\n", self.cursor.segment, self.cursor.offset))?;
         fs::rename(tmp, self.dir.join("cursor"))
+    }
+
+    /// Quantos eventos esperam entrega.
+    pub fn pending_events(&self) -> u64 {
+        self.pending
     }
 
     /// Quantos bytes esperam entrega, por alto: o que está em disco menos o que já foi do primeiro segmento.
@@ -270,6 +319,30 @@ mod tests {
     }
 
     #[test]
+    fn counts_the_events_waiting_as_they_come_and_go_and_after_a_restart() {
+        let dir = temp("counts");
+        let mut s = Spool::open(&dir, 64 << 20).unwrap();
+        assert_eq!(s.pending_events(), 0);
+        s.push("a").unwrap();
+        s.push_all(&["b".to_string(), "c".to_string(), "d".to_string()]).unwrap();
+        assert_eq!(s.pending_events(), 4);
+        let (lines, at) = s.peek(3, 1 << 20).unwrap();
+        assert_eq!(lines.len(), 3);
+        s.commit(at).unwrap();
+        assert_eq!(s.pending_events(), 1);
+        s.commit(at).unwrap();
+        assert_eq!(s.pending_events(), 1, "the same position twice");
+        s.push("e").unwrap();
+        drop(s);
+        let mut s = Spool::open(&dir, 64 << 20).unwrap();
+        assert_eq!(s.pending_events(), 2, "counted again on opening");
+        let (_, at) = s.peek(10, 1 << 20).unwrap();
+        s.commit(at).unwrap();
+        assert_eq!(s.pending_events(), 0);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn rolls_over_segments_and_removes_the_delivered_ones() {
         let dir = temp("rolls");
         let mut s = Spool::open(&dir, 64 << 20).unwrap();
@@ -288,6 +361,7 @@ mod tests {
             s.commit(at).unwrap();
         }
         assert_eq!(delivered, 8);
+        assert_eq!(s.pending_events(), 0, "across segments");
         assert_eq!(segments(&dir).unwrap().len(), 1, "only the segment being written is left");
         fs::remove_dir_all(dir).unwrap();
     }
@@ -307,6 +381,7 @@ mod tests {
         // o que sobrou é o mais novo, inteiro, e a conta fecha
         let (lines, _) = s.peek(1000, 64 << 20).unwrap();
         assert_eq!(lines.len() as u64 + s.dropped, 60);
+        assert_eq!(s.pending_events(), lines.len() as u64, "what was dropped no longer waits");
         assert!(lines.iter().all(|l| l.len() == 99_999));
         fs::remove_dir_all(dir).unwrap();
     }

@@ -86,7 +86,7 @@ fn second_scrape() -> String {
 }
 
 pub(crate) fn apm() -> Apm {
-    Apm { every: 60, metrics_url: "http://127.0.0.1:9400/metrics".into(), namespaces: vec![], exclude_namespaces: vec![], cluster: "lab".into(), application: None, include_containers: false, profiles: None, profiles_hz: 19,
+    Apm { every: 60, metrics_url: "http://127.0.0.1:9400/metrics".into(), namespaces: vec![], exclude_namespaces: vec![], cluster: "lab".into(), application: None, include_containers: false, docker_only: false, docker_socket: "/var/run/docker.sock".into(), profiles: None, profiles_hz: 19,
           input: Input { udp: None, tcp: None, source: "observacao".into(), key: "k".into() } }
 }
 
@@ -487,7 +487,7 @@ fn on_a_machine_the_service_is_the_process_the_application_the_machine_and_peers
     let mut a = apm();
     a.namespaces = vec!["loja".into()];
     a.cluster = "vm-1".into();
-    let mut machine = Machine { name: "vm-1".into(), application: "vm-1".into() };
+    let mut machine = Machine::plain("vm-1", "vm-1");
     let w = aggregate(&a, &scrape(&t), &Scrape::default(), &mut machine);
     let facts: Vec<Value> = facts(&a, &w, SystemTime::UNIX_EPOCH, 60).iter().map(|f| crate::json::parse(f).unwrap()).collect();
     let red = find(&facts, "apm.red", "apm:vm-1:/loja", Some("/pedidos/{id}"));
@@ -502,7 +502,7 @@ fn on_a_machine_the_service_is_the_process_the_application_the_machine_and_peers
     ], "{edges:?}");
     assert!(w.edges.keys().all(|e| e.from.application == "vm-1" && e.from.namespace.is_empty()));
     // a aplicação dita pelo operador
-    let mut named = Machine { name: "vm-1".into(), application: "erp".into() };
+    let mut named = Machine::plain("vm-1", "erp");
     let w = aggregate(&a, &scrape(&t), &Scrape::default(), &mut named);
     assert!(w.red.keys().all(|(who, _, _)| who.application == "erp"));
     let c = crate::config::parse("vigia = https://v\ndir = /q\napm.key = k\napm.enabled = yes\napm.application = erp\n", &|_: &str| None);
@@ -527,7 +527,7 @@ fn a_machine_skips_containerised_series_unless_asked() {
     let services = |include: bool| {
         let mut a = apm();
         a.include_containers = include;
-        let mut machine = Machine { name: "vm-1".into(), application: "vm-1".into() };
+        let mut machine = Machine::plain("vm-1", "vm-1");
         let w = aggregate(&a, &scrape(&lines), &Scrape::default(), &mut machine);
         w.red.keys().map(|(who, _, _)| who.service.clone()).collect::<Vec<_>>()
     };
@@ -540,4 +540,69 @@ fn a_machine_skips_containerised_series_unless_asked() {
         assert!(c("apm.include_containers = yes\n").unwrap().apm.unwrap().include_containers);
         assert!(c("apm.include_containers = talvez\n").unwrap_err().0.contains("`apm.include_containers`"));
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_machine_with_docker_names_its_containers_and_leaves_the_pods_out() {
+    use std::io::{Read, Write};
+    let dir = std::env::temp_dir().join(format!("vigia-apm-docker-{}", std::process::id()));
+    let id = "abcdefabcdef0123456789abcdef0123456789abcdef0123456789abcdef0123";
+    for (pid, cgroup) in [("10", "0::/system.slice/tunel.service\n".to_string()), ("20", "0::/kubepods.slice/kubepods-pod1.slice/cri-containerd-0123456789abcdef.scope\n".into()),
+                          ("30", format!("0::/system.slice/docker-{id}.scope\n"))] {
+        std::fs::create_dir_all(dir.join("proc").join(pid)).unwrap();
+        std::fs::write(dir.join("proc").join(pid).join("cgroup"), cgroup).unwrap();
+    }
+    let socket = dir.join("docker.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let answer = format!("HTTP/1.0 200 OK\r\n\r\n[{{\"Id\":\"{id}\",\"Names\":[\"/projeto-web-1\"],\"Labels\":{{\"com.docker.compose.service\":\"web\"}},\"Ports\":[{{\"PrivatePort\":80,\"PublicPort\":8110,\"Type\":\"tcp\"}}]}}]");
+    let server = std::thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 512];
+        let _ = s.read(&mut buf).unwrap();
+        s.write_all(answer.as_bytes()).unwrap();
+    });
+    let mut lines = String::new();
+    let mut series = |name: &str, labels: &str, calls: u64| {
+        for (le, n) in [("0.1", calls), ("+Inf", calls)] {
+            lines.push_str(&format!("{name}_bucket{{{labels},le=\"{le}\"}} {n}\n"));
+        }
+        lines.push_str(&format!("{name}_sum{{{labels}}} 1\n{name}_count{{{labels}}} {calls}\n"));
+    };
+    let server_labels = |svc: &str, pid: u32| format!("service_name=\"{svc}\",instance=\"vm-1:{pid}\",http_route=\"/a\",http_request_method=\"GET\",http_response_status_code=\"200\"");
+    series("http_server_request_duration_seconds", &server_labels("api", 10), 10);
+    series("http_server_request_duration_seconds", &server_labels("glpi", 20), 7);
+    series("http_server_request_duration_seconds", &server_labels("uvicorn", 30), 5);
+    series("http_client_request_duration_seconds", "service_name=\"cloudflared\",instance=\"vm-1:10\",http_request_method=\"GET\",http_response_status_code=\"200\",server_address=\"localhost\",server_port=\"8110\"", 4);
+    series("http_client_request_duration_seconds", "service_name=\"cloudflared\",instance=\"vm-1:10\",http_request_method=\"GET\",http_response_status_code=\"200\",server_address=\"localhost\",server_port=\"31088\"", 3);
+    let mut a = apm();
+    a.include_containers = true;
+    a.docker_only = true;
+    a.docker_socket = socket.clone();
+    let mut machine = Machine::plain("vm-1", "vm-1");
+    machine.containers = Some(super::containers::Containers::new(&dir.join("proc"), &socket));
+    let w = aggregate(&a, &scrape(&lines), &Scrape::default(), &mut machine);
+    let services: Vec<String> = w.red.keys().map(|(who, _, _)| who.service.clone()).collect();
+    assert_eq!(services, vec!["api", "web"], "the pod is left out, the container named by Compose");
+    let edges: Vec<String> = w.edges.keys().map(|e| e.to_service.clone()).collect();
+    assert_eq!(edges, vec!["vm-1:31088", "web"]);
+    assert!(machine.said().is_none());
+    server.join().unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+    let c = |extra: &str| crate::config::parse(&format!("vigia = https://v\ndir = /q\napm.key = k\napm.enabled = yes\n{extra}"), &|_: &str| None);
+    let docker = c("apm.include_containers = docker\napm.docker_socket = /run/docker.sock\n").unwrap().apm.unwrap();
+    assert!(docker.include_containers && docker.docker_only && docker.docker_socket == std::path::Path::new("/run/docker.sock"));
+    assert!(!c("apm.include_containers = yes\n").unwrap().apm.unwrap().docker_only);
+    assert!(c("apm.include_containers = docker\napm.docker_socket = docker.sock\n").unwrap_err().0.contains("`apm.docker_socket`"));
+}
+
+#[test]
+fn the_fact_of_the_node_ports() {
+    let mut a = apm();
+    a.cluster = "k3s".into();
+    let ports = [super::peers::NodePort { port: 31088, namespace: "loja".into(), service: "glpi-np".into(), target: Some(super::peers::Target { namespace: "loja".into(), name: "glpi".into(), kind: "deployments" }) },
+                 super::peers::NodePort { port: 30099, namespace: "lab".into(), service: "misto".into(), target: None }];
+    let nodes = [("no-1".to_string(), vec!["192.168.0.10".to_string(), "no-1".to_string()])];
+    assert_eq!(nodeports_fact(&a, SystemTime::UNIX_EPOCH, &nodes, &ports),
+        r#"{"type":"apm.nodeports","schema_version":1,"resource_id":"apm-nodeports:k3s","observed_at":"1970-01-01T00:00:00.000Z","ttl_seconds":360,"cluster":"k3s","nodes":[{"name":"no-1","addresses":["192.168.0.10","no-1"]}],"ports":[{"port":31088,"protocol":"TCP","namespace":"loja","service":"glpi-np","workload_namespace":"loja","workload":"glpi"},{"port":30099,"protocol":"TCP","namespace":"lab","service":"misto"}]}"#);
 }
