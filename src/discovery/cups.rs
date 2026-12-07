@@ -347,12 +347,21 @@ fn quoted<'a>(values: impl IntoIterator<Item = &'a str>) -> String {
 /// Com o inventário USB: a impressora USB fora do barramento sai `status = offline`,
 /// `printer_state = disconnected` e os erros `offline` e `disconnected`, além dos que houver;
 /// a que está nele, parada à espera ou imprimindo, não é `offline` só pelo `offline-report`
-/// que o CUPS deixa na fila.
+/// que o CUPS deixa na fila. Fora do barramento mas com uma fila de rede, não é desligada:
+/// a ligação é `network`, e o estado, os erros e os suprimentos são os da fila de rede.
 fn fact(queues: &[&(String, Attributes)], host: &str, observed: &str, ttl: u64, usb: Option<&Bus>) -> String {
     let device = queues.iter().map(|(name, _)| name).min_by_key(|name| (numbered(name), name.len(), name.as_str())).expect("a printer has a queue");
-    let (_, attributes) = queues.iter().max_by_key(|(name, attributes)| (told(attributes), name == device)).expect("a printer has a queue");
-    let connections: Vec<&str> = queues.iter().map(|(_, a)| connection(text(a, "device-uri"))).collect();
-    let attached = if connections.contains(&"usb") { "usb" } else { connection(text(attributes, "device-uri")) };
+    let via = |kind: &str, (_, a): &&(String, Attributes)| connection(text(a, "device-uri")) == kind;
+    let has_usb = queues.iter().any(|q| via("usb", q));
+    // Fora do barramento, mas com fila de rede (dnssd, ipp, socket...): o cabo saiu, a
+    // impressora não. Desligada é só a que não tem outro caminho; esta fica com o que a fila
+    // de rede diz.
+    let usb_presence = if has_usb { printer_presence(queues, usb) } else { Presence::Unknown };
+    let by_network = usb_presence == Presence::Absent && queues.iter().any(|q| via("network", q));
+    let presence = if by_network { Presence::Unknown } else { usb_presence };
+    let (_, attributes) = queues.iter().filter(|q| !by_network || via("network", q))
+        .max_by_key(|(name, attributes)| (told(attributes), name == device)).expect("a printer has a queue");
+    let attached = if by_network { "network" } else if has_usb { "usb" } else { connection(text(attributes, "device-uri")) };
     let model = text(attributes, "printer-make-and-model").or_else(|| queues.iter().find_map(|(_, a)| text(a, "printer-make-and-model")));
     let receipt = queues.iter().any(|(_, a)| {
         let uri = text(a, "device-uri").unwrap_or("");
@@ -369,7 +378,6 @@ fn fact(queues: &[&(String, Attributes)], host: &str, observed: &str, ttl: u64, 
     // O status é o printer_state das impressoras de rede, com o nome de sempre aqui; os dois vão.
     // Desligada do USB, o status é `offline` (o que as regras já entendem) e o printer_state
     // diz o porquê, `disconnected`.
-    let presence = if attached == "usb" { printer_presence(queues, usb) } else { Presence::Unknown };
     let state = if presence == Presence::Absent { "disconnected" } else { printer_state(attributes) };
     event.str("status", if presence == Presence::Absent { "offline" } else { state }).str("printer_state", state);
     let (names, colors, levels, types) = (texts(attributes, "marker-names"), texts(attributes, "marker-colors"), numbers(attributes, "marker-levels"), texts(attributes, "marker-types"));
@@ -545,7 +553,7 @@ mod tests {
         assert!(facts[1].ends_with(r#""device":"Fila da recepcao","queues":["Fila da recepcao"],"host":"caixa-1","method":"ipp","connection":"network","status":"stopped","printer_state":"stopped","errors":["offline"],"reasons":["paused"],"supplies":[]}"#), "{}", facts[1]);
     }
 
-    /// Uma fila da HP Deskjet 3510 do laboratório: o mesmo uuid no device-uri e no printer-uuid.
+    /// Uma fila de uma HP DeskJet 3510: o mesmo uuid no device-uri e no printer-uuid.
     fn deskjet(name: &str, uri: &str, reasons: &[&str], markers: bool, jobs: i32) -> (String, Attributes) {
         let int = |n: i32| n.to_be_bytes().to_vec();
         let mut group = vec![
@@ -553,7 +561,7 @@ mod tests {
             (0x23, "printer-state", int(3)),
             (0x41, "printer-make-and-model", b"HP DeskJet 3510 series".to_vec()),
             (0x45, "device-uri", uri.as_bytes().to_vec()),
-            (0x45, "printer-uuid", b"urn:uuid:1c852a4d-b800-1f08-abcd-9cb654a1b2c3".to_vec()),
+            (0x45, "printer-uuid", b"urn:uuid:00000000-0000-4000-8000-000000003510".to_vec()),
             (0x21, "queued-job-count", int(jobs)),
         ];
         for (index, reason) in reasons.iter().enumerate() {
@@ -571,7 +579,7 @@ mod tests {
 
     #[test]
     fn the_queues_of_one_printer_make_one_fact() {
-        let uuid = "1c852a4d-b800-1f08-abcd-9cb654a1b2c3";
+        let uuid = "00000000-0000-4000-8000-000000003510";
         let queues = vec![
             deskjet("HP_DeskJet_3510_series_2", &format!("ippusb://HP%20DeskJet%203510%20series._ipp._tcp.local/?uuid={uuid}"), &["none"], false, 1),
             deskjet("HP_DeskJet_3510_series", &format!("ippusb://HP%20DeskJet%203510%20series._ipp._tcp.local/?uuid={uuid}"), &["none"], false, 0),
@@ -591,7 +599,7 @@ mod tests {
     #[test]
     fn two_printers_stay_two() {
         let queues = vec![
-            deskjet("HP_DeskJet_3510_series", "ippusb://HP%20DeskJet%203510%20series._ipp._tcp.local/?uuid=1c852a4d-b800-1f08-abcd-9cb654a1b2c3", &["none"], false, 0),
+            deskjet("HP_DeskJet_3510_series", "ippusb://HP%20DeskJet%203510%20series._ipp._tcp.local/?uuid=00000000-0000-4000-8000-000000003510", &["none"], false, 0),
             ("Recepcao".to_string(), ipp::printers(&response(&[vec![(0x45, "device-uri", b"ipp://192.168.0.40/ipp/print".to_vec()),
                 (0x45, "printer-uuid", b"urn:uuid:aaaa0000-0000-0000-0000-000000000040".to_vec())]])).unwrap()[0].clone()),
             // Duas filas usb:// do mesmo aparelho, sem uuid: o modelo (sem o driver) e o serial as juntam.
@@ -677,7 +685,7 @@ mod tests {
                  status: "ok", printer_uuid: uuid.map(String::from) }
     }
 
-    const UUID: &str = "1c852a4d-b800-1f08-abcd-9cb654a1b2c3";
+    const UUID: &str = "00000000-0000-4000-8000-000000003510";
 
     fn ippusb(reasons: &[&str]) -> (String, Attributes) {
         deskjet("HP_DeskJet_3510_series", &format!("ippusb://HP%20DeskJet%203510%20series._ipp._tcp.local/?uuid={UUID}"), reasons, false, 0)
@@ -712,6 +720,55 @@ mod tests {
         // Um teclado e uma dock da HP não são a impressora: desligada do mesmo jeito.
         let fact = with_bus(&ippusb(&["none"]), &[gadget("HP"), gadget("Hewlett-Packard")]);
         assert!(fact.contains(r#""status":"offline","printer_state":"disconnected","errors":["offline","disconnected"],"#), "{fact}");
+    }
+
+    /// As filas de uma impressora com o barramento: o CUPS só com ela.
+    fn printer_with_bus(queues: &[&(String, Attributes)], devices: &[Device]) -> String {
+        fact(queues, "mac-1", "t", 180, Some(&Bus::new(devices, &[queues.to_vec()])))
+    }
+
+    #[test]
+    fn usb_only_and_unplugged_is_disconnected() {
+        // As duas filas ippusb da mesma impressora, nenhuma de rede, nada no barramento.
+        let (one, two) = (ippusb(&["none"]), deskjet("HP_DeskJet_3510_series_2", &format!("ippusb://HP%20DeskJet%203510%20series._ipp._tcp.local/?uuid={UUID}"), &["none"], false, 0));
+        let fact = printer_with_bus(&[&one, &two], &[]);
+        assert!(fact.contains(r#""connection":"usb","model":"HP DeskJet 3510 series","status":"offline","printer_state":"disconnected","errors":["offline","disconnected"],"#), "{fact}");
+    }
+
+    #[test]
+    fn usb_and_network_with_the_cable_out_is_not_disconnected() {
+        // A mesma impressora por ippusb (duas vezes) e por dnssd (Wi-Fi), o cabo fora.
+        let usb_1 = ippusb(&["offline-report"]);
+        let usb_2 = deskjet("HP_DeskJet_3510_series_2", &format!("ippusb://HP%20DeskJet%203510%20series._ipp._tcp.local/?uuid={UUID}"), &["offline-report"], false, 0);
+        let wifi = deskjet("HP_DeskJet_3510_series_3", &format!("dnssd://HP%20DeskJet%203510%20series._ipp._tcp.local/?uuid={UUID}"), &["none"], true, 0);
+        let queues = [usb_1, usb_2, wifi];
+        let printers = group(&queues);
+        assert_eq!(printers.len(), 1);
+        let fact = printer_with_bus(&printers[0], &[]);
+        assert!(!fact.contains("disconnected"), "{fact}");
+        // O estado e os suprimentos são os da fila de rede, não o offline-report das USB.
+        assert!(fact.contains(r#""connection":"network","model":"HP DeskJet 3510 series","status":"idle","printer_state":"idle","errors":[],"reasons":[]"#), "{fact}");
+        assert!(fact.contains(r#""name":"Black Ink""#), "{fact}");
+        // A fila de rede parada continua dizendo que está parada.
+        let mut stopped = queues.clone();
+        stopped[2].1.insert("printer-state".into(), vec![Value::Int(5)]);
+        stopped[2].1.insert("printer-state-reasons".into(), vec![Value::Text("paused".into())]);
+        let printers = group(&stopped);
+        let fact = printer_with_bus(&printers[0], &[]);
+        assert!(fact.contains(r#""status":"stopped","printer_state":"stopped","errors":["offline"],"#), "{fact}");
+        // Com o cabo ligado, é USB como antes.
+        let plugged = [usb("HP", "Deskjet", None, Some(UUID))];
+        let printers = group(&queues);
+        assert!(printer_with_bus(&printers[0], &plugged).contains(r#""connection":"usb","#));
+    }
+
+    #[test]
+    fn network_only_is_unaffected_by_the_bus() {
+        let wifi = deskjet("HP_DeskJet_3510_series", &format!("dnssd://HP%20DeskJet%203510%20series._ipp._tcp.local/?uuid={UUID}"), &["offline-report"], false, 0);
+        let without = fact(&[&wifi], "mac-1", "t", 180, None);
+        let with = printer_with_bus(&[&wifi], &[]);
+        assert_eq!(without, with);
+        assert!(with.contains(r#""connection":"network","model":"HP DeskJet 3510 series","status":"idle","printer_state":"idle","errors":["offline"],"#), "{with}");
     }
 
     #[test]
