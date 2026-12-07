@@ -1,8 +1,14 @@
 use super::{receive, Scope};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, UdpSocket};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::net::SocketAddrV4;
 use std::sync::atomic::AtomicBool;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::sync::atomic::Ordering;
 use std::time::Duration;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::time::Instant;
 
 const GROUP: (Ipv4Addr, u16) = (Ipv4Addr::new(224, 0, 0, 251), 5353);
 const BROWSE: &[&str] = &[
@@ -98,7 +104,7 @@ fn text_pairs(mut data: &[u8]) -> Option<BTreeMap<String, String>> {
         if let Ok(field) = std::str::from_utf8(part) {
             if let Some((key, value)) = field.split_once('=') {
                 let key = key.to_ascii_lowercase();
-                if matches!(key.as_str(), "fn" | "ty" | "md" | "model" | "rp") {
+                if matches!(key.as_str(), "fn" | "ty" | "md" | "model" | "rp" | "uuid") {
                     fields.entry(key).or_insert_with(|| value.to_owned());
                 }
             }
@@ -307,6 +313,111 @@ pub(super) fn browse(scope: &Scope, stop: &AtomicBool) -> (Vec<Service>, &'stati
     (state.services(scope), "ok")
 }
 
+/// O nome inteiro de uma instância: o rótulo dela (que pode ter pontos e espaços) e o tipo.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn instance_name(instance: &str, service: &str) -> Name {
+    std::iter::once(instance.to_owned()).chain(service.split('.').map(ToOwned::to_owned)).chain(std::iter::once("local".to_owned())).collect()
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Browse {
+    /// Se a instância diz no TXT o `UUID` pedido.
+    fn same_uuid(&self, name: &Name, uuid: Option<&str>) -> bool {
+        uuid.is_some_and(|uuid| self.text.get(name).and_then(|text| text.get("uuid"))
+            .is_some_and(|said| said.trim().trim_start_matches("urn:uuid:").eq_ignore_ascii_case(uuid)))
+    }
+
+    /// Onde está a instância pedida, ou a do mesmo `UUID` no TXT (a impressora que voltou com
+    /// outro nome, sem o `(2)` de um conflito antigo): a porta do SRV e o endereço do alvo dele.
+    fn endpoint(&self, wanted: &Name, uuid: Option<&str>) -> Option<SocketAddrV4> {
+        let wanted = key(wanted);
+        std::iter::once(&wanted).chain(self.text.keys().filter(|name| **name != wanted && self.same_uuid(name, uuid)))
+            .find_map(|name| {
+                let (port, host) = self.endpoints.get(name)?;
+                self.addresses.get(host)?.iter().next().map(|ip| SocketAddrV4::new(*ip, *port))
+            })
+    }
+
+    /// O que falta perguntar para chegar a ela: o SRV dos nomes que valem, o TXT das instâncias
+    /// do tipo (para ver o uuid) e o endereço dos alvos.
+    fn missing(&self, wanted: &Name, service: &Name, uuid: Option<&str>) -> Vec<(Name, u16)> {
+        let wanted = key(wanted);
+        let mut out = Vec::new();
+        if !self.endpoints.contains_key(&wanted) {
+            out.push((wanted.clone(), SERVICE));
+        }
+        if uuid.is_some() {
+            for (_, instance) in self.instances.keys().filter(|(kind, _)| *kind == key(service)) {
+                if !self.text.contains_key(instance) {
+                    out.push((instance.clone(), TEXT));
+                } else if self.same_uuid(instance, uuid) && !self.endpoints.contains_key(instance) {
+                    out.push((instance.clone(), SERVICE));
+                }
+            }
+        }
+        for (_, host) in self.endpoints.values() {
+            if !self.addresses.contains_key(host) {
+                out.push((host.clone(), ADDRESS));
+            }
+        }
+        out.truncate(16);
+        out
+    }
+}
+
+/// Onde está um serviço Bonjour (`instance` + `service`, como `_ipp._tcp`), perguntado agora à
+/// rede e não a um cache: perguntas de uma vez só (legacy unicast, RFC 6762 §6.7), de uma porta
+/// qualquer ao grupo, e quem tem o nome responde direto a ela. Uma impressora desligada não
+/// responde. Com `uuid`, vale também a instância do tipo que diz o mesmo `UUID` no TXT. `None`
+/// se ninguém diz dentro de `within`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn resolve(instance: &str, service: &str, uuid: Option<&str>, within: Duration) -> Option<SocketAddrV4> {
+    let end = Instant::now() + within;
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    socket.set_multicast_ttl_v4(255).ok()?;
+    let _ = socket.set_multicast_loop_v4(false);
+    let wanted = instance_name(instance, service);
+    let kind = dns_name(&format!("{service}.local"));
+    let mut state = Browse::default();
+    let mut id = 0u16;
+    let mut questions = vec![(wanted.clone(), SERVICE)];
+    if uuid.is_some() {
+        questions.push((kind.clone(), POINTER));
+    }
+    for round in 0..3 {
+        let mut ids = BTreeSet::new();
+        for (name, kind) in questions.iter().take(16) {
+            id = id.wrapping_add(1).max(1);
+            if socket.send_to(&query(id, name, *kind), GROUP).is_ok() {
+                ids.insert(id);
+            }
+        }
+        if ids.is_empty() {
+            return None;
+        }
+        // As duas primeiras voltas esperam a metade do que sobra; a última, o resto.
+        let left = end.checked_duration_since(Instant::now())?;
+        let wait = if round < 2 { left / 2 } else { left };
+        let found = AtomicBool::new(false);
+        receive(&socket, wait, &found, |data, _| {
+            if let Some(items) = records(data, &ids) {
+                state.add(items);
+                if state.endpoint(&wanted, uuid).is_some() {
+                    found.store(true, Ordering::Relaxed);
+                }
+            }
+        });
+        if let Some(at) = state.endpoint(&wanted, uuid) {
+            return Some(at);
+        }
+        questions = state.missing(&wanted, &kind, uuid);
+        if questions.is_empty() {
+            questions = vec![(wanted.clone(), SERVICE)];
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -344,5 +455,32 @@ mod tests {
         assert_eq!(services.len(), 1);
         assert_eq!(services[0].ip, Ipv4Addr::new(192, 168, 0, 40));
         assert_eq!(services[0].resource.as_deref(), Some("ipp/print"));
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn finds_an_instance_by_name_or_by_the_uuid_it_announces() {
+        let uuid = "00000000-0000-4000-8000-000000000001";
+        let asked = instance_name("Sala (2)", "_ipp._tcp");
+        assert_eq!(asked, ["Sala (2)", "_ipp", "_tcp", "local"]);
+        let service = dns_name("_ipp._tcp.local");
+        let mut browse = Browse::default();
+        assert_eq!(browse.endpoint(&asked, Some(uuid)), None);
+        assert_eq!(browse.missing(&asked, &service, Some(uuid)), [(key(&asked), SERVICE)]);
+        // Quem responde é a mesma impressora com outro nome: o PTR, depois o TXT com o uuid.
+        let renamed = dns_name("Sala._ipp._tcp.local");
+        let host = dns_name("sala.local");
+        browse.add(vec![Record { name: service.clone(), value: Value::Pointer(renamed.clone()) }]);
+        assert!(browse.missing(&asked, &service, Some(uuid)).contains(&(key(&renamed), TEXT)));
+        browse.add(vec![Record { name: renamed.clone(), value: Value::Text(text_pairs(format!("\x29UUID={uuid}").as_bytes()).unwrap()) }]);
+        assert!(browse.missing(&asked, &service, Some(uuid)).contains(&(key(&renamed), SERVICE)));
+        browse.add(vec![Record { name: renamed.clone(), value: Value::Service { port: 631, host: host.clone() } }]);
+        assert!(browse.missing(&asked, &service, Some(uuid)).contains(&(host.clone(), ADDRESS)));
+        browse.add(vec![Record { name: host, value: Value::Addresses(Ipv4Addr::new(192, 0, 2, 10)) }]);
+        assert_eq!(browse.endpoint(&asked, Some(uuid)), Some(SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 10), 631)));
+        // Sem o uuid, só o nome pedido vale.
+        assert_eq!(browse.endpoint(&asked, None), None);
+        assert_eq!(browse.endpoint(&asked, Some("00000000-0000-4000-8000-000000000002")), None);
+        // Pelo nome, sem uuid nenhum.
+        assert_eq!(browse.endpoint(&renamed, None), Some(SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 10), 631)));
     }
 }

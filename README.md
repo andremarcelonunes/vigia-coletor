@@ -174,11 +174,12 @@ tela do coletor e vai para a fonte `observacao` do vigia, só para as regras.
   printer:<máquina>:<uuid>` (o do device-uri, senão o menor printer-uuid, senão o serial,
   senão a fila), `device` (a fila sem `_2`/`_3`, a de nome mais curto), `queues` (todas),
   `host`, `method = ipp`, `connection` (`usb` se alguma fila é, ou `network` ou `other`, pelo
-  device-uri), `model`, `kind = receipt` na impressora de cupom (veja abaixo), e da fila que
+  device-uri; `usb+network` na que não responde por nenhum dos dois, abaixo), `reachable`
+  (abaixo), `model`, `kind = receipt` na impressora de cupom (veja abaixo), e da fila que
   mais diz: `status` e `printer_state` (o mesmo valor, de printer-state, como o
   `printer_state` das impressoras de rede achadas pela descoberta: `idle`, `printing`,
-  `stopped` ou `unknown`; e `disconnected`, abaixo), `errors` (os mesmos nomes, tirados de
-  printer-state-reasons; `low_ink`/`no_ink` numa de tinta; e `disconnected`), `reasons`, `supplies` (de marker-names, -colors, -levels
+  `stopped` ou `unknown`; e `off`, abaixo), `errors` (os mesmos nomes, tirados de
+  printer-state-reasons; `low_ink`/`no_ink` numa de tinta; e `off`), `reasons`, `supplies` (de marker-names, -colors, -levels
   e -types, nos mesmos campos do SNMP, com `kind`; -types vale nas duas grafias, a do IPP,
   `ink-cartridge`, e a do Printer-MIB que o cupsd repassa, `inkCartridge`; níveis negativos
   ficam `unknown`, sem `level_percent`) e `accepting_jobs`; `jobs` é a soma. O CUPS deixa a
@@ -191,11 +192,28 @@ tela do coletor e vai para a fonte `observacao` do vigia, só para as regras.
   senão o do modelo; `Generic`, `Raw` e `Local` não dizem fabricante e ficam como o CUPS diz),
   contado só entre as impressoras do barramento (um teclado ou uma dock do mesmo fabricante
   não contam): nenhuma, desligada; uma só, e uma só impressora USB dele no CUPS, ligada; mais
-  que isso, não se sabe. Desligada: `status = offline`, `printer_state = disconnected` e os
-  erros `offline` e `disconnected` além dos que houver (o `offline` faz as regras de sempre
-  dispararem; o `disconnected` diz que é cabo, não defeito). Ligada, parada à espera ou
-  imprimindo, o `offline-report` que o CUPS deixa na fila não vira `offline`. Sem inventário,
-  ou na dúvida, como antes. Sem CUPS, nada. No
+  que isso, não se sabe. Ligada, parada à espera ou imprimindo, o `offline-report` que o CUPS
+  deixa na fila não vira `offline`. Sem inventário, ou na dúvida, como antes.
+  Fora do barramento, a impressora só com filas USB não responde. Com uma fila de rede
+  também (a mesma impressora por ippusb:// e por dnssd://, como o macOS deixa a que um dia foi
+  ligada no cabo e achada pelo Bonjour), a fila não basta: a dnssd:// é só um nome guardado, e
+  o CUPS a deixa `idle` com a impressora desligada. O coletor pergunta à rede: numa dnssd://,
+  o nome Bonjour é perguntado agora ao grupo mDNS (uma pergunta de uma vez só, sem o cache do
+  sistema; se a impressora voltou com outro nome, sem o `(2)` de um conflito antigo, vale a
+  que anuncia o mesmo `UUID` no TXT) e uma conexão TCP confirma que alguém atende no endereço
+  que ela deu; numa ipp://, ipps://, socket://, lpd://, http(s)://, só a conexão TCP ao
+  endereço e à porta. As perguntas de todas as impressoras vão juntas, com 2 s de prazo para
+  todas (a que não respondeu nele não responde), e o que se soube vale por um minuto; a
+  coleta nunca espera mais que isso. Responde: a ligação é `network`, `reachable = true`, e o
+  estado, os erros e os suprimentos são os da fila de rede. Não responde (por nenhum caminho;
+  daqui não se distingue desligada de fora da rede ou sem cabo): `status = off`,
+  `printer_state = off`, os erros `offline` e `off` além dos que houver (o `offline` faz as
+  regras de sempre dispararem), `connection` o último caminho conhecido (`usb`, ou
+  `usb+network`), e `reachable = false` quando havia fila de rede. Os suprimentos são os
+  últimos que o CUPS soube. `reachable` só vai quando se perguntou à rede. Uma fila de rede
+  que não se sabe testar (smb, beh) fica como o CUPS diz. Na tela, `off` é "Desligada" (não
+  responde: desligada ou fora da rede). Antes da 0.9.5 o mesmo caso saía `printer_state =
+  disconnected` com o erro `disconnected`; o `offline` nos erros segue igual. Sem CUPS, nada. No
   Windows, as impressoras do spooler (Win32_Printer, numa chamada do PowerShell com 20 s de
   prazo): USB, de rede ou compartilhadas, sem as virtuais (PDF, XPS, OneNote, fax), com
   `method = spooler`, `connection` pela porta (USB/DOT4, TCP/IP, WSD, `\\servidor\fila`),
@@ -228,13 +246,16 @@ tela do coletor e vai para a fonte `observacao` do vigia, só para as regras.
   de código de barras, a balança, a impressora de cupom), no mesmo ritmo e para a mesma fonte
   de `host_metrics`. Um fato `host.usb` por ciclo, com `resource_id = host:<máquina>`,
   `device` (a máquina), `method = os`, `status` (`error` se algum dispositivo está com erro),
-  `count`, `devices` (`{id, vendor_id, product_id, vendor, product, class, serial, status}`:
+  `count` (os ligados), `devices` (`{id, vendor_id, product_id, vendor, product, class, serial, status, state}`:
   `id` é `VID:PID:serial`, ou `VID:PID@porta` sem serial; `class` entre `hid`, `printer`,
   `mass_storage`, `serial`, `audio`, `video`, `smart_card` e `other`, pela classe da interface
   (`printer` quando qualquer interface é de impressora, 0x07, como a multifuncional HP, que é
   composta, com o scanner ao lado), e `serial` também para os conversores USB-serial FTDI, Prolific, Silicon Labs e WCH, que é
-  como a balança chega; `status` `ok`, `error` ou `disabled`, os dois últimos só no Windows) e
-  `changes` (`appeared` e `gone`, os ids, e `appeared_classes` e `gone_classes`, a classe de
+  como a balança chega; `status` `ok`, `error` ou `disabled`, os dois últimos só no Windows;
+  `state = on`), `off_count` e `off` (os que estavam e saíram do barramento: desligados ou
+  desconectados, daqui não se distingue; os mesmos campos menos `status`, com `state = off` e
+  `off_since`, a primeira leitura sem ele; lembrados por até 24 h, no máximo 32, os que saíram
+  por último; o que volta sai de `off` e entra em `appeared`; na tela, "Desligado") e `changes` (`appeared` e `gone`, os ids, e `appeared_classes` e `gone_classes`, a classe de
   cada um na mesma ordem, contra a leitura anterior guardada em `<dir>/host-usb.json`; vazios
   na primeira vez). Os hubs ficam de fora. No Linux, pelo /sys/bus/usb/devices; no macOS,
   pelo `system_profiler SPUSBDataType -json` (que não diz a classe: `printer` quando o
