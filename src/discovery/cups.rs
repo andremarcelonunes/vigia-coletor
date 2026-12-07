@@ -57,53 +57,111 @@ fn observe_at(agent: &ureq::Agent, server: &str, host: &str, ttl: u64, usb: &dyn
     }
     let observed = rfc3339(SystemTime::now());
     // O barramento só é lido quando há fila USB: no macOS é um system_profiler.
+    let printers = group(&answered);
+    // O barramento só é lido quando há fila USB: no macOS é um system_profiler.
     let devices = answered.iter().any(|(_, a)| connection(text(a, "device-uri")) == "usb").then(|| usb.devices()).flatten();
-    for printer in group(&answered) {
-        emit(fact(&printer, host, &observed, ttl, devices.as_deref()));
+    let bus = devices.as_deref().map(|devices| Bus::new(devices, &printers));
+    for printer in &printers {
+        emit(fact(printer, host, &observed, ttl, bus.as_ref()));
     }
 }
 
-/// Se a impressora de uma fila USB está no barramento.
+/// O barramento USB, para as filas USB: os dispositivos e o fabricante de cada impressora USB
+/// do CUPS (uma por impressora, não por fila), para saber se o fabricante basta.
+struct Bus<'a> {
+    devices: &'a [Device],
+    usb_makers: Vec<String>,
+}
+
+impl<'a> Bus<'a> {
+    fn new(devices: &'a [Device], printers: &[Vec<&(String, Attributes)>]) -> Self {
+        let usb_makers = printers.iter().filter_map(|queues| queues.iter()
+            .filter(|(_, a)| connection(text(a, "device-uri")) == "usb").find_map(|(_, a)| queue_maker(a))).collect();
+        Bus { devices, usb_makers }
+    }
+
+    /// As impressoras (classe `printer`) do barramento de um fabricante.
+    fn printers_of<'b>(&'b self, wanted: &'b str) -> impl Iterator<Item = &'a Device> + 'b {
+        self.devices.iter().filter(move |d| d.class == "printer" && device_maker(d).as_deref() == Some(wanted))
+    }
+}
+
+/// Se a impressora de uma fila USB está no barramento. Na dúvida, `Unknown`: vale o que o
+/// CUPS diz, como antes.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Presence { Present, Absent, Unknown }
 
 /// O fabricante, para comparar: a primeira palavra, em minúsculas (`Hewlett-Packard` é `hp`).
+/// Os nomes que não dizem fabricante (`Generic`, `Raw`, `Local`) não servem.
 fn maker(name: &str) -> Option<String> {
-    let first = name.split(|c: char| c.is_whitespace() || c == ',' || c == '/').find(|w| !w.is_empty())?.to_ascii_lowercase();
+    let first = name.split(|c: char| c.is_whitespace() || matches!(c, ',' | '/' | '%' | '?')).find(|w| !w.is_empty())?.to_ascii_lowercase();
+    if matches!(first.as_str(), "generic" | "raw" | "local" | "unknown" | "text" | "none") {
+        return None;
+    }
     Some(if first == "hewlett-packard" || first == "hewlett" { "hp".to_string() } else { first })
 }
 
-/// Se a impressora de uma fila USB está entre os dispositivos. O `serial=` do device-uri
-/// decide sozinho (usb://HP/DeskJet?serial=...). O uuid (`uuid=` do device-uri ou o
-/// printer-uuid) acha a impressora pelo serial ou pelo `UUID:` do 1284 Device ID; quando não
-/// acha (a maior parte não o diz pelo USB), vale o fabricante: nenhum dispositivo dele no
-/// barramento é impressora desligada; um, a gente a dá por ligada. Sem nada disso, não se sabe.
-fn presence(attributes: &Attributes, devices: &[Device]) -> Presence {
+/// O fabricante de uma fila: o `usb://FABRICANTE/` do device-uri, senão o modelo.
+fn queue_maker(attributes: &Attributes) -> Option<String> {
     let uri = text(attributes, "device-uri").unwrap_or("");
-    if connection(Some(uri)) != "usb" {
-        return Presence::Unknown;
+    match uri.split_once("://") {
+        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("usb") => maker(rest),
+        _ => text(attributes, "printer-make-and-model").and_then(maker),
     }
-    let found = |yes: bool| if yes { Presence::Present } else { Presence::Absent };
-    if let Some(serial) = query(uri, "serial") {
-        return found(devices.iter().any(|d| d.serial.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(serial))));
-    }
-    let uuids: Vec<String> = query(uri, "uuid").map(bare_uuid).into_iter().chain(text(attributes, "printer-uuid").map(bare_uuid)).collect();
-    if devices.iter().any(|d| uuids.iter().any(|u| d.printer_uuid.as_deref() == Some(u.as_str())
-        || d.serial.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(u)))) {
-        return Presence::Present;
-    }
-    // O fabricante: do modelo, senão do usb://FABRICANTE/... do device-uri.
-    let from_uri = uri.split_once("://").filter(|(scheme, _)| scheme.eq_ignore_ascii_case("usb")).and_then(|(_, rest)| maker(rest));
-    let Some(wanted) = text(attributes, "printer-make-and-model").and_then(maker).or(from_uri) else { return Presence::Unknown };
-    found(devices.iter().any(|d| [d.vendor.as_deref(), d.product.as_deref()].into_iter().flatten().any(|n| maker(n).as_deref() == Some(wanted.as_str()))))
 }
 
-/// A presença de uma impressora, das filas dela: ligada se uma fila a acha; desligada se
-/// alguma diz que não e nenhuma a acha; sem inventário, não se sabe.
-fn printer_presence(queues: &[&(String, Attributes)], devices: Option<&[Device]>) -> Presence {
-    let Some(devices) = devices else { return Presence::Unknown };
-    let each: Vec<Presence> = queues.iter().map(|(_, a)| presence(a, devices)).collect();
-    if each.contains(&Presence::Present) { Presence::Present } else if each.contains(&Presence::Absent) { Presence::Absent } else { Presence::Unknown }
+/// O fabricante de um dispositivo USB: o que ele diz de si, senão a primeira palavra do nome.
+fn device_maker(device: &Device) -> Option<String> {
+    device.vendor.as_deref().and_then(maker).or_else(|| device.product.as_deref().and_then(maker))
+}
+
+/// Se a impressora de uma fila USB está no barramento; `None` numa fila que não é USB.
+/// - `serial=` no device-uri: ligada se um dispositivo tem esse serial; desligada só se não há
+///   no barramento impressora do fabricante sem serial (que poderia ser ela); senão, não se sabe.
+/// - o uuid (`uuid=` ou printer-uuid) contra o serial ou o `UUID:` do 1284 Device ID: ligada.
+/// - o fabricante (nunca o `Generic`/`Raw`), só entre as impressoras do barramento: nenhuma é
+///   desligada; uma só, e uma só impressora USB dele no CUPS, ligada; o resto, não se sabe.
+fn presence(attributes: &Attributes, bus: &Bus) -> Option<Presence> {
+    let uri = text(attributes, "device-uri").unwrap_or("");
+    if connection(Some(uri)) != "usb" {
+        return None;
+    }
+    let wanted = queue_maker(attributes);
+    if let Some(serial) = query(uri, "serial") {
+        if bus.devices.iter().any(|d| d.serial.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(serial))) {
+            return Some(Presence::Present);
+        }
+        let maybe = bus.devices.iter().any(|d| d.class == "printer" && d.serial.is_none()
+            && wanted.as_deref().is_none_or(|w| device_maker(d).as_deref() == Some(w)));
+        return Some(if maybe { Presence::Unknown } else { Presence::Absent });
+    }
+    let uuids: Vec<String> = query(uri, "uuid").map(bare_uuid).into_iter().chain(text(attributes, "printer-uuid").map(bare_uuid)).collect();
+    if bus.devices.iter().any(|d| uuids.iter().any(|u| d.printer_uuid.as_deref() == Some(u.as_str())
+        || d.serial.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(u)))) {
+        return Some(Presence::Present);
+    }
+    let Some(wanted) = wanted else { return Some(Presence::Unknown) };
+    let on_bus = bus.printers_of(&wanted).count();
+    let in_cups = bus.usb_makers.iter().filter(|m| **m == wanted).count();
+    Some(match (on_bus, in_cups) {
+        (0, _) => Presence::Absent,
+        (1, 1) => Presence::Present,
+        _ => Presence::Unknown,
+    })
+}
+
+/// A presença de uma impressora, das filas USB dela: ligada se uma a acha; desligada só se
+/// todas dizem que não; sem inventário, ou na dúvida, não se sabe.
+fn printer_presence(queues: &[&(String, Attributes)], bus: Option<&Bus>) -> Presence {
+    let Some(bus) = bus else { return Presence::Unknown };
+    let each: Vec<Presence> = queues.iter().filter_map(|(_, a)| presence(a, bus)).collect();
+    if each.contains(&Presence::Present) {
+        Presence::Present
+    } else if !each.is_empty() && each.iter().all(|p| *p == Presence::Absent) {
+        Presence::Absent
+    } else {
+        Presence::Unknown
+    }
 }
 
 /// O valor de um parâmetro na consulta do device-uri (`?serial=...&uuid=...`), sem os %XX.
@@ -290,7 +348,7 @@ fn quoted<'a>(values: impl IntoIterator<Item = &'a str>) -> String {
 /// `printer_state = disconnected` e os erros `offline` e `disconnected`, além dos que houver;
 /// a que está nele, parada à espera ou imprimindo, não é `offline` só pelo `offline-report`
 /// que o CUPS deixa na fila.
-fn fact(queues: &[&(String, Attributes)], host: &str, observed: &str, ttl: u64, usb: Option<&[Device]>) -> String {
+fn fact(queues: &[&(String, Attributes)], host: &str, observed: &str, ttl: u64, usb: Option<&Bus>) -> String {
     let device = queues.iter().map(|(name, _)| name).min_by_key(|name| (numbered(name), name.len(), name.as_str())).expect("a printer has a queue");
     let (_, attributes) = queues.iter().max_by_key(|(name, attributes)| (told(attributes), name == device)).expect("a printer has a queue");
     let connections: Vec<&str> = queues.iter().map(|(_, a)| connection(text(a, "device-uri"))).collect();
@@ -625,64 +683,127 @@ mod tests {
         deskjet("HP_DeskJet_3510_series", &format!("ippusb://HP%20DeskJet%203510%20series._ipp._tcp.local/?uuid={UUID}"), reasons, false, 0)
     }
 
+    /// Um dispositivo que não é impressora (um teclado, uma dock, uma câmera).
+    fn gadget(vendor: &str) -> Device {
+        Device { class: "hid", ..usb(vendor, "Keyboard", None, None) }
+    }
+
+    /// A presença de uma fila sozinha, com o CUPS só com ela.
+    fn alone(queue: &(String, Attributes), devices: &[Device]) -> Option<Presence> {
+        presence(&queue.1, &Bus::new(devices, &[vec![queue]]))
+    }
+
+    fn with_bus(queue: &(String, Attributes), devices: &[Device]) -> String {
+        fact(&[queue], "mac-1", "t", 180, Some(&Bus::new(devices, &[vec![queue]])))
+    }
+
+    fn usb_queue(name: &str, uri: &str, model: &str) -> (String, Attributes) {
+        let group = vec![(0x23, "printer-state", 3i32.to_be_bytes().to_vec()), (0x44, "printer-state-reasons", b"offline-report".to_vec()),
+                         (0x41, "printer-make-and-model", model.as_bytes().to_vec()), (0x45, "device-uri", uri.as_bytes().to_vec())];
+        (name.to_string(), ipp::printers(&response(&[group])).unwrap()[0].clone())
+    }
+
     #[test]
     fn an_unplugged_usb_printer_is_disconnected_and_offline() {
         let queue = ippusb(&["offline-report", "media-needed"]);
-        // Só um mouse no barramento: nenhuma HP.
-        let mouse = [Device { vendor: Some("Logitech".into()), product: Some("USB Receiver".into()), class: "hid", ..usb("x", "x", None, None) }];
-        let fact = fact(&[&queue], "mac-1", "t", 180, Some(&mouse));
+        // Só um mouse no barramento: nenhuma impressora HP.
+        let fact = with_bus(&queue, &[Device { vendor: Some("Logitech".into()), ..gadget("x") }]);
         assert!(fact.contains(r#""status":"offline","printer_state":"disconnected","errors":["offline","no_paper","disconnected"],"reasons":["offline-report","media-needed"]"#), "{fact}");
-        // Nada no barramento, nem o offline-report: os dois erros, do mesmo jeito.
-        let fact = super::fact(&[&ippusb(&["none"])], "mac-1", "t", 180, Some(&[]));
+        // Um teclado e uma dock da HP não são a impressora: desligada do mesmo jeito.
+        let fact = with_bus(&ippusb(&["none"]), &[gadget("HP"), gadget("Hewlett-Packard")]);
         assert!(fact.contains(r#""status":"offline","printer_state":"disconnected","errors":["offline","disconnected"],"#), "{fact}");
     }
 
     #[test]
     fn a_plugged_usb_printer_is_not_offline_for_an_offline_report() {
         let queue = ippusb(&["offline-report", "media-needed"]);
-        // Achada pelo fabricante: a Deskjet não diz o uuid pelo USB.
-        let hp = [usb("HP", "Deskjet 3510 series", Some("XX0000000000"), None)];
-        let fact = fact(&[&queue], "mac-1", "t", 180, Some(&hp));
+        // Achada pelo fabricante: a única impressora HP no barramento e a única fila USB HP.
+        let hp = [usb("HP", "Deskjet 3510 series", Some("XX0000000000"), None), gadget("HP")];
+        let fact = with_bus(&queue, &hp);
         assert!(fact.contains(r#""status":"idle","printer_state":"idle","errors":["no_paper"],"reasons":["offline-report","media-needed"]"#), "{fact}");
         // Parada (printer-state 5), o offline fica: é a fila que diz.
         let mut stopped = ippusb(&["offline-report"]);
         stopped.1.insert("printer-state".into(), vec![Value::Int(5)]);
-        assert!(super::fact(&[&stopped], "mac-1", "t", 180, Some(&hp)).contains(r#""status":"stopped","printer_state":"stopped","errors":["offline"],"#));
+        assert!(with_bus(&stopped, &hp).contains(r#""status":"stopped","printer_state":"stopped","errors":["offline"],"#));
     }
 
     #[test]
-    fn without_the_usb_inventory_nothing_changes() {
+    fn unknown_keeps_what_cups_says() {
         let queue = ippusb(&["offline-report"]);
+        let before = r#""status":"idle","printer_state":"idle","errors":["offline"],"#;
+        // Sem inventário.
         let fact = fact(&[&queue], "mac-1", "t", 180, None);
-        assert!(fact.contains(r#""status":"idle","printer_state":"idle","errors":["offline"],"#), "{fact}");
+        assert!(fact.contains(before), "{fact}");
+        // Duas impressoras HP no barramento: não se sabe qual; o offline-report fica.
+        let two = [usb("HP", "Deskjet", Some("A1"), None), usb("HP", "LaserJet", Some("B2"), None)];
+        assert_eq!(alone(&queue, &two), Some(Presence::Unknown));
+        assert!(with_bus(&queue, &two).contains(before));
         // Uma impressora de rede não se procura no barramento.
         let network = deskjet("Rede", "ipp://printer.example/ipp/print", &["offline-report"], false, 0);
-        assert!(super::fact(&[&network], "mac-1", "t", 180, Some(&[])).contains(r#""status":"idle","printer_state":"idle","errors":["offline"],"#));
+        assert_eq!(alone(&network, &[]), None);
+        assert!(with_bus(&network, &[]).contains(before));
     }
 
     #[test]
-    fn the_usb_printer_is_found_by_serial_or_by_uuid() {
+    fn by_serial() {
         let queue = ("HP_Color_LaserJet_M255".to_string(), ipp::printers(&response(&[usb_hp()])).unwrap()[0].clone());
-        let attributes = &queue.1;
-        // O serial= decide sozinho: outra HP no barramento não é esta.
-        assert_eq!(presence(attributes, &[usb("HP", "Color LaserJet Pro M255dw", Some("vnb3k00000"), None)]), Presence::Present);
-        assert_eq!(presence(attributes, &[usb("HP", "Color LaserJet Pro M255dw", Some("OTHER00000"), None)]), Presence::Absent);
-        let fact = fact(&[&queue], "caixa-1", "t", 180, Some(&[usb("HP", "LaserJet", Some("OTHER00000"), None)]));
+        // O serial dela: ligada.
+        assert_eq!(alone(&queue, &[usb("HP", "Color LaserJet Pro M255dw", Some("vnb3k00000"), None)]), Some(Presence::Present));
+        // Outra HP com outro serial, mais um teclado HP: desligada.
+        let other = [usb("HP", "LaserJet", Some("OTHER00000"), None), gadget("HP")];
+        assert_eq!(alone(&queue, &other), Some(Presence::Absent));
+        let fact = with_bus(&queue, &other);
         assert!(fact.contains(r#""status":"offline","printer_state":"disconnected","errors":["low_toner","no_paper","offline","disconnected"],"#), "{fact}");
-        // O uuid: pelo UUID: do 1284 Device ID ou pelo serial, mesmo de outro fabricante.
-        let (_, by_uuid) = ippusb(&["none"]);
-        assert_eq!(presence(&by_uuid, &[usb("Acme", "Printer", None, Some(UUID))]), Presence::Present);
-        assert_eq!(presence(&by_uuid, &[usb("Acme", "Printer", Some(&UUID.to_uppercase()), None)]), Presence::Present);
-        assert_eq!(presence(&by_uuid, &[usb("Acme", "Printer", Some("ABC"), None)]), Presence::Absent);
-        assert_eq!(presence(&by_uuid, &[usb("Hewlett-Packard", "Deskjet", None, None)]), Presence::Present);
-        // Sem modelo nem serial, não se sabe.
-        let bare = deskjet("x", "usb://", &["none"], false, 0).1;
-        let mut bare = bare;
-        bare.remove("printer-make-and-model");
-        bare.remove("printer-uuid");
-        assert_eq!(presence(&bare, &[]), Presence::Unknown);
+        // Uma impressora HP sem serial poderia ser ela: não se sabe.
+        assert_eq!(alone(&queue, &[usb("HP", "LaserJet", None, None)]), Some(Presence::Unknown));
+        // Sem serial, mas de outro fabricante: desligada.
+        assert_eq!(alone(&queue, &[usb("EPSON", "TM-T20", None, None)]), Some(Presence::Absent));
+    }
+
+    #[test]
+    fn by_uuid() {
+        let queue = ippusb(&["none"]);
+        // Pelo UUID: do 1284 Device ID ou pelo serial, mesmo com outras HP no barramento.
+        let crowd = [usb("HP", "LaserJet", Some("B2"), None), usb("HP", "OfficeJet", Some("C3"), None)];
+        let by_1284 = [crowd.as_slice(), &[usb("HP", "Deskjet", None, Some(UUID))]].concat();
+        assert_eq!(alone(&queue, &by_1284), Some(Presence::Present));
+        let by_serial = [crowd.as_slice(), &[usb("HP", "Deskjet", Some(&UUID.to_uppercase()), None)]].concat();
+        assert_eq!(alone(&queue, &by_serial), Some(Presence::Present));
+    }
+
+    #[test]
+    fn by_maker() {
+        let queue = ippusb(&["none"]);
+        assert_eq!(alone(&queue, &[usb("Hewlett-Packard", "Deskjet", None, None)]), Some(Presence::Present));
+        assert_eq!(alone(&queue, &[gadget("HP")]), Some(Presence::Absent));
+        assert_eq!(alone(&queue, &[]), Some(Presence::Absent));
+        assert_eq!(alone(&queue, &[usb("HP", "Deskjet", None, None), usb("HP", "LaserJet", None, None)]), Some(Presence::Unknown));
+        // Duas impressoras USB HP no CUPS e uma no barramento: não se sabe qual é.
+        let laser = usb_queue("LaserJet", "ippusb://HP%20LaserJet._ipp._tcp.local/?uuid=aaaa0000-0000-0000-0000-000000000002", "HP LaserJet");
+        let bus_devices = [usb("HP", "Deskjet", None, None)];
+        let bus = Bus::new(&bus_devices, &[vec![&queue], vec![&laser]]);
+        assert_eq!(presence(&queue.1, &bus), Some(Presence::Unknown));
+        // As duas filas ippusb da mesma impressora são uma impressora só.
+        let twin = ippusb(&["none"]);
+        let bus = Bus::new(&bus_devices, &[vec![&queue, &twin]]);
+        assert_eq!(printer_presence(&[&queue, &twin], Some(&bus)), Presence::Present);
+        // O fabricante vem do usb://FABRICANTE/ antes do modelo.
+        assert_eq!(queue_maker(&usb_queue("x", "usb://EPSON/TM-T20", "Generic Text-Only").1).as_deref(), Some("epson"));
         assert_eq!(maker("Hewlett-Packard HP LaserJet").as_deref(), Some("hp"));
-        assert_eq!(maker("  ").as_deref(), None);
+        assert_eq!(maker("HP%20Inc/x").as_deref(), Some("hp"));
+        assert_eq!(maker("  "), None);
+    }
+
+    #[test]
+    fn a_generic_or_raw_queue_is_never_disconnected() {
+        for (uri, model) in [("usb://Generic/Text?x=1", "Generic Text-Only"), ("usb://Raw/Printer", "Raw Queue"), ("usb://Local/Printer", "Local Raw Printer")] {
+            let queue = usb_queue("Cupom", uri, model);
+            assert_eq!(alone(&queue, &[]), Some(Presence::Unknown), "{uri}");
+            assert!(with_bus(&queue, &[]).contains(r#""status":"idle","printer_state":"idle","errors":["offline"],"#), "{uri}");
+        }
+        // Uma ippusb que só diz `Generic` no modelo: idem.
+        let generic = usb_queue("G", "ippusb://Printer._ipp._tcp.local/", "Generic IPP Everywhere");
+        assert_eq!(alone(&generic, &[]), Some(Presence::Unknown));
     }
 
     #[test]
