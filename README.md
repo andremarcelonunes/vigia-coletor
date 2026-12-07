@@ -177,11 +177,21 @@ tela do coletor e vai para a fonte `observacao` do vigia, só para as regras.
   device-uri), `model`, `kind = receipt` na impressora de cupom (veja abaixo), e da fila que
   mais diz: `status` e `printer_state` (o mesmo valor, de printer-state, como o
   `printer_state` das impressoras de rede achadas pela descoberta: `idle`, `printing`,
-  `stopped` ou `unknown`), `errors` (os mesmos nomes, tirados de printer-state-reasons;
-  `low_ink`/`no_ink` numa de tinta), `reasons`, `supplies` (de marker-names, -colors, -levels
+  `stopped` ou `unknown`; e `disconnected`, abaixo), `errors` (os mesmos nomes, tirados de
+  printer-state-reasons; `low_ink`/`no_ink` numa de tinta; e `disconnected`), `reasons`, `supplies` (de marker-names, -colors, -levels
   e -types, nos mesmos campos do SNMP, com `kind`; -types vale nas duas grafias, a do IPP,
   `ink-cartridge`, e a do Printer-MIB que o cupsd repassa, `inkCartridge`; níveis negativos
-  ficam `unknown`, sem `level_percent`) e `accepting_jobs`; `jobs` é a soma. Sem CUPS, nada. No
+  ficam `unknown`, sem `level_percent`) e `accepting_jobs`; `jobs` é a soma. O CUPS deixa a
+  fila de uma impressora USB desligada parada à espera, como se nada fosse: numa fila USB
+  (usb:// ou ippusb://), o coletor olha o barramento, o mesmo inventário do `host.usb`. A
+  impressora é achada pelo `serial=` do device-uri (que decide sozinho), pelo uuid (o `uuid=`
+  ou o printer-uuid, contra o serial do dispositivo ou o `UUID:` do IEEE 1284 Device ID), ou,
+  quando nenhum dos dois casa, pelo fabricante (nenhum dispositivo dele no barramento é
+  impressora desligada). Fora do barramento: `status = offline`, `printer_state =
+  disconnected` e os erros `offline` e `disconnected` além dos que houver (o `offline` faz as
+  regras de sempre dispararem; o `disconnected` diz que é cabo, não defeito). No barramento,
+  parada à espera ou imprimindo, o `offline-report` que o CUPS deixa na fila não vira
+  `offline`. Sem inventário (não se leu), como antes. Sem CUPS, nada. No
   Windows, as impressoras do spooler (Win32_Printer, numa chamada do PowerShell com 20 s de
   prazo): USB, de rede ou compartilhadas, sem as virtuais (PDF, XPS, OneNote, fax), com
   `method = spooler`, `connection` pela porta (USB/DOT4, TCP/IP, WSD, `\\servidor\fila`),

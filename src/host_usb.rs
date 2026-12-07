@@ -28,6 +28,9 @@ pub(crate) struct Device {
     pub serial: Option<String>,
     /// `ok`, `error` ou `disabled` (os dois últimos só o Windows diz).
     pub status: &'static str,
+    /// O `UUID:` do IEEE 1284 Device ID de uma impressora, nu e em minúsculas, quando ela diz
+    /// (só o macOS o lê). Não vai no fato: serve para achar a fila do CUPS que é dela.
+    pub printer_uuid: Option<String>,
 }
 
 /// A classe USB (do dispositivo ou da interface), pelo código da USB-IF.
@@ -91,7 +94,7 @@ fn device(vendor_id: String, product_id: String, vendor: Option<String>, product
         Some(serial) => format!("{vendor_id}:{product_id}:{serial}"),
         None => format!("{vendor_id}:{product_id}@{port}"),
     };
-    Device { id, vendor_id, product_id, vendor, product, class, serial, status }
+    Device { id, vendor_id, product_id, vendor, product, class, serial, status, printer_uuid: None }
 }
 
 /// Sem hubs, em ordem de id, e sem ids repetidos: dois aparelhos com o mesmo serial (os
@@ -178,6 +181,14 @@ fn guess_class(name: &str, vendor_id: &str) -> &'static str {
     }
 }
 
+/// Um campo do IEEE 1284 Device ID (`MFG:HP;MDL:...;UUID:...;`), pela chave, sem espaços.
+pub(crate) fn ieee1284_field<'a>(id: &'a str, key: &str) -> Option<&'a str> {
+    id.split(';').find_map(|field| {
+        let (k, v) = field.trim().split_once(':')?;
+        k.trim().eq_ignore_ascii_case(key).then(|| v.trim()).filter(|v| !v.is_empty())
+    })
+}
+
 /// Os dispositivos do `system_profiler SPUSBDataType -json`: a árvore dos barramentos, com os
 /// dispositivos em `_items`; os hubs (pelo nome) ficam de fora, o que está atrás deles não.
 pub(crate) fn mac(v: &Value) -> Vec<Device> {
@@ -190,11 +201,13 @@ pub(crate) fn mac(v: &Value) -> Vec<Device> {
                 let port = item.get("location_id").text().and_then(|l| l.split_whitespace().next()).unwrap_or("").to_string();
                 // O IEEE 1284 Device ID só vem de uma interface de impressora (0x07): `CLS:PRINTER`
                 // diz que é uma, mesmo com um nome que não diz (`Deskjet 3510 series`).
-                let printer = item.get("1284DeviceID").text().is_some_and(|id| id.split(';')
-                    .any(|field| field.trim().split_once(':').is_some_and(|(k, v)| k.trim() == "CLS" && v.trim().eq_ignore_ascii_case("PRINTER"))));
+                let ieee1284 = item.get("1284DeviceID").text().unwrap_or("");
+                let printer = ieee1284_field(ieee1284, "CLS").is_some_and(|v| v.eq_ignore_ascii_case("PRINTER"));
                 let class = if printer { "printer" } else { guess_class(name.as_deref().unwrap_or(""), &vendor_id) };
-                found.push((device(vendor_id, product_id, clean(item.get("manufacturer").text()), name, class,
-                                   serial(item.get("serial_num").text()), &port, "ok"), port));
+                let mut found_device = device(vendor_id, product_id, clean(item.get("manufacturer").text()), name, class,
+                                              serial(item.get("serial_num").text()), &port, "ok");
+                found_device.printer_uuid = ieee1284_field(ieee1284, "UUID").map(|u| u.trim_start_matches("urn:uuid:").to_ascii_lowercase());
+                found.push((found_device, port));
             }
             walk(item, found);
         }
@@ -363,18 +376,18 @@ pub(crate) fn fact(devices: &[Device], appeared: &[Change], gone: &[Change], hos
 /// Lê os dispositivos desta máquina. `None` quando não se conseguiu ler: aí não sai fato,
 /// para não dizer que tudo sumiu.
 #[cfg(target_os = "linux")]
-fn read() -> Option<Vec<Device>> {
+pub(crate) fn read() -> Option<Vec<Device>> {
     read_sysfs(Path::new("/sys/bus/usb/devices")).map(|sysfs| linux(&sysfs))
 }
 
 #[cfg(target_os = "macos")]
-fn read() -> Option<Vec<Device>> {
+pub(crate) fn read() -> Option<Vec<Device>> {
     let ran = crate::host_inventory::run_for("/usr/sbin/system_profiler", &["SPUSBDataType", "-json"], std::time::Duration::from_secs(15))?;
     crate::json::parse(&ran.out).map(|v| mac(&v))
 }
 
 #[cfg(windows)]
-fn read() -> Option<Vec<Device>> {
+pub(crate) fn read() -> Option<Vec<Device>> {
     let command = crate::host_windows::encoded(WINDOWS_SCRIPT);
     let ran = crate::host_inventory::run(&crate::host_windows::powershell(), &["-NoProfile", "-NonInteractive", "-NoLogo", "-EncodedCommand", &command])?;
     crate::json::parse(&ran.out).map(|v| windows(&v))
@@ -435,7 +448,7 @@ mod tests {
             ("1753:c902:8D123456", "serial", "ok"),
         ]);
         assert_eq!(devices[0], Device { id: "04b8:0e15:J6HF012345".into(), vendor_id: "04b8".into(), product_id: "0e15".into(),
-            vendor: Some("EPSON".into()), product: Some("TM-T20".into()), class: "printer", serial: Some("J6HF012345".into()), status: "ok" });
+            vendor: Some("EPSON".into()), product: Some("TM-T20".into()), class: "printer", serial: Some("J6HF012345".into()), status: "ok", printer_uuid: None });
         assert_eq!(devices[1].serial, None);
     }
 
@@ -466,6 +479,18 @@ mod tests {
  {"_name":"FT232R USB UART","location_id":"0x00130000 / 5","manufacturer":"FTDI","product_id":"0x6001","serial_num":"000000000000","vendor_id":"0x0403  (Future Technology Devices International Limited)"}],
  "_name":"USB2.0 Hub","location_id":"0x00100000 / 1","product_id":"0x0608","vendor_id":"0x05e3  (Genesys Logic, Inc.)"}],
  "_name":"USB31Bus","host_controller":"AppleT8122USBXHCI"}]}"#;
+
+    #[test]
+    fn the_1284_device_id_says_class_and_uuid() {
+        let id = "MFG:HP;MDL:Deskjet 3500 series;CLS:PRINTER; UUID : urn:uuid:AAAA0000-0000-0000-0000-000000000001 ;";
+        assert_eq!(ieee1284_field(id, "cls"), Some("PRINTER"));
+        assert_eq!(ieee1284_field(id, "UUID"), Some("urn:uuid:AAAA0000-0000-0000-0000-000000000001"));
+        assert_eq!(ieee1284_field(id, "SN"), None);
+        assert_eq!(ieee1284_field("garbage", "CLS"), None);
+        let mac_json = format!(r#"{{"SPUSBDataType":[{{"_items":[{{"_name":"Deskjet 3500 series","1284DeviceID":"{id}","location_id":"0x00120000 / 4","manufacturer":"HP","product_id":"0x0000","serial_num":"XX0000000000","vendor_id":"0x03f0"}}]}}]}}"#);
+        let devices = mac(&crate::json::parse(&mac_json).unwrap());
+        assert_eq!((devices[0].class, devices[0].printer_uuid.as_deref()), ("printer", Some("aaaa0000-0000-0000-0000-000000000001")));
+    }
 
     #[test]
     fn reads_the_usb_devices_of_macos() {

@@ -4,6 +4,7 @@
 
 use super::ipp::{self, Attributes, Value};
 use crate::event::rfc3339;
+use crate::host_usb::Device;
 use crate::json::{self, Object};
 use crate::snmp_poll::printer::{colour, level, marker_errors, supply_kind};
 use std::time::SystemTime;
@@ -17,15 +18,31 @@ const ATTRIBUTES: &[&str] = &[
     "printer-uuid",
 ];
 
+/// A porta para os dispositivos USB desta máquina: o CUPS deixa a fila de uma impressora USB
+/// desligada parada à espera (`idle`), como se nada fosse; quem diz se o cabo está lá é o
+/// barramento. `None` quando não se lê.
+pub(crate) trait UsbInventory {
+    fn devices(&self) -> Option<Vec<Device>>;
+}
+
+/// O inventário USB de verdade, o mesmo do fato `host.usb`.
+struct HostUsb;
+
+impl UsbInventory for HostUsb {
+    fn devices(&self) -> Option<Vec<Device>> {
+        crate::host_usb::read()
+    }
+}
+
 /// Lê as filas do CUPS desta máquina e manda um `printer.status` por impressora (as filas da
 /// mesma impressora juntas).
 pub(crate) fn cycle(every: u64, emit: &mut dyn FnMut(String)) {
     let agent = ipp::agent();
     let host = crate::host_metrics::hostname();
-    observe_at(&agent, "localhost:631", &host, (every * 3).max(180), emit);
+    observe_at(&agent, "localhost:631", &host, (every * 3).max(180), &HostUsb, emit);
 }
 
-fn observe_at(agent: &ureq::Agent, server: &str, host: &str, ttl: u64, emit: &mut dyn FnMut(String)) {
+fn observe_at(agent: &ureq::Agent, server: &str, host: &str, ttl: u64, usb: &dyn UsbInventory, emit: &mut dyn FnMut(String)) {
     // As filas, pelo nome: CUPS-Get-Printers, só com printer-name.
     let Some(list) = ipp::post(agent, &format!("http://{server}/"), &ipp::operation(CUPS_GET_PRINTERS, "", &["printer-name"])) else { return };
     let queues: Vec<String> = ipp::printers(&list).unwrap_or_default().iter()
@@ -39,9 +56,54 @@ fn observe_at(agent: &ureq::Agent, server: &str, host: &str, ttl: u64, emit: &mu
         answered.push((queue, attributes));
     }
     let observed = rfc3339(SystemTime::now());
+    // O barramento só é lido quando há fila USB: no macOS é um system_profiler.
+    let devices = answered.iter().any(|(_, a)| connection(text(a, "device-uri")) == "usb").then(|| usb.devices()).flatten();
     for printer in group(&answered) {
-        emit(fact(&printer, host, &observed, ttl));
+        emit(fact(&printer, host, &observed, ttl, devices.as_deref()));
     }
+}
+
+/// Se a impressora de uma fila USB está no barramento.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Presence { Present, Absent, Unknown }
+
+/// O fabricante, para comparar: a primeira palavra, em minúsculas (`Hewlett-Packard` é `hp`).
+fn maker(name: &str) -> Option<String> {
+    let first = name.split(|c: char| c.is_whitespace() || c == ',' || c == '/').find(|w| !w.is_empty())?.to_ascii_lowercase();
+    Some(if first == "hewlett-packard" || first == "hewlett" { "hp".to_string() } else { first })
+}
+
+/// Se a impressora de uma fila USB está entre os dispositivos. O `serial=` do device-uri
+/// decide sozinho (usb://HP/DeskJet?serial=...). O uuid (`uuid=` do device-uri ou o
+/// printer-uuid) acha a impressora pelo serial ou pelo `UUID:` do 1284 Device ID; quando não
+/// acha (a maior parte não o diz pelo USB), vale o fabricante: nenhum dispositivo dele no
+/// barramento é impressora desligada; um, a gente a dá por ligada. Sem nada disso, não se sabe.
+fn presence(attributes: &Attributes, devices: &[Device]) -> Presence {
+    let uri = text(attributes, "device-uri").unwrap_or("");
+    if connection(Some(uri)) != "usb" {
+        return Presence::Unknown;
+    }
+    let found = |yes: bool| if yes { Presence::Present } else { Presence::Absent };
+    if let Some(serial) = query(uri, "serial") {
+        return found(devices.iter().any(|d| d.serial.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(serial))));
+    }
+    let uuids: Vec<String> = query(uri, "uuid").map(bare_uuid).into_iter().chain(text(attributes, "printer-uuid").map(bare_uuid)).collect();
+    if devices.iter().any(|d| uuids.iter().any(|u| d.printer_uuid.as_deref() == Some(u.as_str())
+        || d.serial.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(u)))) {
+        return Presence::Present;
+    }
+    // O fabricante: do modelo, senão do usb://FABRICANTE/... do device-uri.
+    let from_uri = uri.split_once("://").filter(|(scheme, _)| scheme.eq_ignore_ascii_case("usb")).and_then(|(_, rest)| maker(rest));
+    let Some(wanted) = text(attributes, "printer-make-and-model").and_then(maker).or(from_uri) else { return Presence::Unknown };
+    found(devices.iter().any(|d| [d.vendor.as_deref(), d.product.as_deref()].into_iter().flatten().any(|n| maker(n).as_deref() == Some(wanted.as_str()))))
+}
+
+/// A presença de uma impressora, das filas dela: ligada se uma fila a acha; desligada se
+/// alguma diz que não e nenhuma a acha; sem inventário, não se sabe.
+fn printer_presence(queues: &[&(String, Attributes)], devices: Option<&[Device]>) -> Presence {
+    let Some(devices) = devices else { return Presence::Unknown };
+    let each: Vec<Presence> = queues.iter().map(|(_, a)| presence(a, devices)).collect();
+    if each.contains(&Presence::Present) { Presence::Present } else if each.contains(&Presence::Absent) { Presence::Absent } else { Presence::Unknown }
 }
 
 /// O valor de um parâmetro na consulta do device-uri (`?serial=...&uuid=...`), sem os %XX.
@@ -223,7 +285,12 @@ fn quoted<'a>(values: impl IntoIterator<Item = &'a str>) -> String {
 /// O `printer.status` de uma impressora, das filas dela: o nome (`device`) é o da fila sem
 /// `_2`/`_3`, a de nome mais curto; o estado, os erros e os suprimentos, da fila que mais diz;
 /// a ligação é USB se alguma fila é; os trabalhos, a soma.
-fn fact(queues: &[&(String, Attributes)], host: &str, observed: &str, ttl: u64) -> String {
+///
+/// Com o inventário USB: a impressora USB fora do barramento sai `status = offline`,
+/// `printer_state = disconnected` e os erros `offline` e `disconnected`, além dos que houver;
+/// a que está nele, parada à espera ou imprimindo, não é `offline` só pelo `offline-report`
+/// que o CUPS deixa na fila.
+fn fact(queues: &[&(String, Attributes)], host: &str, observed: &str, ttl: u64, usb: Option<&[Device]>) -> String {
     let device = queues.iter().map(|(name, _)| name).min_by_key(|name| (numbered(name), name.len(), name.as_str())).expect("a printer has a queue");
     let (_, attributes) = queues.iter().max_by_key(|(name, attributes)| (told(attributes), name == device)).expect("a printer has a queue");
     let connections: Vec<&str> = queues.iter().map(|(_, a)| connection(text(a, "device-uri"))).collect();
@@ -242,8 +309,11 @@ fn fact(queues: &[&(String, Attributes)], host: &str, observed: &str, ttl: u64) 
         .str("observed_at", observed).uint("ttl_seconds", ttl).str("device", device).raw("queues", &quoted(names)).str("host", host).str("method", "ipp")
         .str("connection", attached).opt("model", model).opt("kind", receipt.then_some("receipt"));
     // O status é o printer_state das impressoras de rede, com o nome de sempre aqui; os dois vão.
-    let state = printer_state(attributes);
-    event.str("status", state).str("printer_state", state);
+    // Desligada do USB, o status é `offline` (o que as regras já entendem) e o printer_state
+    // diz o porquê, `disconnected`.
+    let presence = if attached == "usb" { printer_presence(queues, usb) } else { Presence::Unknown };
+    let state = if presence == Presence::Absent { "disconnected" } else { printer_state(attributes) };
+    event.str("status", if presence == Presence::Absent { "offline" } else { state }).str("printer_state", state);
     let (names, colors, levels, types) = (texts(attributes, "marker-names"), texts(attributes, "marker-colors"), numbers(attributes, "marker-levels"), texts(attributes, "marker-types"));
     let (mut supplies, mut kinds) = (Vec::new(), Vec::new());
     for (index, name) in names.iter().enumerate() {
@@ -263,13 +333,22 @@ fn fact(queues: &[&(String, Attributes)], host: &str, observed: &str, ttl: u64) 
         kinds.push((marker, state));
     }
     let reasons: Vec<&str> = texts(attributes, "printer-state-reasons").into_iter().filter(|r| *r != "none").collect();
-    let mut found = errors(&reasons);
+    // Ligada e respondendo, o offline que ficou na fila não vale.
+    let current: Vec<&str> = reasons.iter().copied()
+        .filter(|r| !(presence == Presence::Present && matches!(state, "idle" | "printing") && r.starts_with("offline"))).collect();
+    let mut found = errors(&current);
     if receipt {
         // A térmica não tem toner.
         found.retain(|e| !matches!(*e, "low_toner" | "no_toner"));
     }
     // Tinta ou toner, pelo que os suprimentos dizem.
-    event.raw("errors", &quoted(marker_errors(found, &kinds))).raw("reasons", &quoted(reasons.iter().copied()));
+    let mut found = marker_errors(found, &kinds);
+    if presence == Presence::Absent {
+        for error in ["offline", "disconnected"] {
+            if !found.contains(&error) { found.push(error); }
+        }
+    }
+    event.raw("errors", &quoted(found)).raw("reasons", &quoted(reasons.iter().copied()));
     event.raw("supplies", &format!("[{}]", supplies.join(",")));
     let jobs: Vec<u64> = queues.iter().filter_map(|(_, a)| numbers(a, "queued-job-count").first().and_then(|n| u64::try_from(*n).ok())).collect();
     if !jobs.is_empty() {
@@ -351,7 +430,7 @@ mod tests {
     fn a_usb_queue_says_its_levels_in_the_same_fact() {
         let groups = ipp::printers(&response(&[usb_hp()])).unwrap();
         let queue = ("HP_Color_LaserJet_M255".to_string(), groups[0].clone());
-        let fact = fact(&[&queue], "caixa-1", "2026-12-05T10:00:00Z", 180);
+        let fact = fact(&[&queue], "caixa-1", "2026-12-05T10:00:00Z", 180, None);
         // Sem uuid, a impressora é o serial do device-uri.
         assert_eq!(fact, format!("{}{USB_HP_FACT}", concat!(r#"{"type":"printer.status","schema_version":1,"resource_id":"printer:caixa-1:VNB3K00000","#,
             r#""observed_at":"2026-12-05T10:00:00Z","ttl_seconds":180,"#)));
@@ -398,7 +477,7 @@ mod tests {
                                        (0x45, "device-uri", b"ipp://192.168.0.40/ipp/print".to_vec())]]);
         let (server, cupsd) = cupsd(vec![list, response(&[usb_hp()]), recepcao]);
         let mut facts = Vec::new();
-        observe_at(&ipp::agent(), &server, "caixa-1", 180, &mut |fact| facts.push(fact));
+        observe_at(&ipp::agent(), &server, "caixa-1", 180, &NoUsb, &mut |fact| facts.push(fact));
         let asked = cupsd.join().unwrap();
         assert_eq!(asked, [("POST / HTTP/1.1".to_string(), CUPS_GET_PRINTERS), ("POST /printers/HP_Color_LaserJet_M255 HTTP/1.1".to_string(), GET_PRINTER_ATTRIBUTES),
                            ("POST /printers/Fila%20da%20recepcao HTTP/1.1".to_string(), GET_PRINTER_ATTRIBUTES)]);
@@ -442,7 +521,7 @@ mod tests {
         ];
         let printers = group(&queues);
         assert_eq!(printers.len(), 1);
-        let fact = fact(&printers[0], "mac-lab", "2026-12-05T10:00:00Z", 180);
+        let fact = fact(&printers[0], "mac-lab", "2026-12-05T10:00:00Z", 180, None);
         assert!(fact.contains(&format!(r#""resource_id":"printer:mac-lab:{uuid}","#)), "{fact}");
         assert!(fact.contains(r#""device":"HP_DeskJet_3510_series","queues":["HP_DeskJet_3510_series","HP_DeskJet_3510_series_2","HP_DeskJet_3510_series_3"],"#), "{fact}");
         // USB porque duas filas são; o estado e os suprimentos da que mais disse (a dnssd); os trabalhos somados.
@@ -466,8 +545,8 @@ mod tests {
         let printers = group(&queues);
         let names: Vec<Vec<&str>> = printers.iter().map(|p| p.iter().map(|(n, _)| n.as_str()).collect()).collect();
         assert_eq!(names, [vec!["HP_DeskJet_3510_series"], vec!["Recepcao"], vec!["Brother", "Brother_2"]]);
-        assert!(fact(&printers[1], "h", "t", 180).contains(r#""resource_id":"printer:h:aaaa0000-0000-0000-0000-000000000040","#));
-        let brother = fact(&printers[2], "h", "t", 180);
+        assert!(fact(&printers[1], "h", "t", 180, None).contains(r#""resource_id":"printer:h:aaaa0000-0000-0000-0000-000000000040","#));
+        let brother = fact(&printers[2], "h", "t", 180, None);
         assert!(brother.contains(r#""resource_id":"printer:h:E78123","#) && brother.contains(r#""device":"Brother","queues":["Brother","Brother_2"],"#), "{brother}");
     }
 
@@ -476,14 +555,14 @@ mod tests {
         let epson = ("EPSON_TM-T20".to_string(), ipp::printers(&response(&[vec![(0x45, "device-uri", b"usb://EPSON/TM-T20?serial=J6HF012345".to_vec()),
             (0x41, "printer-make-and-model", b"EPSON TM-T20".to_vec()), (0x44, "printer-state-reasons", b"media-empty-error".to_vec()),
             (0x44, "", b"toner-empty-warning".to_vec())]])).unwrap()[0].clone());
-        let fact = fact(&[&epson], "caixa-1", "t", 180);
+        let fact = fact(&[&epson], "caixa-1", "t", 180, None);
         assert!(fact.contains(r#""model":"EPSON TM-T20","kind":"receipt","status":"unknown","printer_state":"unknown","errors":["no_paper"],"#), "{fact}");
         let text = ("Cupom".to_string(), ipp::printers(&response(&[vec![(0x45, "device-uri", b"serial:/dev/ttyS0?baud=9600".to_vec()),
             (0x41, "printer-make-and-model", b"Generic Text-Only Printer".to_vec())]])).unwrap()[0].clone());
-        assert!(super::fact(&[&text], "caixa-1", "t", 180).contains(r#""kind":"receipt""#));
+        assert!(super::fact(&[&text], "caixa-1", "t", 180, None).contains(r#""kind":"receipt""#));
         let hp = ("HP".to_string(), ipp::printers(&response(&[usb_hp()])).unwrap()[0].clone());
         // A HP não é de cupom: o kind dela é o dos suprimentos, não o da impressora.
-        assert!(!super::fact(&[&hp], "caixa-1", "t", 180).contains(r#""kind":"receipt""#));
+        assert!(!super::fact(&[&hp], "caixa-1", "t", 180, None).contains(r#""kind":"receipt""#));
     }
 
     /// Uma jato de tinta USB como o cupsd do macOS a dá: marker-types no nome do Printer-MIB
@@ -502,7 +581,7 @@ mod tests {
             (0x44, "marker-types", b"inkCartridge".to_vec()), (0x44, "", b"inkCartridge".to_vec()), (0x44, "", b"other".to_vec()),
         ];
         let queue = ("Deskjet".to_string(), ipp::printers(&response(&[group])).unwrap()[0].clone());
-        let fact = fact(&[&queue], "mac-1", "t", 180);
+        let fact = fact(&[&queue], "mac-1", "t", 180, None);
         assert!(fact.contains(r#""status":"printing","printer_state":"printing","errors":["low_ink","offline","no_paper","no_ink"],"#), "{fact}");
         assert!(fact.contains(concat!(r#""supplies":[{"name":"tri-color ink","type":"ink","kind":"ink","level_percent":20,"state":"ok"},"#,
             r#"{"name":"black ink","type":"ink","kind":"ink","color":"black","level_percent":0,"state":"empty"},"#,
@@ -518,13 +597,121 @@ mod tests {
         }
     }
 
+    /// O inventário USB de mentira: `None` é o que não se leu.
+    struct FakeUsb(Option<Vec<Device>>, std::cell::Cell<usize>);
+
+    impl UsbInventory for FakeUsb {
+        fn devices(&self) -> Option<Vec<Device>> {
+            self.1.set(self.1.get() + 1);
+            self.0.clone()
+        }
+    }
+
+    struct NoUsb;
+
+    impl UsbInventory for NoUsb {
+        fn devices(&self) -> Option<Vec<Device>> { None }
+    }
+
+    fn usb(vendor: &str, product: &str, serial: Option<&str>, uuid: Option<&str>) -> Device {
+        Device { id: format!("03f0:0000:{}", serial.unwrap_or("x")), vendor_id: "03f0".into(), product_id: "0000".into(),
+                 vendor: Some(vendor.into()), product: Some(product.into()), class: "printer", serial: serial.map(String::from),
+                 status: "ok", printer_uuid: uuid.map(String::from) }
+    }
+
+    const UUID: &str = "1c852a4d-b800-1f08-abcd-9cb654a1b2c3";
+
+    fn ippusb(reasons: &[&str]) -> (String, Attributes) {
+        deskjet("HP_DeskJet_3510_series", &format!("ippusb://HP%20DeskJet%203510%20series._ipp._tcp.local/?uuid={UUID}"), reasons, false, 0)
+    }
+
+    #[test]
+    fn an_unplugged_usb_printer_is_disconnected_and_offline() {
+        let queue = ippusb(&["offline-report", "media-needed"]);
+        // Só um mouse no barramento: nenhuma HP.
+        let mouse = [Device { vendor: Some("Logitech".into()), product: Some("USB Receiver".into()), class: "hid", ..usb("x", "x", None, None) }];
+        let fact = fact(&[&queue], "mac-1", "t", 180, Some(&mouse));
+        assert!(fact.contains(r#""status":"offline","printer_state":"disconnected","errors":["offline","no_paper","disconnected"],"reasons":["offline-report","media-needed"]"#), "{fact}");
+        // Nada no barramento, nem o offline-report: os dois erros, do mesmo jeito.
+        let fact = super::fact(&[&ippusb(&["none"])], "mac-1", "t", 180, Some(&[]));
+        assert!(fact.contains(r#""status":"offline","printer_state":"disconnected","errors":["offline","disconnected"],"#), "{fact}");
+    }
+
+    #[test]
+    fn a_plugged_usb_printer_is_not_offline_for_an_offline_report() {
+        let queue = ippusb(&["offline-report", "media-needed"]);
+        // Achada pelo fabricante: a Deskjet não diz o uuid pelo USB.
+        let hp = [usb("HP", "Deskjet 3510 series", Some("XX0000000000"), None)];
+        let fact = fact(&[&queue], "mac-1", "t", 180, Some(&hp));
+        assert!(fact.contains(r#""status":"idle","printer_state":"idle","errors":["no_paper"],"reasons":["offline-report","media-needed"]"#), "{fact}");
+        // Parada (printer-state 5), o offline fica: é a fila que diz.
+        let mut stopped = ippusb(&["offline-report"]);
+        stopped.1.insert("printer-state".into(), vec![Value::Int(5)]);
+        assert!(super::fact(&[&stopped], "mac-1", "t", 180, Some(&hp)).contains(r#""status":"stopped","printer_state":"stopped","errors":["offline"],"#));
+    }
+
+    #[test]
+    fn without_the_usb_inventory_nothing_changes() {
+        let queue = ippusb(&["offline-report"]);
+        let fact = fact(&[&queue], "mac-1", "t", 180, None);
+        assert!(fact.contains(r#""status":"idle","printer_state":"idle","errors":["offline"],"#), "{fact}");
+        // Uma impressora de rede não se procura no barramento.
+        let network = deskjet("Rede", "ipp://printer.example/ipp/print", &["offline-report"], false, 0);
+        assert!(super::fact(&[&network], "mac-1", "t", 180, Some(&[])).contains(r#""status":"idle","printer_state":"idle","errors":["offline"],"#));
+    }
+
+    #[test]
+    fn the_usb_printer_is_found_by_serial_or_by_uuid() {
+        let queue = ("HP_Color_LaserJet_M255".to_string(), ipp::printers(&response(&[usb_hp()])).unwrap()[0].clone());
+        let attributes = &queue.1;
+        // O serial= decide sozinho: outra HP no barramento não é esta.
+        assert_eq!(presence(attributes, &[usb("HP", "Color LaserJet Pro M255dw", Some("vnb3k00000"), None)]), Presence::Present);
+        assert_eq!(presence(attributes, &[usb("HP", "Color LaserJet Pro M255dw", Some("OTHER00000"), None)]), Presence::Absent);
+        let fact = fact(&[&queue], "caixa-1", "t", 180, Some(&[usb("HP", "LaserJet", Some("OTHER00000"), None)]));
+        assert!(fact.contains(r#""status":"offline","printer_state":"disconnected","errors":["low_toner","no_paper","offline","disconnected"],"#), "{fact}");
+        // O uuid: pelo UUID: do 1284 Device ID ou pelo serial, mesmo de outro fabricante.
+        let (_, by_uuid) = ippusb(&["none"]);
+        assert_eq!(presence(&by_uuid, &[usb("Acme", "Printer", None, Some(UUID))]), Presence::Present);
+        assert_eq!(presence(&by_uuid, &[usb("Acme", "Printer", Some(&UUID.to_uppercase()), None)]), Presence::Present);
+        assert_eq!(presence(&by_uuid, &[usb("Acme", "Printer", Some("ABC"), None)]), Presence::Absent);
+        assert_eq!(presence(&by_uuid, &[usb("Hewlett-Packard", "Deskjet", None, None)]), Presence::Present);
+        // Sem modelo nem serial, não se sabe.
+        let bare = deskjet("x", "usb://", &["none"], false, 0).1;
+        let mut bare = bare;
+        bare.remove("printer-make-and-model");
+        bare.remove("printer-uuid");
+        assert_eq!(presence(&bare, &[]), Presence::Unknown);
+        assert_eq!(maker("Hewlett-Packard HP LaserJet").as_deref(), Some("hp"));
+        assert_eq!(maker("  ").as_deref(), None);
+    }
+
+    #[test]
+    fn the_usb_inventory_is_read_only_when_a_queue_is_usb() {
+        let list = response(&[vec![(0x42, "printer-name", b"HP_Color_LaserJet_M255".to_vec())]]);
+        let (server, answered) = cupsd(vec![list, response(&[usb_hp()])]);
+        let inventory = FakeUsb(Some(Vec::new()), Default::default());
+        let mut facts = Vec::new();
+        observe_at(&ipp::agent(), &server, "caixa-1", 180, &inventory, &mut |fact| facts.push(fact));
+        answered.join().unwrap();
+        assert_eq!(inventory.1.get(), 1);
+        assert!(facts[0].contains(r#""printer_state":"disconnected""#), "{}", facts[0]);
+
+        let list = response(&[vec![(0x42, "printer-name", b"Rede".to_vec())]]);
+        let rede = response(&[vec![(0x23, "printer-state", 3i32.to_be_bytes().to_vec()), (0x45, "device-uri", b"ipp://printer.example/ipp/print".to_vec())]]);
+        let (server, answered) = cupsd(vec![list, rede]);
+        let inventory = FakeUsb(Some(Vec::new()), Default::default());
+        observe_at(&ipp::agent(), &server, "caixa-1", 180, &inventory, &mut |fact| facts.push(fact));
+        answered.join().unwrap();
+        assert_eq!(inventory.1.get(), 0);
+    }
+
     #[test]
     fn without_cups_there_is_nothing_to_say() {
         let closed = TcpListener::bind("127.0.0.1:0").unwrap();
         let server = closed.local_addr().unwrap().to_string();
         drop(closed);
         let mut facts = Vec::new();
-        observe_at(&ipp::agent(), &server, "caixa-1", 180, &mut |fact| facts.push(fact));
+        observe_at(&ipp::agent(), &server, "caixa-1", 180, &NoUsb, &mut |fact| facts.push(fact));
         assert!(facts.is_empty());
     }
 
