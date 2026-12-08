@@ -205,6 +205,19 @@ pub(crate) struct Who {
     pub application: String,
 }
 
+impl Who {
+    /// Um contêiner numa máquina: o serviço pelo nome dele, e a aplicação pelo projeto do
+    /// Compose, quando é de um.
+    fn rename(&mut self, named: Option<containers::Named>) {
+        if let Some(n) = named {
+            self.service = n.service;
+            if let Some(a) = n.application {
+                self.application = a;
+            }
+        }
+    }
+}
+
 /// O que se lê do cluster: o rótulo `app.kubernetes.io/part-of` de uma carga, quando o Beyla
 /// não o deu, e para quem vai o endereço de uma chamada de cliente.
 pub(crate) trait PartOf {
@@ -228,7 +241,13 @@ pub(crate) trait PartOf {
     }
 
     /// Numa máquina com `apm.include_containers = docker`: o contêiner que publica a porta.
-    fn published(&mut self, _port: u16) -> Option<String> {
+    fn published(&mut self, _port: u16) -> Option<containers::Named> {
+        None
+    }
+
+    /// Numa máquina com `apm.include_containers = docker`: o contêiner que um serviço da
+    /// aplicação `application` chama por `host` (o serviço do Compose, o nome do contêiner).
+    fn called(&mut self, _application: &str, _host: &str) -> Option<containers::Named> {
         None
     }
 
@@ -250,8 +269,9 @@ pub(crate) enum Seen {
     Host,
     /// Num pod de um cluster da máquina: fica de fora.
     Skip,
-    /// Num contêiner fora do Kubernetes: o serviço é o nome dele.
-    Named(String),
+    /// Num contêiner fora do Kubernetes: o serviço é o nome dele, e a aplicação o projeto do
+    /// Compose, quando é de um.
+    Named(containers::Named),
 }
 
 /// Uma máquina Linux comum com o Beyla ao lado, sem cluster: o serviço é o `service_name` do
@@ -264,6 +284,34 @@ pub(crate) struct Machine {
     /// Com `apm.include_containers = docker`: onde roda cada processo e o nome dos contêineres.
     pub containers: Option<containers::Containers>,
     told: bool,
+    /// O estado do Docker dito por último (`apm.docker`), e quando; e onde está a configuração
+    /// do Beyla da máquina (`None` nos testes que não a leem).
+    docker_said: Option<(Instant, String)>,
+    beyla_config: Option<std::path::PathBuf>,
+}
+
+/// Onde o instalador do vigia põe a configuração do Beyla de uma máquina.
+pub(crate) const BEYLA_CONFIG: &str = "/etc/vigia-beyla.yaml";
+/// De quanto em quanto tempo o estado do Docker (`apm.docker`) é dito, se não mudou.
+const DOCKER_EVERY: Duration = Duration::from_secs(600);
+
+/// A configuração do Beyla deixa ver os processos em contêineres? Não, enquanto tem a entrada
+/// `containers_only: true` entre o que deixa de fora (a de omissão, que o instalador tira com
+/// Docker).
+pub(crate) fn beyla_sees_containers(yaml: &str) -> bool {
+    !yaml.lines().map(|l| l.split('#').next().unwrap_or("").trim()).any(|l| l.replace(' ', "") == "containers_only:true")
+}
+
+/// O que a tela mostra do Docker numa máquina: `ok`, ou o que falta, em português.
+pub(crate) fn docker_status(mode: &str, access: &crate::docker::Access, beyla_sees: Option<bool>) -> String {
+    use crate::docker::Access;
+    match (mode, access) {
+        ("docker", Access::Denied) => "sem acesso ao Docker: reinstale com Docker".into(),
+        ("docker", Access::Absent) => "sem Docker nesta máquina".into(),
+        ("docker", Access::Failed(e)) => format!("o Docker não respondeu: {e}"),
+        ("docker" | "yes", _) if beyla_sees == Some(false) => "o Beyla não vê os contêineres: reinstale com Docker".into(),
+        _ => "ok".into(),
+    }
 }
 
 /// Um host é o loopback?
@@ -276,12 +324,51 @@ impl Machine {
     pub(crate) fn new(apm: &Apm) -> Machine {
         let name = preflight::hostname();
         let containers = apm.docker_only.then(|| containers::Containers::new(std::path::Path::new("/proc"), &apm.docker_socket));
-        Machine { application: apm.application.clone().unwrap_or_else(|| name.clone()), name, containers, told: false }
+        Machine { application: apm.application.clone().unwrap_or_else(|| name.clone()), name, containers, told: false, docker_said: None, beyla_config: Some(BEYLA_CONFIG.into()) }
     }
 
     /// Só o nome e a aplicação, sem os contêineres.
     pub(crate) fn plain(name: &str, application: &str) -> Machine {
-        Machine { name: name.to_string(), application: application.to_string(), containers: None, told: false }
+        Machine { name: name.to_string(), application: application.to_string(), containers: None, told: false, docker_said: None, beyla_config: None }
+    }
+
+    /// O fato `apm.docker`: se há Docker, se o coletor fala com ele, se o Beyla vê os
+    /// contêineres, e o que falta para incluí-los, numa frase que a tela mostra.
+    fn docker_fact(&mut self, apm: &Apm, at: SystemTime) -> Option<String> {
+        let access = match self.containers.as_mut() {
+            Some(c) => {
+                c.touch();
+                c.access.clone()
+            }
+            None => match crate::docker::ask(&apm.docker_socket, "/_ping") {
+                Ok(_) => crate::docker::Access::Ok,
+                Err(a) => a,
+            },
+        };
+        let listed = self.containers.as_ref().filter(|_| access == crate::docker::Access::Ok).map(|c| c.listed);
+        let beyla = self.beyla_config.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).map(|t| beyla_sees_containers(&t));
+        let mode = if apm.docker_only { "docker" } else if apm.include_containers { "yes" } else { "no" };
+        let status = docker_status(mode, &access, beyla);
+        let mut o = Object::new();
+        o.str("type", "apm.docker").uint("schema_version", 1).str("resource_id", &format!("apm-docker:{}", apm.cluster)).str("observed_at", &rfc3339(at))
+            .uint("ttl_seconds", DOCKER_EVERY.as_secs() * 3).str("cluster", &apm.cluster).str("node", &self.name).str("mode", mode)
+            .raw("present", if access == crate::docker::Access::Absent { "false" } else { "true" }).str("docker", access.word());
+        if let crate::docker::Access::Failed(e) = &access {
+            o.str("docker_error", e);
+        }
+        o.raw("beyla_sees_containers", match beyla { Some(true) => "true", Some(false) => "false", None => "null" });
+        match listed {
+            Some(n) => o.uint("containers", n as u64),
+            None => o.raw("containers", "null"),
+        };
+        o.raw("ok", if status == "ok" { "true" } else { "false" }).str("status", &status);
+        // Dito ao mudar, e de 10 em 10 minutos.
+        let key = format!("{mode} {} {beyla:?} {listed:?} {status}", access.word());
+        if self.docker_said.as_ref().is_some_and(|(when, k)| *k == key && when.elapsed() < DOCKER_EVERY) {
+            return None;
+        }
+        self.docker_said = Some((Instant::now(), key));
+        Some(o.finish())
     }
 
     /// O host é esta máquina: o loopback ou o nome dela.
@@ -306,25 +393,44 @@ impl PartOf for Machine {
         None
     }
 
+    fn more_facts(&mut self, apm: &Apm, at: SystemTime) -> Vec<String> {
+        self.docker_fact(apm, at).into_iter().collect()
+    }
+
     fn machine(&self) -> Option<(&str, &str)> {
         Some((&self.name, &self.application))
     }
 
     fn container(&mut self, labels: &BTreeMap<String, String>) -> Seen {
         let Some(c) = self.containers.as_mut() else { return Seen::Host };
-        let Some(pid) = containers::pid_of(labels) else {
-            // Sem o pid não se sabe onde roda: o que diz que é de contêiner fica de fora.
-            return if contained(labels) { Seen::Skip } else { Seen::Host };
-        };
-        match c.place_of(pid) {
-            containers::Place::Host => Seen::Host,
-            containers::Place::Pod => Seen::Skip,
-            containers::Place::Container(id) => Seen::Named(c.name(&id)),
+        if let Some(pid) = containers::pid_of(labels) {
+            return match c.place_of(pid) {
+                containers::Place::Host => Seen::Host,
+                containers::Place::Pod => Seen::Skip,
+                containers::Place::Container(id) => Seen::Named(c.name(&id)),
+            };
+        }
+        // Sem o pid: o Beyla com os contêineres à vista dá o contêiner pelo nome (e às vezes
+        // pelo id). Um pod fica de fora; um nome que o Docker não conhece também.
+        if labels.iter().any(|(k, v)| k.starts_with("k8s_") && !v.is_empty()) {
+            return Seen::Skip;
+        }
+        if let Some(id) = labels.get("container_id").and_then(|v| crate::docker::hex_id(v)) {
+            return Seen::Named(c.name(&id));
+        }
+        match labels.get("container_name").map(|n| n.trim_start_matches('/')).filter(|n| !n.is_empty()) {
+            Some(name) => c.by_name(name).map(Seen::Named).unwrap_or(Seen::Skip),
+            None if contained(labels) => Seen::Skip,
+            None => Seen::Host,
         }
     }
 
-    fn published(&mut self, port: u16) -> Option<String> {
+    fn published(&mut self, port: u16) -> Option<containers::Named> {
         self.containers.as_mut()?.published(port)
+    }
+
+    fn called(&mut self, application: &str, host: &str) -> Option<containers::Named> {
+        self.containers.as_mut()?.called(application, host)
     }
 
     fn said(&mut self) -> Option<String> {
@@ -623,9 +729,7 @@ pub(crate) fn aggregate(apm: &Apm, now: &Scrape, before: &Scrape, cluster: &mut 
         }
         let Some(renamed) = machine_place(apm, on_machine.is_some(), labels, cluster) else { continue };
         if let Some(mut me) = who(labels, cluster) {
-            if let Some(n) = renamed {
-                me.service = n;
-            }
+            me.rename(renamed);
             known.entry((label(labels, "service_name").to_string(), label(labels, "service_namespace").to_string())).or_insert_with(|| me.clone());
             by_workload.entry((me.namespace.clone(), me.service.clone())).or_insert(me);
         }
@@ -648,9 +752,7 @@ pub(crate) fn aggregate(apm: &Apm, now: &Scrape, before: &Scrape, cluster: &mut 
         }
         let Some(renamed) = machine_place(apm, on_machine.is_some(), labels, cluster) else { continue };
         let Some(mut me) = who(labels, cluster) else { continue };
-        if let Some(n) = renamed {
-            me.service = n;
-        }
+        me.rename(renamed);
         if !observed(apm, &me.namespace) {
             continue;
         }
@@ -688,9 +790,17 @@ pub(crate) fn aggregate(apm: &Apm, now: &Scrape, before: &Scrape, cluster: &mut 
             } else if !(db || queue) && !internal(host) {
                 Edge { from: me, to_service: host.to_ascii_lowercase(), to_namespace: None, to_application: None, kind: "external" }
             } else {
-                // Uma porta da máquina que um contêiner publica: a ligação vai para ele.
-                let to = if apm.docker_only && m.local(host) { port.and_then(|p| cluster.published(p)) } else { None };
-                Edge { from: me, to_service: to.unwrap_or_else(|| m.address(host, port)), to_namespace: None, to_application: None, kind }
+                // Uma porta da máquina que um contêiner publica, ou um contêiner chamado pelo
+                // nome (o serviço do Compose): a ligação vai para ele.
+                let to = match apm.docker_only {
+                    true if m.local(host) => port.and_then(|p| cluster.published(p)),
+                    true => cluster.called(&me.application, host),
+                    false => None,
+                };
+                match to {
+                    Some(n) => Edge { from: me, to_service: n.service, to_namespace: None, to_application: n.application, kind },
+                    None => Edge { from: me, to_service: m.address(host, port), to_namespace: None, to_application: None, kind },
+                }
             };
             out.edges.entry(edge).or_default().add(&w, error);
             continue;
@@ -771,7 +881,7 @@ pub(crate) fn aggregate(apm: &Apm, now: &Scrape, before: &Scrape, cluster: &mut 
 
 /// Se uma série entra numa máquina, e com que nome: `None` fica de fora (um pod, ou um
 /// contêiner sem `apm.include_containers`); `Some(Some(nome))` é um contêiner, pelo nome dele.
-fn machine_place(apm: &Apm, on_machine: bool, labels: &BTreeMap<String, String>, cluster: &mut dyn PartOf) -> Option<Option<String>> {
+fn machine_place(apm: &Apm, on_machine: bool, labels: &BTreeMap<String, String>, cluster: &mut dyn PartOf) -> Option<Option<containers::Named>> {
     if !on_machine {
         return Some(None);
     }
@@ -837,10 +947,17 @@ pub(crate) fn facts(apm: &Apm, w: &Windowed, at: SystemTime, window: u64) -> Vec
     out
 }
 
-/// Os serviços que têm série de aplicação nesta leitura, os deste nó.
-fn local_services(s: &Scrape, part_of: &mut dyn PartOf) -> std::collections::BTreeSet<(String, String)> {
+/// Os serviços que têm série de aplicação nesta leitura, os deste nó, com o nome que os fatos
+/// dão (o do contêiner, numa máquina com `apm.include_containers = docker`).
+fn local_services(apm: &Apm, s: &Scrape, part_of: &mut dyn PartOf) -> std::collections::BTreeSet<(String, String)> {
+    let on_machine = part_of.machine().is_some();
     s.histograms.keys().filter(|(name, _)| SERVER.contains(&name.as_str()) || CLIENT_HTTP.contains(&name.as_str()) || name == CLIENT_DB || CLIENT_QUEUE.contains(&name.as_str()))
-        .filter_map(|(_, labels)| who(labels, part_of)).map(|w| (w.namespace, w.service)).collect()
+        .filter_map(|(_, labels)| {
+            let renamed = machine_place(apm, on_machine, labels, part_of)?;
+            let mut w = who(labels, part_of)?;
+            w.rename(renamed);
+            Some((w.namespace, w.service))
+        }).collect()
 }
 
 /// O serviço de cada processo que o Beyla vê, pelo pid do rótulo `instance`: o nome do
@@ -853,7 +970,7 @@ fn services_by_pid(s: &Scrape, part_of: &mut dyn PartOf) -> BTreeMap<u32, String
             continue;
         }
         let name = match part_of.container(labels) {
-            Seen::Named(n) => n,
+            Seen::Named(n) => n.service,
             Seen::Skip => continue,
             Seen::Host => label(labels, "service_name").to_string(),
         };
@@ -942,7 +1059,7 @@ impl Monitor {
             (self.log)(&format!("apm: {} answers again", self.apm.metrics_url));
         }
         let now = Scrape::of(expo::parse(&text));
-        let seen = local_services(&now, self.part_of.as_mut());
+        let seen = local_services(&self.apm, &now, self.part_of.as_mut());
         *self.local.lock().unwrap_or_else(|e| e.into_inner()) = seen;
         if let Some((before, then)) = &self.before {
             let window = at.duration_since(*then).map(|d| d.as_secs_f64().round() as u64).unwrap_or(self.apm.every).max(1);

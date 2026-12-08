@@ -33,4 +33,6 @@ pub mod winlog;
 mod kubernetes;
 mod pull;
 mod checks;
+mod docker;
+mod databases;
 mod apm;

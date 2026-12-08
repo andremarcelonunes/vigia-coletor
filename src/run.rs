@@ -953,6 +953,16 @@ pub fn start(config: &Config, sink: Arc<dyn Sink>, log: Arc<dyn Fn(&str) + Send 
         })?);
     }
 
+    // Os bancos de dados nos contêineres do Docker: o fio acorda a cada 15 s e verifica os
+    // que venceram (cada um a cada `db.every`, o MongoDB a cada `db.mongo_every`).
+    if let Some(databases) = config.databases.clone() {
+        let spool = Spool::open(&config.dir.join("databases"), config.queue_bytes)?;
+        std::fs::create_dir_all(&config.dir)?;
+        let mut monitor = crate::databases::Monitor::new(databases.clone(), &config.dir, shared.log.clone());
+        telemetry(&mut running, &sink, &shared, databases.input, spool, "vigia-databases", 15,
+                  move |_, emit| monitor.cycle(SystemTime::now(), emit))?;
+    }
+
     // O sinal de vida não passa pela fila: um sinal de vida de ontem não diz nada de hoje.
     if let Some(input) = &config.heartbeat {
         let (input, sink, shared, every, spools) = (input.clone(), sink.clone(), shared.clone(), Duration::from_secs(config.heartbeat_secs), running.spools.clone());

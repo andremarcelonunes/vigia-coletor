@@ -1341,3 +1341,40 @@ fn a_kubernetes_cluster_becomes_facts_and_its_pods_logs_become_events() {
     running.stop();
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// A unidade do systemd roda `--check` com o programa instalado antes de subir. Depois de uma
+/// troca, quem roda é a versão baixada (que recebe o bastão), e uma chave que só ela conhece não
+/// pode deixar o serviço fora do ar: a conferência é dela; sem ela, a chave desconhecida é aviso.
+#[cfg(unix)]
+#[test]
+fn check_is_judged_by_the_version_that_runs_and_an_unknown_key_is_a_warning() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+    let dir = temp("check");
+    let programs = dir.join("fila").join("program");
+    std::fs::create_dir_all(&programs).unwrap();
+    let key_file = public_key_file(&dir, 1);
+    let conf = dir.join("coletor.conf");
+    std::fs::write(&conf, format!("vigia = http://127.0.0.1:9\ndir = {}\ncollector.update_key_file = {}\nsyslog.udp = 127.0.0.1:0\nsyslog.key = k\nchave.do_futuro = sim\n", dir.join("fila").display(), key_file.display())).unwrap();
+    let check = || Command::new(env!("CARGO_BIN_EXE_vigia-coletor")).arg("--config").arg(&conf).arg("--check").output().unwrap();
+    // Sem versão baixada: este confere, e a chave que não conhece é aviso.
+    let out = check();
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{said} {}", String::from_utf8_lossy(&out.stderr));
+    assert!(said.contains("aviso: `chave.do_futuro` não é uma chave da versão") && said.contains("a configuração está certa"), "{said}");
+    // Um erro de verdade continua erro.
+    std::fs::write(&conf, std::fs::read_to_string(&conf).unwrap().replace("syslog.udp = 127.0.0.1:0", "syslog.udp = talvez")).unwrap();
+    assert!(!check().status.success());
+    // Com uma versão mais nova baixada, assinada: ela confere (e diz o que diz).
+    let body = "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'vigia-coletor 90.0.0'; exit 0; fi\necho \"conferido por 90 $VIGIA_COLETOR_HANDED $*\"\nexit 0\n";
+    let path = programs.join("vigia-coletor-90.0.0");
+    std::fs::write(&path, body).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(programs.join("vigia-coletor-90.0.0.sig"), sign(1, body.as_bytes())).unwrap();
+    std::fs::write(programs.join("current"), "vigia-coletor-90.0.0\n").unwrap();
+    let out = check();
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{said}");
+    assert!(said.contains("conferida pela versão 90.0.0") && said.contains(&format!("conferido por 90 1 --config {} --check", conf.display())), "{said}");
+    std::fs::remove_dir_all(dir).unwrap();
+}

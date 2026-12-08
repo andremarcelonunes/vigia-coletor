@@ -800,7 +800,9 @@ mod tests {
             assert_eq!((name.as_str(), key.as_str()), ("k8s-apm", "vgk_apm"));
             let status = crate::json::parse(status).unwrap();
             assert!(status.get("error").text().is_some_and(|e| e.starts_with("APM: Beyla sem resposta em http://127.0.0.1:1/metrics")), "{status:?}");
-            assert_eq!(status.get("queued_events").number(), Some(0.0), "{status:?}");
+            // O diagnóstico do nó (`node.preflight`) sai ao subir, num fio à parte: pode estar na
+            // fila ou já entregue quando o estado é lido.
+            assert!(status.get("queued_events").number().is_some_and(|n| n <= 1.0), "{status:?}");
         }
         // o que o vigia respondeu não é aplicado: o coletor não é gerido de longe
         assert!(m.applied() == 0 && m.config().syslog.is_none());

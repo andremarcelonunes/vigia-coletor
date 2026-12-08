@@ -2,20 +2,24 @@
 //!
 //! O Beyla da máquina vê todos os processos, também os dos contêineres; numa máquina que também
 //! roda um cluster (k3s, kubeadm), os pods dele já são vistos pelo APM do cluster e contariam duas
-//! vezes. O Beyla não sabe separar um contêiner do Docker de um pod; o coletor sabe: o rótulo
-//! `instance` de cada série é `<máquina>:<pid>`, e o cgroup do processo (`/proc/<pid>/cgroup`,
-//! que qualquer usuário lê) diz onde ele roda:
+//! vezes. O coletor separa um contêiner do Docker de um pod de dois jeitos, conforme a série:
 //!
-//! - debaixo de `kubepods` (`/kubepods.slice/...`, `/kubepods/...`): um pod, que fica de fora;
-//! - num escopo de contêiner (`docker-<id>.scope`, `/docker/<id>`, `cri-containerd-<id>.scope`,
-//!   `libpod-<id>.scope`, `nerdctl-<id>.scope`): um contêiner, com o id dele;
-//! - o resto: um processo da máquina, como antes.
+//! - com o pid (o rótulo `instance` é `<máquina>:<pid>`, como o Beyla põe num processo da
+//!   máquina), pelo cgroup do processo (`/proc/<pid>/cgroup`, que qualquer usuário lê):
+//!   debaixo de `kubepods` é um pod, que fica de fora; num escopo de contêiner
+//!   (`docker-<id>.scope`, `/docker/<id>`, `cri-containerd-<id>.scope`, `libpod-<id>.scope`,
+//!   `nerdctl-<id>.scope`), um contêiner, com o id dele; o resto, um processo da máquina;
+//! - sem o pid (o Beyla 3 com os contêineres à vista põe `instance="<serviço>.<contêiner>"` e
+//!   `container_name="projeto-servico-1"`), pelo nome: o contêiner que o Docker lista com esse
+//!   nome; um que o Docker não conhece (o de um pod, de outro runtime) fica de fora.
 //!
-//! O nome de um contêiner é o do serviço do Compose (`com.docker.compose.service`), senão o nome
-//! dele, que o coletor pergunta ao Docker pelo socket (`GET /containers/json`, a cada minuto); sem
-//! acesso ao socket (o coletor fora do grupo `docker`), `container-<id curto>`. A mesma lista diz
-//! as portas que cada contêiner publica na máquina: uma chamada a `localhost:8100` que o
-//! `docker-proxy` leva ao contêiner vira a ligação para o contêiner, pelo nome dele.
+//! O nome de um contêiner é o do serviço do Compose (`com.docker.compose.service`), com o projeto
+//! (`com.docker.compose.project`) como aplicação; sem Compose, o nome dele. O coletor pergunta ao
+//! Docker pelo socket (`GET /containers/json`, a cada minuto, e de novo em 10 s quando aparece um
+//! que não estava); sem acesso ao socket (o coletor fora do grupo `docker`), `container-<id
+//! curto>` ou o nome que o Beyla deu. A mesma lista diz as portas que cada contêiner publica na
+//! máquina: uma chamada a `localhost:8100` que o `docker-proxy` leva ao contêiner vira a ligação
+//! para o contêiner, pelo nome dele.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -23,13 +27,6 @@ use std::time::{Duration, Instant};
 
 /// De quanto em quanto tempo se pergunta de novo ao Docker, e se relê o cgroup de um pid.
 const TTL: Duration = Duration::from_secs(60);
-#[cfg(unix)]
-/// O prazo de uma pergunta ao Docker: curto, que ela corre no ciclo do APM e um Docker
-/// travado não pode segurá-lo; depois de uma falha, só se pergunta de novo no minuto seguinte.
-const ASK: Duration = Duration::from_secs(2);
-#[cfg(unix)]
-/// O teto da resposta do Docker.
-const MAX_ANSWER: u64 = 8 << 20;
 
 /// Onde um processo roda, pelo cgroup dele.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,9 +44,7 @@ pub(crate) fn pid_of(labels: &BTreeMap<String, String>) -> Option<u32> {
     labels.get("instance")?.rsplit_once(':')?.1.parse().ok().filter(|p| *p > 0)
 }
 
-fn hex_id(text: &str) -> Option<String> {
-    (text.len() >= 12 && text.len() <= 128 && text.chars().all(|c| c.is_ascii_hexdigit())).then(|| text.to_ascii_lowercase())
-}
+use crate::docker::hex_id;
 
 /// Onde roda um processo, pelo texto do `/proc/<pid>/cgroup` dele.
 pub(crate) fn place(cgroup: &str) -> Place {
@@ -76,51 +71,61 @@ pub(crate) fn place(cgroup: &str) -> Place {
     Place::Host
 }
 
-/// Um contêiner como o Docker o lista: o id, o nome a usar e as portas TCP que publica.
+/// O nome de um contêiner no APM: o serviço e, quando é do Compose, a aplicação (o projeto).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Listed {
-    pub id: String,
-    pub name: String,
-    pub ports: Vec<u16>,
+pub(crate) struct Named {
+    pub service: String,
+    pub application: Option<String>,
 }
 
-/// Os contêineres da resposta de `GET /containers/json`.
-pub(crate) fn listed(answer: &str) -> Vec<Listed> {
-    let Some(v) = crate::json::parse(answer) else { return Vec::new() };
-    v.items().iter().filter_map(|c| {
-        let id = c.get("Id").text().and_then(hex_id)?;
-        let compose = c.get("Labels").get("com.docker.compose.service").text().filter(|s| !s.is_empty());
-        let named = c.get("Names").items().first().and_then(|v| v.text()).map(|n| n.trim_start_matches('/').to_string()).filter(|n| !n.is_empty());
-        let name = compose.map(str::to_string).or(named).unwrap_or_else(|| short(&id));
-        let mut ports: Vec<u16> = c.get("Ports").items().iter()
-            .filter(|p| p.get("Type").text().is_none_or(|t| t.eq_ignore_ascii_case("tcp")))
-            .filter_map(|p| p.get("PublicPort").number()).filter(|n| *n > 0.0 && *n < 65536.0).map(|n| n as u16).collect();
-        ports.sort_unstable();
-        ports.dedup();
-        Some(Listed { id, name, ports })
+/// O nome de cada contêiner da lista: o serviço do Compose, com o projeto como aplicação; o
+/// mesmo serviço em dois projetos da máquina vira `<projeto>-<serviço>` nos dois, para um não
+/// tomar o lugar do outro. Sem Compose, o nome do contêiner. Os de um pod ficam de fora.
+pub(crate) fn names(list: &[crate::docker::Container]) -> Vec<(&crate::docker::Container, Named)> {
+    let mut projects: HashMap<&str, std::collections::BTreeSet<&str>> = HashMap::new();
+    for c in list {
+        if let (Some(p), Some(s)) = (&c.project, &c.service) {
+            projects.entry(s.as_str()).or_default().insert(p.as_str());
+        }
+    }
+    list.iter().filter(|c| !c.kube).map(|c| {
+        let named = match (&c.project, &c.service) {
+            (Some(p), Some(s)) if projects.get(s.as_str()).is_some_and(|ps| ps.len() > 1) => Named { service: format!("{p}-{s}"), application: Some(p.clone()) },
+            (p, Some(s)) => Named { service: s.clone(), application: p.clone() },
+            (p, None) => Named { service: c.name.clone(), application: p.clone() },
+        };
+        (c, named)
     }).collect()
 }
 
-/// O nome de um contêiner que o Docker não disse.
-pub(crate) fn short(id: &str) -> String {
-    format!("container-{}", &id[..id.len().min(12)])
-}
+/// De quanto em quanto tempo, no mínimo, um nome que não está na lista faz perguntar de novo.
+const MISS: Duration = Duration::from_secs(10);
 
 /// Quem diz onde roda cada processo da máquina e como se chama cada contêiner.
 pub(crate) struct Containers {
     proc: PathBuf,
     socket: PathBuf,
     places: HashMap<u32, (Instant, Place)>,
-    names: HashMap<String, String>,
-    published: HashMap<u16, String>,
+    by_id: HashMap<String, Named>,
+    by_name: HashMap<String, Named>,
+    /// Pelo serviço do Compose dentro do projeto: o nome que os contêineres do mesmo projeto
+    /// chamam (`db:5432`).
+    by_service: HashMap<(String, String), Named>,
+    published: HashMap<u16, Named>,
     asked: Option<Instant>,
+    /// Se o Docker respondeu da última vez, e quantos contêineres listou.
+    pub(crate) access: crate::docker::Access,
+    pub(crate) listed: usize,
     /// Por que o Docker não respondeu, dito uma vez.
     pub(crate) said: Option<String>,
 }
 
 impl Containers {
     pub(crate) fn new(proc: &Path, socket: &Path) -> Containers {
-        Containers { proc: proc.to_path_buf(), socket: socket.to_path_buf(), places: HashMap::new(), names: HashMap::new(), published: HashMap::new(), asked: None, said: None }
+        Containers {
+            proc: proc.to_path_buf(), socket: socket.to_path_buf(), places: HashMap::new(), by_id: HashMap::new(), by_name: HashMap::new(), by_service: HashMap::new(), published: HashMap::new(),
+            asked: None, access: crate::docker::Access::Failed("not asked yet".into()), listed: 0, said: None,
+        }
     }
 
     /// Onde roda o processo; um que já acabou (sem cgroup) conta como da máquina.
@@ -138,72 +143,89 @@ impl Containers {
         p
     }
 
-    /// Relê a lista do Docker, no máximo uma vez por minuto.
-    fn refresh(&mut self) {
-        if self.asked.is_some_and(|at| at.elapsed() < TTL) {
+    /// Relê a lista do Docker, no máximo uma vez a cada `every`.
+    fn refresh(&mut self, every: Duration) {
+        if self.asked.is_some_and(|at| at.elapsed() < every) {
             return;
         }
         self.asked = Some(Instant::now());
-        match ask(&self.socket, "/containers/json") {
-            Ok(answer) => {
+        match crate::docker::list(&self.socket) {
+            Ok(list) => {
                 self.said = None;
-                self.names.clear();
+                self.access = crate::docker::Access::Ok;
+                self.listed = list.len();
+                self.by_id.clear();
+                self.by_name.clear();
+                self.by_service.clear();
                 self.published.clear();
-                for c in listed(&answer) {
-                    for p in &c.ports {
-                        self.published.insert(*p, c.name.clone());
+                for (c, named) in names(&list) {
+                    for p in c.ports.iter().filter_map(|p| p.public) {
+                        self.published.insert(p, named.clone());
                     }
-                    self.names.insert(c.id, c.name);
+                    if let (Some(p), Some(s)) = (&c.project, &c.service) {
+                        self.by_service.insert((p.clone(), s.clone()), named.clone());
+                    }
+                    self.by_name.insert(c.name.clone(), named.clone());
+                    self.by_id.insert(c.id.clone(), named);
                 }
             }
-            Err(e) => {
+            Err(access) => {
                 if self.said.is_none() {
-                    self.said = Some(format!("apm: Docker could not be asked the names of the containers at {} ({e}); they are named by their short id", self.socket.display()));
+                    let why = match &access {
+                        crate::docker::Access::Denied => "permission denied: the collector is not in the group docker".to_string(),
+                        crate::docker::Access::Absent => "there is no Docker socket".to_string(),
+                        crate::docker::Access::Failed(e) => e.clone(),
+                        crate::docker::Access::Ok => String::new(),
+                    };
+                    self.said = Some(format!("apm: Docker could not be asked the names of the containers at {} ({why}); they are named by their short id or the name Beyla gives", self.socket.display()));
                 }
+                self.access = access;
             }
         }
     }
 
     /// O nome de um contêiner, pelo id.
-    pub(crate) fn name(&mut self, id: &str) -> String {
-        self.refresh();
-        self.names.get(id).cloned().unwrap_or_else(|| short(id))
+    pub(crate) fn name(&mut self, id: &str) -> Named {
+        self.refresh(TTL);
+        if !self.by_id.contains_key(id) {
+            self.refresh(MISS);
+        }
+        self.by_id.get(id).cloned().unwrap_or_else(|| Named { service: crate::docker::short(id), application: None })
     }
 
-    /// O contêiner que publica uma porta da máquina, pelo nome.
-    pub(crate) fn published(&mut self, port: u16) -> Option<String> {
-        self.refresh();
+    /// O nome de um contêiner pelo nome que o Docker dá (`projeto-servico-1`), que o Beyla põe
+    /// em `container_name`. `None` quando o Docker respondeu e não o conhece (o contêiner de um
+    /// pod, de outro runtime); sem resposta do Docker, o próprio nome.
+    pub(crate) fn by_name(&mut self, name: &str) -> Option<Named> {
+        self.refresh(TTL);
+        if !self.by_name.contains_key(name) {
+            self.refresh(MISS);
+        }
+        match self.by_name.get(name) {
+            Some(n) => Some(n.clone()),
+            None if self.access != crate::docker::Access::Ok => Some(Named { service: name.to_string(), application: None }),
+            None => None,
+        }
+    }
+
+    /// O contêiner que um processo de `application` chama por `host`: o serviço do Compose do
+    /// mesmo projeto (`db`), ou o nome de um contêiner (`loja-db-1`).
+    pub(crate) fn called(&mut self, application: &str, host: &str) -> Option<Named> {
+        self.refresh(TTL);
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        self.by_service.get(&(application.to_string(), host.clone())).or_else(|| self.by_name.get(&host)).cloned()
+    }
+
+    /// O contêiner que publica uma porta da máquina.
+    pub(crate) fn published(&mut self, port: u16) -> Option<Named> {
+        self.refresh(TTL);
         self.published.get(&port).cloned()
     }
-}
 
-/// Um GET à API do Docker pelo socket Unix, em HTTP/1.0 (sem pedaços): o corpo da resposta 200.
-#[cfg(unix)]
-fn ask(socket: &Path, path: &str) -> Result<String, String> {
-    use std::io::{Read, Write};
-    let mut stream = std::os::unix::net::UnixStream::connect(socket).map_err(|e| e.to_string())?;
-    stream.set_read_timeout(Some(ASK)).ok();
-    stream.set_write_timeout(Some(ASK)).ok();
-    stream.write_all(format!("GET {path} HTTP/1.0\r\nHost: docker\r\n\r\n").as_bytes()).map_err(|e| e.to_string())?;
-    let mut raw = Vec::new();
-    stream.take(MAX_ANSWER).read_to_end(&mut raw).map_err(|e| e.to_string())?;
-    body(&String::from_utf8_lossy(&raw))
-}
-
-#[cfg(not(unix))]
-fn ask(_: &Path, _: &str) -> Result<String, String> {
-    Err("no Unix socket here".into())
-}
-
-#[cfg(unix)]
-/// O corpo de uma resposta HTTP/1.x inteira, se o status é 200.
-pub(crate) fn body(raw: &str) -> Result<String, String> {
-    let (head, rest) = raw.split_once("\r\n\r\n").ok_or("no answer")?;
-    let status = head.lines().next().unwrap_or("");
-    if status.split_whitespace().nth(1) != Some("200") {
-        return Err(format!("Docker answered {status:?}"));
+    /// Pergunta ao Docker, se já passou o minuto: para o estado dito ao vigia.
+    pub(crate) fn touch(&mut self) {
+        self.refresh(TTL);
     }
-    Ok(rest.to_string())
 }
 
 #[cfg(test)]
@@ -236,33 +258,26 @@ mod tests {
         assert_eq!(pid_of(&labels("maquina:4242")), Some(4242));
         assert_eq!(pid_of(&labels("maquina")), None);
         assert_eq!(pid_of(&labels("maquina:0")), None);
+        // O Beyla com os contêineres à vista: `<serviço>.<contêiner>`, sem pid.
+        assert_eq!(pid_of(&labels("api.loja-api-1")), None);
         assert_eq!(pid_of(&BTreeMap::new()), None);
     }
 
     #[test]
-    fn the_containers_docker_lists_by_their_names() {
-        let answer = r#"[
-          {"Id":"1111aaaa2222bbbb3333cccc4444dddd5555eeee6666ffff7777aaaa8888bbbb","Names":["/projeto-api-1"],
-           "Labels":{"com.docker.compose.service":"api","com.docker.compose.project":"projeto"},
-           "Ports":[{"IP":"127.0.0.1","PrivatePort":8000,"PublicPort":8100,"Type":"tcp"},{"PrivatePort":9000,"Type":"tcp"},{"PrivatePort":53,"PublicPort":5353,"Type":"udp"}]},
-          {"Id":"abcdefabcdef0000","Names":["/avulso"],"Labels":{},"Ports":[{"IP":"0.0.0.0","PrivatePort":80,"PublicPort":8110,"Type":"tcp"},{"IP":"::","PrivatePort":80,"PublicPort":8110,"Type":"tcp"}]},
-          {"Id":"0123456789ab0000","Names":[],"Labels":null},
-          {"Id":"nada"}
-        ]"#;
-        assert_eq!(listed(answer), vec![
-            Listed { id: "1111aaaa2222bbbb3333cccc4444dddd5555eeee6666ffff7777aaaa8888bbbb".into(), name: "api".into(), ports: vec![8100] },
-            Listed { id: "abcdefabcdef0000".into(), name: "avulso".into(), ports: vec![8110] },
-            Listed { id: "0123456789ab0000".into(), name: "container-0123456789ab".into(), ports: vec![] },
-        ]);
-        assert!(listed("not json").is_empty());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn the_body_of_an_answer_of_docker() {
-        assert_eq!(body("HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n[]"), Ok("[]".into()));
-        assert!(body("HTTP/1.0 403 Forbidden\r\n\r\nno").unwrap_err().contains("403"));
-        assert!(body("garbage").is_err());
+    fn containers_are_named_by_compose_and_a_shared_service_by_its_project_too() {
+        let list = crate::docker::containers(crate::docker::tests::LIST);
+        let named: Vec<(String, Named)> = names(&list).into_iter().map(|(c, n)| (c.name.clone(), n)).collect();
+        assert_eq!(named, vec![
+            ("loja-api-1".into(), Named { service: "api".into(), application: Some("loja".into()) }),
+            ("loja-db-1".into(), Named { service: "db".into(), application: Some("loja".into()) }),
+            ("avulso".into(), Named { service: "avulso".into(), application: None }),
+        ], "the container of a pod is left out");
+        let two = crate::docker::containers(r#"[
+          {"Id":"aaaaaaaaaaaa0001","Names":["/loja-api-1"],"Labels":{"com.docker.compose.project":"loja","com.docker.compose.service":"api"}},
+          {"Id":"aaaaaaaaaaaa0002","Names":["/blog-api-1"],"Labels":{"com.docker.compose.project":"blog","com.docker.compose.service":"api"}},
+          {"Id":"aaaaaaaaaaaa0003","Names":["/blog-web-1"],"Labels":{"com.docker.compose.project":"blog","com.docker.compose.service":"web"}}]"#);
+        let services: Vec<String> = names(&two).into_iter().map(|(_, n)| n.service).collect();
+        assert_eq!(services, vec!["loja-api", "blog-api", "web"]);
     }
 
     #[test]
@@ -275,32 +290,30 @@ mod tests {
         std::fs::write(dir.join("41").join("cgroup"), POD_V2).unwrap();
         assert!(matches!(c.place_of(41), Place::Container(_)), "read again within the minute");
         assert_eq!(c.place_of(99), Place::Host, "a process gone");
-        assert_eq!(c.name("1111aaaa2222bbbb3333cccc4444dddd5555eeee6666ffff7777aaaa8888bbbb"), "container-1111aaaa2222");
+        assert_eq!(c.name("1111aaaa2222bbbb3333cccc4444dddd5555eeee6666ffff7777aaaa8888bbbb").service, "container-1111aaaa2222");
         assert!(c.said.as_deref().is_some_and(|s| s.contains("short id")));
+        assert_eq!(c.access, crate::docker::Access::Absent);
+        // Sem Docker, o nome que o Beyla deu fica.
+        assert_eq!(c.by_name("loja-api-1"), Some(Named { service: "loja-api-1".into(), application: None }));
         assert_eq!(c.published(8100), None);
         std::fs::remove_dir_all(&dir).ok();
     }
 
     #[cfg(unix)]
     #[test]
-    fn docker_is_asked_by_its_socket() {
-        use std::io::{Read, Write};
+    fn docker_is_asked_by_its_socket_once_and_again_for_a_name_it_did_not_list() {
         let dir = std::env::temp_dir().join(format!("vigia-docker-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let socket = dir.join("docker.sock");
-        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-        let server = std::thread::spawn(move || {
-            let (mut s, _) = listener.accept().unwrap();
-            let mut buf = [0u8; 1024];
-            let n = s.read(&mut buf).unwrap();
-            assert!(String::from_utf8_lossy(&buf[..n]).starts_with("GET /containers/json HTTP/1.0\r\n"));
-            s.write_all(b"HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n[{\"Id\":\"abcdefabcdef0000\",\"Names\":[\"/web\"],\"Ports\":[{\"PrivatePort\":80,\"PublicPort\":8110,\"Type\":\"tcp\"}]}]").unwrap();
-        });
+        let (socket, server) = crate::docker::tests::fake(&dir, crate::docker::tests::LIST.to_string(), 2);
         let mut c = Containers::new(&dir, &socket);
-        assert_eq!(c.name("abcdefabcdef0000"), "web");
-        assert_eq!(c.published(8110).as_deref(), Some("web"), "the same answer, within the minute");
-        assert!(c.said.is_none());
-        server.join().unwrap();
+        assert_eq!(c.name("1111aaaa2222bbbb3333cccc4444dddd5555eeee6666ffff7777aaaa8888bbbb"), Named { service: "api".into(), application: Some("loja".into()) });
+        assert_eq!(c.published(8100).map(|n| n.service).as_deref(), Some("api"), "the same answer, within the minute");
+        assert_eq!(c.by_name("loja-db-1").map(|n| n.service).as_deref(), Some("db"));
+        assert!(c.said.is_none() && c.access == crate::docker::Access::Ok && c.listed == 4);
+        // Um nome que o Docker não lista: pergunta de novo (passados 10 s), e fica de fora.
+        c.asked = Some(Instant::now() - MISS);
+        assert_eq!(c.by_name("web-0-pod"), None);
+        let asked = server.join().unwrap();
+        assert_eq!(asked, vec!["GET /containers/json HTTP/1.0"; 2]);
         std::fs::remove_dir_all(&dir).ok();
     }
 }

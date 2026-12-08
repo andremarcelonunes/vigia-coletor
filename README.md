@@ -29,7 +29,7 @@ arquivos     ──linhas novas────┘                                  
 ## Usar
 
 ```sh
-vigia-coletor --config /etc/vigia-coletor.conf --check   # confere a configuração
+vigia-coletor --config /etc/vigia-coletor.conf --check   # confere a configuração (pela versão baixada que vai rodar, se há uma)
 vigia-coletor --config /etc/vigia-coletor.conf           # fica no ar
 vigia-coletor --verify-signature arquivo arquivo.sig [--config ...]   # confere a assinatura Ed25519 (crua ou base64) com a chave de lançamento, lendo aos poucos
 ```
@@ -50,7 +50,7 @@ em minuto o coletor escreve uma linha com o que recebeu, enviou, filtrou e tem n
 | Conectores prontos | Em `conectores/`: **VMware vCenter**, **Microsoft SCOM**, **SolarWinds Orion** e **Nagios**. Cada um pergunta o que está disparado e diz só o que mudou |
 | Syslog e e-mail sob TLS | Com o certificado do coletor: syslog em `syslog.tls` e `STARTTLS` no e-mail |
 | Kubernetes | De dentro do cluster: os nós, os pods, as cargas e os avisos como fatos, e as linhas de log dos pods pedidos (ver [Kubernetes](#kubernetes)) |
-| Verificações sintéticas | De dentro da filial: um site (status, texto, certificado), uma porta TCP, um certificado TLS, o DNS, o ping, o SMTP, o IMAP e o POP3, cada um no seu ritmo, como fatos `check.result` (ver [Verificações sintéticas](#verificações-sintéticas)) |
+| Verificações sintéticas | De dentro da filial: um site (status, texto, certificado), uma porta TCP, um certificado TLS, o DNS, o ping, o SMTP, o IMAP, o POP3 e os bancos de dados (Postgres, Redis, MongoDB, MySQL, MinIO; os do Docker achados sozinhos), cada um no seu ritmo, como fatos `check.result` (ver [Verificações sintéticas](#verificações-sintéticas)) |
 | Sinal de vida | A cada minuto diz ao vigia que está no ar, com os contadores; se faltar, o vigia avisa |
 
 O que isso dá para capturar na prática, em cada setor (bancos, telecom, varejo, saúde,
@@ -587,18 +587,62 @@ mesmo pod não contar duas vezes numa máquina que também roda o APM do Kuberne
 exclui (`containers_only` em `exclude_instrument`) e, por garantia, o coletor descarta toda
 série com rótulo `k8s_*` ou `container_*`. `apm.include_containers = yes` os inclui (e se tira
 a entrada `containers_only` do `vigia-beyla.yaml`).
-`apm.include_containers = docker` inclui os contêineres do Docker (ou de outro runtime fora do
-Kubernetes) e deixa os pods de fora: o rótulo `instance` de cada série é `<máquina>:<pid>`, e o
-cgroup do processo (`/proc/<pid>/cgroup`) diz onde ele roda: debaixo de `kubepods`, um pod, que
-fica de fora; num escopo de contêiner (`docker-<id>.scope`, `/docker/<id>`, `libpod-<id>.scope`,
-`nerdctl-<id>.scope`), um contêiner. O serviço de um contêiner é o do Compose
-(`com.docker.compose.service`), senão o nome dele, que o coletor pergunta ao Docker pelo socket
-(`apm.docker_socket`, a cada minuto); sem acesso a ele, `container-<id curto>`. Uma chamada a
-uma porta da máquina que um contêiner publica (`localhost:8100`, pelo `docker-proxy`) vira a
-ligação para o contêiner. Para isso o `vigia-beyla.yaml` vê os contêineres, deixa de fora o
-`docker-proxy` (quem atende é o contêiner), e o coletor precisa do grupo `docker` e da família
-`AF_UNIX` na unidade; o instalador do vigia faz as três coisas com `include_containers: "docker"`.
-O grupo `docker` vale tanto quanto root na máquina: é escolha de quem instala.
+
+**Aplicações em Docker.** `apm.include_containers = docker` inclui os contêineres do Docker (ou de outro runtime fora do
+Kubernetes) e deixa os pods de fora. É uma chave como as outras: vem na versão da configuração
+que a tela do vigia escreve ("Incluir aplicações em Docker"), e o coletor a aplica na hora, sem
+reinstalar, quando a máquina já foi instalada com Docker (veja abaixo). O coletor separa um
+contêiner de um pod de dois jeitos, conforme a série que o Beyla dá:
+
+- **com o pid** (`instance="<máquina>:<pid>"`, como num processo da máquina): pelo cgroup do
+  processo (`/proc/<pid>/cgroup`): debaixo de `kubepods`, um pod, que fica de fora; num escopo de
+  contêiner (`docker-<id>.scope`, `/docker/<id>`, `libpod-<id>.scope`, `nerdctl-<id>.scope`), um
+  contêiner, pelo id;
+- **sem o pid**: com os contêineres à vista, o Beyla 3 põe nas séries de um contêiner
+  `instance="<serviço>.<contêiner>"` e `container_name="projeto-servico-1"`, sem o pid. O coletor
+  acha o contêiner pelo nome na lista do Docker; um nome que o Docker não lista (o contêiner de
+  um pod, de outro runtime) fica de fora. Sem acesso ao Docker, fica o nome que o Beyla deu.
+
+O **serviço** de um contêiner é o do Compose (`com.docker.compose.service`) e a **aplicação** é
+o projeto do Compose (`com.docker.compose.project`); sem Compose, o serviço é o nome do
+contêiner e a aplicação a da máquina. O mesmo serviço em dois projetos da máquina vira
+`<projeto>-<serviço>` nos dois. O coletor pergunta ao Docker pelo socket (`apm.docker_socket`,
+`GET /containers/json`, a cada minuto, e de novo em 10 s quando aparece um nome que não estava
+na lista); sem acesso a ele, `container-<id curto>`. As ligações também saem pelo nome: uma
+chamada a uma porta da máquina que um contêiner publica (`localhost:8100`, pelo `docker-proxy`)
+vai para o contêiner, e uma chamada de um contêiner a outro do mesmo projeto pelo nome do
+serviço (`db:5432`, `api:8000`) vai para ele, com o projeto como aplicação.
+
+Para isso o `vigia-beyla.yaml` vê os contêineres (sem a entrada `containers_only`) e deixa de
+fora o `docker-proxy` (quem atende é o contêiner), e o coletor precisa do grupo `docker` e da
+família `AF_UNIX` na unidade (`/etc/systemd/system/vigia-coletor.service.d/docker.conf`); o
+instalador do vigia faz as três coisas com `include_containers: "docker"`. O grupo `docker` vale
+tanto quanto root na máquina: é escolha de quem instala.
+
+**O que a tela mostra.** A cada 10 minutos, e quando muda, o coletor manda o fato `apm.docker`:
+`mode` (`no`, `yes` ou `docker`), `present` (há Docker na máquina), `docker` (`ok`, `absent`,
+`denied` ou `error`), `beyla_sees_containers` (lido do `/etc/vigia-beyla.yaml`; `null` quando
+não se lê), `containers` (quantos o Docker lista), `ok` e `status`, uma frase para a tela:
+`ok`, "sem acesso ao Docker: reinstale com Docker" (pedido `docker`, sem o grupo), "o Beyla não
+vê os contêineres: reinstale com Docker" (pedido, com o `containers_only` ainda no Beyla) ou
+"sem Docker nesta máquina". Com `mode = no` e `present = true`, a tela pode oferecer a chave.
+
+**O custo do Beyla com os contêineres à vista.** O `vigia-beyla.yaml` relê os processos a cada
+30 s (`discovery.poll_interval`, 5 s por omissão do Beyla), só olha um processo que já vive há
+10 s (`min_process_age`), não propaga o contexto de rastreamento nem guarda cabeçalhos
+(`ebpf.context_propagation: disabled`, `track_request_headers: false`: o coletor só lê
+métricas) e deixa de fora o que roda em volta das aplicações sem atender nada (shells, `pause`,
+`tini`, `dumb-init`, `sleep`, `tail`, `busybox`, `buildkitd`, `qemu-*`, `ngrok`,
+`gitlab-runner-helper`, outros Beyla e `otelcol`). Os runtimes das aplicações (java, php,
+apache2, nginx, os bancos) não saem: num nó que também roda um cluster, os pods ficam de fora
+pelo cgroup ou pelo nome, no coletor. Medido numa máquina com cerca de 30 contêineres: o Beyla
+foi de 33-36% para ~16% de CPU e de 378 para ~300 MB. Um processo novo é visto em até 30 s. O
+mapa de serviços não perde ligação: elas vêm das chamadas de cliente (`http_client_*`,
+`db_client_*`, com o destino), não da propagação do contexto. O que ainda pesa no Beyla é o
+número de processos da máquina, que ele relê a cada volta: um contêiner que deixa milhares de
+processos zumbis (sem `init`, filhos que ninguém espera) torna cada volta cara, e o Beyla 3.46
+não tem opção para pular os processos `defunct`; o remédio é no contêiner (`init: true` no
+Compose, ou `--init`).
 
 **Os processos da máquina.** Fora do Kubernetes, a cada leitura do Beyla o coletor manda o
 fato `apm.processes`: os 20 processos que mais usaram a CPU desde a leitura anterior (de
@@ -729,6 +773,7 @@ mesmo tempo. Uma verificação lenta não segura as outras, nem as demais entrad
 | `dns` | o host | o nome resolve, pelo resolvedor do sistema, no registro `record` (A por omissão, ou AAAA); com `expect` (um IP ou uma lista com vírgulas), todo endereço que vier tem de estar na lista |
 | `ping` | o host | `count` pacotes (3) pelo `ping` do sistema (sem privilégio): 100% de perda é crítico, perda parcial é aviso |
 | `smtp`, `imap`, `pop3` | `host[:porta]` (25, 143, 110) | a saudação certa (`220`, `* OK`, `+OK`) e, com `expect_banner`, o trecho; nas portas 465, 993 e 995 a conversa é sob TLS, e o certificado é conferido como no tipo tls |
+| `db` | `postgres://host[:porta]`, `redis://`, `mongodb://`, `mysql://` (ou `mariadb://`), `minio://` (portas 5432, 6379, 27017, 3306, 9000), sem usuário nem senha | o banco atende, no protocolo dele e sem senha (ver [Bancos de dados em contêineres](#bancos-de-dados-em-contêineres)) |
 
 Cada vez que uma roda sai um fato `check.result` na fonte `observacao` (`check.source` muda;
 `check.key` é a chave, por omissão a do coletor), com `resource_id` `check:<name>` e: `name`,
@@ -738,7 +783,8 @@ está ok ("status 503", "texto esperado ausente", "timeout", "certificado vence 
 100%"...), `response_ms`, e, por tipo: `status`, `size_bytes`, `redirects`, `final_url` e,
 em https, `days_left` e `not_after` (http); `days_left`, `not_after`, `issuer`, `subject`,
 `names`, `tls_version`, `chain_ok` (tls e e-mail sob TLS); `addresses` (dns); `loss_percent`,
-`rtt_ms` (ping); `banner` (tcp e e-mail, a primeira linha, até 200 caracteres).
+`rtt_ms` (ping); `banner` (tcp e e-mail, a primeira linha, até 200 caracteres); `engine`,
+`auth_required`, `version`, `connections`, `memory_mb`, `role`, `answer` (db, o que o banco dá).
 
 `critical` é resposta do alvo (recusou, timeout, status errado, nome dele não resolve, 100% de
 perda, certificado ruim). `unknown` (com `ok` falso e `reason` começando por "não deu para
@@ -781,6 +827,59 @@ check.5.expect_banner = ESMTP
 Os sim/não (`follow`, `insecure`) aceitam `yes`/`no`, `true`/`false` e `1`/`0`. Tudo se diz
 também de longe, pela tela do vigia, menos os `*_file` (`password_file`, `ca_file`): ditos
 no arquivo da máquina, valem para a verificação de mesmo número que vier de longe.
+
+### Bancos de dados em contêineres
+
+Com `db.discover = yes` (dito de longe, como as verificações), o coletor acha os bancos de dados
+que rodam no Docker da máquina e os verifica sozinho. A cada `db.every` (60 s) ele pergunta ao
+Docker pelo socket (`apm.docker_socket`, `GET /containers/json?all=1`) e acha os bancos pela
+imagem (`postgres`, `pgvector`, `postgis`, `timescaledb`, `redis`, `valkey`, `keydb`, `mongo`,
+`mysql`, `mariadb`, `percona`, `minio`, também com registro e etiqueta: `bitnami/postgresql:16`)
+ou, numa imagem própria, por publicar na máquina a porta de um banco (5432, 6379, 27017, 3306).
+Os contêineres de um pod ficam de fora.
+
+Cada um é verificado no protocolo dele, pela rede, sem senha e sem mudar nada (nada de
+`docker exec`, que subiria um processo a cada vez): primeiro no endereço do contêiner na rede
+do Docker (ou `127.0.0.1`, na rede da máquina), e, se não conecta, na porta publicada.
+
+| Banco | Como | Vivo | Não |
+|---|---|---|---|
+| Postgres | a mensagem de início, usuário `postgres` (como o `pg_isready`) | o pedido de senha, ou a entrada direta (com a versão); desligar no pedido de senha não deixa linha no log | 57P03, "starting up / shutting down / in recovery": crítico; 53300, conexões esgotadas: aviso |
+| Redis, Valkey, KeyDB | `PING`, `INFO clients`, `INFO memory` | `PONG` (com `connections` e `memory_mb`), ou `NOAUTH` (`auth_required`) | `LOADING`, `MASTERDOWN`: aviso; `BUSY`: crítico |
+| MongoDB | `hello` num OP_MSG (o que todo driver manda ao conectar) | a resposta, com o papel (`role`: `primary`, `secondary`, `standalone`, `mongos`, `arbiter`) | um membro de replica set sem papel (iniciando, recuperando): aviso |
+| MySQL, MariaDB | a saudação (a versão) e uma entrada sem senha do usuário `vigia-coletor` | o acesso negado (1045), ou a entrada | 1040, conexões esgotadas: aviso; 1129, máquina bloqueada: crítico |
+| MinIO | `GET /minio/health/live` | 200 | outro status |
+
+No MySQL e no MariaDB a entrada vai até o acesso negado de propósito: fechar logo depois da
+saudação contaria como erro de conexão, e depois de `max_connect_errors` vezes o servidor
+bloquearia a máquina do coletor; o acesso negado não conta. Ele pode aparecer no log do banco
+como uma entrada negada de `vigia-coletor`; para calar, crie esse usuário sem senha e sem
+privilégio nenhum (`CREATE USER 'vigia-coletor'@'%'`), e a verificação passa a entrar e sair.
+
+Cada verificação é um `check.result` como as de cima, com o nome `db-<contêiner>`, `check_type`
+`db`, o alvo `<banco>://<endereço>` e, além dos campos do tipo, `container`, `project`,
+`service` e `image`. O MongoDB vai a cada `db.mongo_every` (180 s): cada conexão dele vira duas
+linhas no log dele. Um contêiner de banco que parou depois de ter sido verificado é crítico
+("contêiner parado: Exited (137) 5 seconds ago"); um que já estava parado quando foi achado só
+aparece na lista. O estado de cada um fica em `<dir>/db.state.json`.
+
+O que se achou vai no fato `docker.databases` (ao mudar, e de 10 em 10 minutos), para a tela
+mostrar e oferecer: `docker` e `status` (como no `apm.docker`: "sem acesso ao Docker: reinstale
+com Docker" quando falta o grupo `docker`) e, por banco, `container`, `engine`, `image`,
+`project`, `service`, `found_by` (`image` ou `port`), `addresses`, `published_port`, `running`,
+`check` (o nome da verificação), `checked` e `every`. Até 64 bancos.
+
+```
+db.discover   = yes
+db.every      = 60            # de 30 a 3600
+db.mongo_every = 180
+db.timeout    = 5             # de 1 a 30, menor que os ritmos
+db.exclude    = legado, teste-*   # não verifica (continua na lista, com checked = false)
+```
+
+`db.source` e `db.key` mudam a fonte (`observacao`) e a chave (a do coletor). O acesso ao
+Docker é o mesmo do APM em Docker: o grupo `docker` e `AF_UNIX` na unidade. Um banco fora do
+Docker se verifica com `check.N.type = db` e o alvo dele.
 
 ## Instalar
 
@@ -884,7 +983,7 @@ A comunidade SNMP dita sozinha (`discovery.snmp_community`, sem rede nem ritmo) 
 - **A troca de configuração para e sobe as entradas.** A fila em disco não se perde, mas o
   que chegar por UDP durante a troca (uma fração de segundo) se perde.
 - **O que vem de longe pode ter senhas de SNMP.** No vigia, fica cifrado se ele tiver a chave (`-secret-key-file`), e só quem pode alterar o lê. No coletor, fica em `dir/remote.conf`, em texto, num arquivo que só o usuário do coletor lê.
-- **Trocar o próprio programa** só onde a máquina deixou (`collector.allow = update`), e só por um programa assinado pela chave de lançamento. O coletor confere, nesta ordem, a assinatura (que o vigia repassa em `X-Vigia-Collector-Program-Signature`) com a chave compilada nele (`packaging/lancamento.pub`) ou com a da máquina (`collector.update_key_file`, só no arquivo dela), o SHA-256 que o vigia diz, e que o programa novo roda e é a versão pedida. Um programa que não confere é recusado ("the program offered is not signed by the release key") e o motivo aparece na tela do vigia. Onde o arquivo em uso pode ser escrito (uma instalação à mão, em `/usr/local/bin`), o novo toma o lugar dele. Onde não pode (o do pacote, em `/usr/bin`), o novo vai para `dir/program/` (`vigia-coletor-<versão>`, a assinatura ao lado, e `current` com o nome do que vale; ficam as duas versões mais novas), e o instalado, ao subir, passa o bastão a ele: confere de novo a assinatura e que a versão é mais nova que a sua, sobe-o como processo filho com os mesmos argumentos, repassa a parada e espera. Se o novo cai nos primeiros 60 segundos duas vezes seguidas, vai para `dir/program/failed`, não é buscado de novo (o vigia fica sabendo em `status.error`), e o bastão volta à versão anterior ou ao instalado. Um pacote novo instalado por cima apaga `dir/program/`. No contêiner da imagem (Kubernetes, `collector.allow = update` nos arquivos de `packaging/kubernetes`) é o mesmo caminho: a raiz é só de leitura, então o novo (o binário estático, como o da imagem) vai para `dir/program/`, no volume de estado; o coletor sobe de novo no mesmo processo (exec) e o da imagem passa o bastão a ele, sem o contêiner sair nem contar uma reinicialização. Como PID 1, o da imagem trata o TERM (o kernel não entrega ao PID 1 um sinal sem tratador) e para pela fila, ou repassa ao filho. Um pod recriado começa do da imagem e baixa de novo. No Windows o serviço (`--service`) passa o bastão do mesmo jeito: o filho roda como programa de console, sem `--service`, na conta do serviço, e a parada pedida ao serviço chega a ele como CTRL_BREAK (terminado se não sai em 10 segundos); onde o serviço pode escrever o próprio programa (`%ProgramData%\vigia-coletor\vigia-coletor.exe`, do instalador), o novo toma o lugar dele, e o Windows sobe o serviço de novo.
+- **Trocar o próprio programa** só onde a máquina deixou (`collector.allow = update`), e só por um programa assinado pela chave de lançamento. O coletor confere, nesta ordem, a assinatura (que o vigia repassa em `X-Vigia-Collector-Program-Signature`) com a chave compilada nele (`packaging/lancamento.pub`) ou com a da máquina (`collector.update_key_file`, só no arquivo dela), o SHA-256 que o vigia diz, e que o programa novo roda e é a versão pedida. Um programa que não confere é recusado ("the program offered is not signed by the release key") e o motivo aparece na tela do vigia. Onde o arquivo em uso pode ser escrito (uma instalação à mão, em `/usr/local/bin`), o novo toma o lugar dele. Onde não pode (o do pacote, em `/usr/bin`), o novo vai para `dir/program/` (`vigia-coletor-<versão>`, a assinatura ao lado, e `current` com o nome do que vale; ficam as duas versões mais novas), e o instalado, ao subir, passa o bastão a ele: confere de novo a assinatura e que a versão é mais nova que a sua, sobe-o como processo filho com os mesmos argumentos, repassa a parada e espera. Se o novo cai nos primeiros 60 segundos duas vezes seguidas, vai para `dir/program/failed`, não é buscado de novo (o vigia fica sabendo em `status.error`), e o bastão volta à versão anterior ou ao instalado. Um pacote novo instalado por cima apaga `dir/program/`. O `--check` que a unidade do systemd roda antes de subir (`ExecStartPre`) também é do programa que vai rodar: o instalado, mais velho, passa a conferência à versão que receberia o bastão (`conferida pela versão ...`), e uma chave que ele não conhece é só aviso ao conferir (`aviso: ... não é uma chave da versão ...`), nunca a razão de o serviço não subir; a configuração continua sendo julgada inteira por quem roda. Isso vale a partir de um instalado 0.9.8: um instalado mais velho ainda recusa no `--check` uma chave nova posta no arquivo da máquina, e a correção é reinstalar o pacote (ou rodar o instalador de novo), que põe o programa novo como o instalado. No contêiner da imagem (Kubernetes, `collector.allow = update` nos arquivos de `packaging/kubernetes`) é o mesmo caminho: a raiz é só de leitura, então o novo (o binário estático, como o da imagem) vai para `dir/program/`, no volume de estado; o coletor sobe de novo no mesmo processo (exec) e o da imagem passa o bastão a ele, sem o contêiner sair nem contar uma reinicialização. Como PID 1, o da imagem trata o TERM (o kernel não entrega ao PID 1 um sinal sem tratador) e para pela fila, ou repassa ao filho. Um pod recriado começa do da imagem e baixa de novo. No Windows o serviço (`--service`) passa o bastão do mesmo jeito: o filho roda como programa de console, sem `--service`, na conta do serviço, e a parada pedida ao serviço chega a ele como CTRL_BREAK (terminado se não sai em 10 segundos); onde o serviço pode escrever o próprio programa (`%ProgramData%\vigia-coletor\vigia-coletor.exe`, do instalador), o novo toma o lugar dele, e o Windows sobe o serviço de novo.
 - A gestão de longe foi testada com um coletor e um vigia de verdade nesta máquina, inclusive a troca do programa; não através de um proxy.
 
 - **Os testes rodam em Linux, Windows e macOS** a cada mudança (`.github/workflows/ci.yml`), e uma etiqueta de versão publica os binários, os pacotes e a imagem. Como serviço, o coletor sobe a cada versão no Linux e no Windows da rotina de build. Com equipamentos de verdade, ainda não rodou.

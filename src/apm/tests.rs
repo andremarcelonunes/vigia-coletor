@@ -616,3 +616,116 @@ fn the_fact_of_the_node_ports_is_bounded() {
     assert_eq!((v.get("nodes").items().len(), v.get("ports").items().len()), (MAX_NODES, MAX_NODE_PORTS));
     assert_eq!(v.get("nodes").items()[0].get("addresses").items().len(), MAX_NODE_ADDRESSES);
 }
+
+/// O Docker da máquina do exemplo `beyla-3.46-docker.prom`: o projeto `loja` com a API (que
+/// publica a 8100), o receptor, o banco e o cache. O `traefik` do exemplo é de um pod: o
+/// Docker não o lista.
+#[cfg(unix)]
+const LOJA: &str = r#"[
+  {"Id":"1111aaaa2222bbbb3333cccc4444dddd5555eeee6666ffff7777aaaa8888bbbb","Names":["/loja-api-1"],"Image":"ghcr.io/exemplo/api:1.4",
+   "Labels":{"com.docker.compose.project":"loja","com.docker.compose.service":"api"},"Ports":[{"IP":"0.0.0.0","PrivatePort":8000,"PublicPort":8100,"Type":"tcp"}]},
+  {"Id":"2222aaaa2222bbbb3333cccc4444dddd5555eeee6666ffff7777aaaa8888bbbb","Names":["/loja-receiver-1"],"Image":"ghcr.io/exemplo/receiver:2",
+   "Labels":{"com.docker.compose.project":"loja","com.docker.compose.service":"receiver"},"Ports":[]},
+  {"Id":"3333aaaa2222bbbb3333cccc4444dddd5555eeee6666ffff7777aaaa8888bbbb","Names":["/loja-db-1"],"Image":"postgres:16",
+   "Labels":{"com.docker.compose.project":"loja","com.docker.compose.service":"db"},"Ports":[{"PrivatePort":5432,"Type":"tcp"}]},
+  {"Id":"4444aaaa2222bbbb3333cccc4444dddd5555eeee6666ffff7777aaaa8888bbbb","Names":["/loja-cache-1"],"Image":"redis:7",
+   "Labels":{"com.docker.compose.project":"loja","com.docker.compose.service":"cache"},"Ports":[{"PrivatePort":6379,"Type":"tcp"}]}
+]"#;
+
+#[cfg(unix)]
+#[test]
+fn beyla_in_docker_mode_names_containers_without_a_pid_by_compose_service_and_project() {
+    let dir = std::env::temp_dir().join(format!("vigia-apm-docker-mode-{}", std::process::id()));
+    let (socket, server) = crate::docker::tests::fake(&dir, LOJA.to_string(), 1);
+    let mut a = apm();
+    a.cluster = "host-1".into();
+    a.include_containers = true;
+    a.docker_only = true;
+    a.docker_socket = socket.clone();
+    let mut machine = Machine::plain("host-1", "host-1");
+    machine.containers = Some(super::containers::Containers::new(&dir.join("proc"), &socket));
+    let now = scrape(include_str!("fixtures/beyla-3.46-docker.prom"));
+    let w = aggregate(&a, &now, &Scrape::default(), &mut machine);
+    let red: Vec<(String, String, String, f64)> = w.red.iter().map(|((who, route, _), t)| (who.service.clone(), who.application.clone(), route.clone(), t.calls)).collect();
+    assert_eq!(red, vec![
+        ("api".to_string(), "loja".to_string(), "/pedidos".to_string(), 4.0),
+        ("api".to_string(), "loja".to_string(), "/pedidos/{id}".to_string(), 40.0),
+        ("nginx".to_string(), "host-1".to_string(), "/".to_string(), 8.0),
+        ("receiver".to_string(), "loja".to_string(), "/eventos".to_string(), 20.0),
+    ], "the pod (traefik, which Docker does not list) is left out");
+    let api = w.red.iter().find(|((who, route, _), _)| who.service == "api" && route == "/pedidos").unwrap();
+    assert_eq!(api.1.errors, 4.0);
+    let edges: Vec<(String, String, Option<String>, &str)> = w.edges.keys().map(|e| (e.from.service.clone(), e.to_service.clone(), e.to_application.clone(), e.kind)).collect();
+    assert_eq!(edges, vec![
+        ("api".to_string(), "db".to_string(), Some("loja".to_string()), "database"),
+        ("cloudflared".to_string(), "api".to_string(), Some("loja".to_string()), "service"),
+        ("receiver".to_string(), "api".to_string(), Some("loja".to_string()), "service"),
+        ("receiver".to_string(), "cache".to_string(), Some("loja".to_string()), "database"),
+    ]);
+    // Os fatos levam a aplicação do projeto, e o perfil de um contêiner se acha pelo nome dele.
+    let facts: Vec<Value> = facts(&a, &w, SystemTime::UNIX_EPOCH, 60).iter().map(|f| crate::json::parse(f).unwrap()).collect();
+    let red = find(&facts, "apm.red", "apm:host-1:/receiver", Some("/eventos"));
+    assert_eq!(red.get("application").text(), Some("loja"));
+    let local = local_services(&a, &now, &mut machine);
+    assert!(local.contains(&(String::new(), "api".to_string())) && !local.contains(&(String::new(), "traefik".to_string())), "{local:?}");
+    assert!(machine.said().is_none());
+    assert_eq!(server.join().unwrap().len(), 1, "Docker is asked once a minute");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn without_docker_mode_the_containers_of_beyla_in_docker_mode_stay_out() {
+    let now = scrape(include_str!("fixtures/beyla-3.46-docker.prom"));
+    let mut a = apm();
+    a.cluster = "host-1".into();
+    let w = aggregate(&a, &now, &Scrape::default(), &mut Machine::plain("host-1", "host-1"));
+    let services: std::collections::BTreeSet<String> = w.red.keys().map(|(who, _, _)| who.service.clone()).collect();
+    assert_eq!(services.into_iter().collect::<Vec<_>>(), vec!["nginx"]);
+}
+
+#[test]
+fn the_state_of_docker_says_what_is_missing_to_see_the_containers() {
+    use crate::docker::Access;
+    assert_eq!(docker_status("docker", &Access::Denied, Some(true)), "sem acesso ao Docker: reinstale com Docker");
+    assert_eq!(docker_status("docker", &Access::Ok, Some(false)), "o Beyla não vê os contêineres: reinstale com Docker");
+    assert_eq!(docker_status("docker", &Access::Ok, Some(true)), "ok");
+    assert_eq!(docker_status("docker", &Access::Ok, None), "ok");
+    assert_eq!(docker_status("docker", &Access::Absent, None), "sem Docker nesta máquina");
+    assert_eq!(docker_status("no", &Access::Denied, Some(false)), "ok", "nothing is missing for what was not asked");
+    let host = include_str!("../../packaging/linux/vigia-beyla.yaml");
+    assert!(!beyla_sees_containers(host));
+    assert!(beyla_sees_containers(&host.replace("      containers_only: true\n", "")));
+    assert!(beyla_sees_containers("discovery:\n  # containers_only: true\n"));
+}
+
+#[cfg(unix)]
+#[test]
+fn the_fact_of_docker_is_said_when_it_changes_and_every_ten_minutes() {
+    let dir = std::env::temp_dir().join(format!("vigia-apm-docker-fact-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut a = apm();
+    a.cluster = "host-1".into();
+    a.include_containers = true;
+    a.docker_only = true;
+    a.docker_socket = dir.join("sem-docker.sock");
+    std::fs::write(dir.join("beyla.yaml"), "discovery:\n  instrument:\n    - exe_path: \"*\"\n").unwrap();
+    let mut machine = Machine::plain("host-1", "host-1");
+    machine.beyla_config = Some(dir.join("beyla.yaml"));
+    machine.containers = Some(super::containers::Containers::new(&dir, &a.docker_socket));
+    let facts = machine.more_facts(&a, SystemTime::UNIX_EPOCH);
+    assert_eq!(facts.len(), 1);
+    let f = crate::json::parse(&facts[0]).unwrap();
+    assert_eq!((f.get("type").text(), f.get("resource_id").text(), f.get("mode").text(), f.get("docker").text()), (Some("apm.docker"), Some("apm-docker:host-1"), Some("docker"), Some("absent")));
+    assert_eq!((f.get("present").bool(), f.get("beyla_sees_containers").bool(), f.get("ok").bool(), f.get("status").text()), (Some(false), Some(true), Some(false), Some("sem Docker nesta máquina")));
+    assert!(f.get("containers").is_null());
+    assert!(machine.more_facts(&a, SystemTime::UNIX_EPOCH).is_empty(), "the same state is not said again within ten minutes");
+    machine.docker_said.as_mut().unwrap().0 -= DOCKER_EVERY;
+    assert_eq!(machine.more_facts(&a, SystemTime::UNIX_EPOCH).len(), 1);
+    // Sem pedir os contêineres, o estado ainda diz se há Docker, para a tela oferecê-lo.
+    a.include_containers = false;
+    a.docker_only = false;
+    let mut plain = Machine::plain("host-1", "host-1");
+    let f = crate::json::parse(&plain.more_facts(&a, SystemTime::UNIX_EPOCH)[0]).unwrap();
+    assert_eq!((f.get("mode").text(), f.get("status").text(), f.get("beyla_sees_containers").is_null()), (Some("no"), Some("ok"), true));
+    std::fs::remove_dir_all(&dir).ok();
+}

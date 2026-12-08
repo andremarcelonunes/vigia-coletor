@@ -9,6 +9,7 @@
 //! decide o que é incidente: guarda o último estado de cada uma em `<dir>/checks.state.json`
 //! e põe no fato `previous_state` e `changed`, para as regras do vigia decidirem.
 
+pub(crate) mod db;
 pub(crate) mod dns;
 pub(crate) mod http;
 pub(crate) mod mail;
@@ -148,6 +149,7 @@ pub(crate) fn run(check: &Check) -> Outcome {
         CheckKind::Ping => ping::check(check),
         CheckKind::Tls => tls::check(check),
         CheckKind::Smtp | CheckKind::Imap | CheckKind::Pop3 => mail::check(check),
+        CheckKind::Db => db::check(check),
     }
 }
 
@@ -191,7 +193,11 @@ pub(crate) struct Memory {
 
 impl Memory {
     pub(crate) fn load(dir: &Path) -> Memory {
-        let path = dir.join(STATE_FILE);
+        Memory::load_from(dir.join(STATE_FILE))
+    }
+
+    /// O mesmo, de outro arquivo (o das verificações dos bancos achados no Docker).
+    pub(crate) fn load_from(path: PathBuf) -> Memory {
         let mut states = BTreeMap::new();
         if let Some(crate::json::Value::Map(pairs)) = std::fs::read_to_string(&path).ok().and_then(|t| crate::json::parse(&t)) {
             for (name, v) in pairs {
@@ -201,6 +207,11 @@ impl Memory {
             }
         }
         Memory { path, states }
+    }
+
+    /// Se a verificação já tem um estado guardado.
+    pub(crate) fn has(&self, name: &str) -> bool {
+        self.states.contains_key(name)
     }
 
     /// Guarda o estado novo e devolve o anterior.

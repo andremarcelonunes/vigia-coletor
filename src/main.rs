@@ -41,7 +41,12 @@ fn read_file(file: &str) -> Option<String> {
 
 fn prepare(path: &str) -> Result<Ready, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
-    let mut config = config::parse(&text, &read_file).map_err(|e| format!("{path}: {e}"))?;
+    prepare_text(path, text.clone(), &text)
+}
+
+/// O mesmo, com o texto lido (`text`) e o que se confere dele (`parsed`).
+fn prepare_text(path: &str, text: String, parsed: &str) -> Result<Ready, String> {
+    let mut config = config::parse(parsed, &read_file).map_err(|e| format!("{path}: {e}"))?;
     let from_mibs = manage::finish(&mut config)?;
     let authorities = match &config.ca_file {
         Some(file) => Some(std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?),
@@ -180,6 +185,45 @@ fn hand_over(path: &str, args: &[String]) -> Option<i32> {
         None => chave_de_lancamento::compilada(),
     };
     program::hand_over(std::path::Path::new(&dir), &key, env!("CARGO_PKG_VERSION"), &program::child_args(args), &log)
+}
+
+/// `--check` por uma versão mais nova guardada em `<dir>/program/`, se há uma que receberia o
+/// bastão: o código de saída dela; `None` quando quem confere é este.
+fn check_by_newer(path: &str) -> Option<i32> {
+    if std::env::var_os(program::HANDED).is_some() {
+        return None;
+    }
+    let text = std::fs::read_to_string(path).ok()?;
+    let get = |key: &str| {
+        text.lines().map(str::trim).filter(|l| !l.starts_with('#')).filter_map(|l| l.split_once('=')).find(|(k, _)| k.trim() == key).map(|(_, v)| v.trim().to_string())
+    };
+    let dir = get("dir")?;
+    let key = match get("collector.update_key_file") {
+        Some(file) => chave_de_lancamento::ler(&std::fs::read_to_string(&file).ok()?)?,
+        None => chave_de_lancamento::compilada(),
+    };
+    let (program, version) = program::choose(std::path::Path::new(&dir), &key, env!("CARGO_PKG_VERSION"))?;
+    println!("conferida pela versão {version} ({}), que é a que roda", program.display());
+    match std::process::Command::new(&program).args(["--config", path, "--check"]).env(program::HANDED, "1").status() {
+        Ok(status) => Some(status.code().unwrap_or(1)),
+        // Não subiu: confere este, como antes.
+        Err(e) => {
+            println!("e ela não subiu ({e}): confere esta");
+            None
+        }
+    }
+}
+
+/// Como `prepare`, para `--check`: uma chave que esta versão não conhece é avisada, e não
+/// recusada (uma versão mais nova pode entendê-la). A unidade do systemd roda `--check` antes de
+/// subir: um aviso não deixa o serviço fora do ar.
+fn prepare_lenient(path: &str) -> Result<Ready, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    let (known, unknown) = config::without_unknown(&text);
+    for key in &unknown {
+        println!("aviso: `{key}` não é uma chave da versão {} do coletor; uma versão mais nova pode entendê-la, e esta a ignora ao conferir", env!("CARGO_PKG_VERSION"));
+    }
+    prepare_text(path, text.clone(), &known)
 }
 
 /// `--verify-signature`: confere a assinatura de um arquivo, lido aos poucos, com a chave
@@ -412,7 +456,15 @@ fn main() {
             std::process::exit(code);
         }
     }
-    let ready = prepare(&path).unwrap_or_else(|e| fail(e));
+    // A conferência é de quem vai rodar: uma versão mais nova baixada (que recebe o bastão ao
+    // subir) julga a configuração ela mesma; este programa, mais velho, não a recusaria por uma
+    // chave que ele não conhece e ela conhece.
+    if check {
+        if let Some(code) = check_by_newer(&path) {
+            std::process::exit(code);
+        }
+    }
+    let ready = if check { prepare_lenient(&path) } else { prepare(&path) }.unwrap_or_else(|e| fail(e));
     if check {
         println!("a configuração está certa: envia a {} como \"{}\"", ready.config.vigia, ready.config.name);
         if let Some(remote) = &ready.config.remote {

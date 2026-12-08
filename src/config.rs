@@ -98,6 +98,27 @@ pub struct Config {
     pub checks: Option<Checks>,
     /// As aplicações vistas pelo Beyla ao lado do coletor (`apm.*`).
     pub apm: Option<Apm>,
+    /// Os bancos de dados em contêineres do Docker, achados e verificados (`db.*`).
+    pub databases: Option<Databases>,
+}
+
+/// Os bancos de dados que rodam em contêineres do Docker da máquina (`db.discover = yes`):
+/// achados pela imagem (ou por publicarem a porta de um banco) e verificados no protocolo de
+/// cada um, sem senha.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Databases {
+    /// De quantos em quantos segundos cada um é verificado (`db.every`, 60), e o MongoDB
+    /// (`db.mongo_every`, 180: cada conexão dele vira duas linhas no log).
+    pub every: u64,
+    pub mongo_every: u64,
+    /// O prazo de cada verificação (`db.timeout`, 5 s).
+    pub timeout: u64,
+    /// Os contêineres que não se verificam (`db.exclude`, nomes, com `*` no começo ou no fim):
+    /// continuam no fato `docker.databases`, marcados.
+    pub exclude: Vec<String>,
+    /// O socket do Docker (`apm.docker_socket`, por omissão `/var/run/docker.sock`).
+    pub docker_socket: PathBuf,
+    pub input: Input,
 }
 
 /// As aplicações vistas pelo Beyla: onde ele expõe as métricas, de quanto em quanto tempo se
@@ -152,6 +173,8 @@ pub enum CheckKind {
     Smtp,
     Imap,
     Pop3,
+    /// Um banco de dados (`postgres://`, `redis://`, `mongodb://`, `mysql://`, `minio://`).
+    Db,
 }
 
 impl CheckKind {
@@ -166,11 +189,12 @@ impl CheckKind {
             CheckKind::Smtp => "smtp",
             CheckKind::Imap => "imap",
             CheckKind::Pop3 => "pop3",
+            CheckKind::Db => "db",
         }
     }
 
     fn parse(text: &str) -> Option<CheckKind> {
-        [CheckKind::Http, CheckKind::Tcp, CheckKind::Dns, CheckKind::Ping, CheckKind::Tls, CheckKind::Smtp, CheckKind::Imap, CheckKind::Pop3]
+        [CheckKind::Http, CheckKind::Tcp, CheckKind::Dns, CheckKind::Ping, CheckKind::Tls, CheckKind::Smtp, CheckKind::Imap, CheckKind::Pop3, CheckKind::Db]
             .into_iter().find(|k| k.name() == text)
     }
 
@@ -431,6 +455,7 @@ impl Config {
             pulls: Vec::new(),
             checks: None,
             apm: None,
+            databases: None,
         }
     }
 }
@@ -577,6 +602,64 @@ impl std::fmt::Display for Invalid {
 }
 
 /// Lê a configuração. `read` busca o conteúdo de um arquivo de chave, citado por `*.key_file`.
+/// Se `key` é uma chave que esta versão do coletor entende.
+pub fn is_setting(key: &str) -> bool {
+    const KNOWN: &[&str] = &[
+        "vigia", "name", "dir", "log", "queue.max_mb", "proxy", "ca_file", "syslog.udp", "syslog.tcp", "syslog.source", "syslog.key", "syslog.key_file", "syslog.min_severity", "snmp.udp", "snmp.source",
+        "snmp.key", "snmp.key_file", "snmp.names_file", "snmp.mibs_dir", "email.smtp", "email.source", "email.key", "email.key_file", "email.max_kb", "email.recovered_words", "email.problem_words", "file.source",
+        "file.key", "file.key_file", "heartbeat.source", "heartbeat.key", "heartbeat.key_file", "heartbeat.every", "heartbeat.off", "collector.key", "collector.key_file", "collector.every", "collector.allow", "collector.update_key_file", "tls.cert_file", "tls.key_file", "syslog.tls", "tls.client_ca_file", "allow", "syslog.allow", "snmp.allow", "email.allow", "syslog.max_per_second", "snmp.max_per_second", "syslog.drop", "winlog.channels", "winlog.max_level", "winlog.source", "winlog.key", "winlog.key_file",
+        "site",
+        "host_metrics.every", "host_metrics.source", "host_metrics.key", "host_metrics.key_file",
+        "host_inventory.every", "host_inventory.source", "host_inventory.key", "host_inventory.key_file",
+        "discovery.network", "discovery.every", "discovery.source", "discovery.key", "discovery.key_file", "discovery.snmp", "discovery.snmp_community", "discovery.ports",
+        "discovery.printers", "host_printers", "host_usb", "heartbeat", "host_metrics", "host_inventory", "discovery",
+        "kubernetes.every", "kubernetes.api", "kubernetes.token_file", "kubernetes.ca_file", "kubernetes.namespaces", "kubernetes.cluster", "kubernetes.source", "kubernetes.key", "kubernetes.key_file",
+        "db.discover", "db.every", "db.mongo_every", "db.timeout", "db.exclude", "db.source", "db.key", "db.key_file",
+        "apm.enabled", "apm.metrics_url", "apm.every", "apm.namespaces", "apm.exclude_namespaces", "apm.cluster", "apm.application", "apm.include_containers", "apm.docker_socket", "apm.source", "apm.key", "apm.key_file", "apm.allow_remote", "apm.profiles", "apm.profiles_listen", "apm.profiles_hz",
+    ];
+    // Os arquivos são numerados: file.1.path, file.1.match, file.1.severity.
+    let numbered = key.strip_prefix("file.").and_then(|r| r.split_once('.')).is_some_and(|(n, f)| n.parse::<u32>().is_ok() && matches!(f, "path" | "match" | "exclude" | "severity"));
+    // E os usuários de SNMP v3: snmp.v3.1.user, .auth, .auth_password, .priv, .priv_password (ou *_password_file).
+    let user = key.strip_prefix("snmp.v3.").and_then(|r| r.split_once('.')).is_some_and(|(n, f)| n.parse::<u32>().is_ok() && matches!(f, "user" | "auth" | "auth_password" | "auth_password_file" | "priv" | "priv_password" | "priv_password_file"));
+    let exec = key.strip_prefix("exec.").and_then(|r| r.split_once('.')).is_some_and(|(n, f)| n.parse::<u32>().is_ok() && matches!(f, "command" | "name" | "match" | "exclude" | "severity" | "source" | "key" | "key_file"));
+    // E os equipamentos consultados: snmp_poll.1.target, .community, .credentials_file, .every, .source, .key, .key_file.
+    let poll = key.strip_prefix("snmp_poll.").and_then(|r| r.split_once('.')).is_some_and(|(n, f)| n.parse::<u32>().is_ok() && matches!(f, "target" | "community" | "credentials_file" | "every" | "source" | "key" | "key_file" | "names" | "wan"));
+    // E as impressoras: printer_poll.1.target, .community, .every, .source, .key, .key_file.
+    let printer = key.strip_prefix("printer_poll.").and_then(|r| r.split_once('.')).is_some_and(|(n, f)| n.parse::<u32>().is_ok() && matches!(f, "target" | "community" | "every" | "source" | "key" | "key_file"));
+    // E as linhas de log de pods: kubernetes.logs.1.namespace, .selector, .container, .match, .exclude, .severity, .source, .key, .key_file.
+    let pod_logs = key.strip_prefix("kubernetes.logs.").and_then(|r| r.split_once('.')).is_some_and(|(n, f)| n.parse::<u32>().is_ok() && matches!(f, "namespace" | "selector" | "container" | "match" | "exclude" | "severity" | "source" | "key" | "key_file"));
+    // E as ferramentas lidas pela API: pull.1.tool, .url, .token, .token_file, ...
+    let pull = key.strip_prefix("pull.").and_then(|r| r.split_once('.')).is_some_and(|(n, f)| n.parse::<u32>().is_ok() && matches!(f,
+        "tool" | "url" | "token" | "token_file" | "user" | "passhash" | "passhash_file" | "api_key" | "api_key_file" | "app_key" | "app_key_file" | "site"
+        | "ca_file" | "state_every" | "metrics_every" | "inventory_every" | "source" | "facts_source" | "key" | "key_file"));
+    // E as verificações sintéticas: check.1.type, .name, .target, ..., e check.1.header.X-Nome.
+    let check = key.strip_prefix("check.").and_then(|r| r.split_once('.')).is_some_and(|(n, f)| n.parse::<u32>().is_ok() && (matches!(f,
+        "type" | "name" | "target" | "every" | "timeout" | "method" | "expect_status" | "expect_text" | "not_text" | "user" | "password" | "password_file"
+        | "follow" | "insecure" | "warn_days" | "crit_days" | "expect_name" | "ca_file" | "expect" | "record" | "expect_banner" | "count")
+        || f.strip_prefix("header.").is_some_and(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))))
+        || matches!(key, "check.source" | "check.key" | "check.key_file");
+    KNOWN.contains(&key) || numbered || user || exec || poll || printer || pod_logs || pull || check
+}
+
+/// O texto sem as linhas de chaves que esta versão não entende, e quais eram. Para `--check`
+/// de um programa instalado mais velho que o que vai rodar: uma chave nova não é erro dele.
+pub fn without_unknown(text: &str) -> (String, Vec<String>) {
+    let mut out = String::new();
+    let mut unknown = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some((key, _)) = trimmed.split_once('=').filter(|_| !trimmed.starts_with('#')) {
+            if !is_setting(key.trim()) {
+                unknown.push(key.trim().to_string());
+                continue;
+            }
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    (out, unknown)
+}
+
 pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config, Invalid> {
     let mut seen = std::collections::BTreeMap::new();
     for (n, line) in text.lines().enumerate() {
@@ -588,40 +671,7 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
             return Err(Invalid(format!("line {}: expected `name = value`", n + 1)));
         };
         let (key, value) = (key.trim(), value.trim());
-        const KNOWN: &[&str] = &[
-            "vigia", "name", "dir", "log", "queue.max_mb", "proxy", "ca_file", "syslog.udp", "syslog.tcp", "syslog.source", "syslog.key", "syslog.key_file", "syslog.min_severity", "snmp.udp", "snmp.source",
-            "snmp.key", "snmp.key_file", "snmp.names_file", "snmp.mibs_dir", "email.smtp", "email.source", "email.key", "email.key_file", "email.max_kb", "email.recovered_words", "email.problem_words", "file.source",
-            "file.key", "file.key_file", "heartbeat.source", "heartbeat.key", "heartbeat.key_file", "heartbeat.every", "heartbeat.off", "collector.key", "collector.key_file", "collector.every", "collector.allow", "collector.update_key_file", "tls.cert_file", "tls.key_file", "syslog.tls", "tls.client_ca_file", "allow", "syslog.allow", "snmp.allow", "email.allow", "syslog.max_per_second", "snmp.max_per_second", "syslog.drop", "winlog.channels", "winlog.max_level", "winlog.source", "winlog.key", "winlog.key_file",
-            "site",
-            "host_metrics.every", "host_metrics.source", "host_metrics.key", "host_metrics.key_file",
-            "host_inventory.every", "host_inventory.source", "host_inventory.key", "host_inventory.key_file",
-            "discovery.network", "discovery.every", "discovery.source", "discovery.key", "discovery.key_file", "discovery.snmp", "discovery.snmp_community", "discovery.ports",
-            "discovery.printers", "host_printers", "host_usb", "heartbeat", "host_metrics", "host_inventory", "discovery",
-            "kubernetes.every", "kubernetes.api", "kubernetes.token_file", "kubernetes.ca_file", "kubernetes.namespaces", "kubernetes.cluster", "kubernetes.source", "kubernetes.key", "kubernetes.key_file",
-            "apm.enabled", "apm.metrics_url", "apm.every", "apm.namespaces", "apm.exclude_namespaces", "apm.cluster", "apm.application", "apm.include_containers", "apm.docker_socket", "apm.source", "apm.key", "apm.key_file", "apm.allow_remote", "apm.profiles", "apm.profiles_listen", "apm.profiles_hz",
-        ];
-        // Os arquivos são numerados: file.1.path, file.1.match, file.1.severity.
-        let numbered = key.strip_prefix("file.").and_then(|r| r.split_once('.')).is_some_and(|(n, f)| n.parse::<u32>().is_ok() && matches!(f, "path" | "match" | "exclude" | "severity"));
-        // E os usuários de SNMP v3: snmp.v3.1.user, .auth, .auth_password, .priv, .priv_password (ou *_password_file).
-        let user = key.strip_prefix("snmp.v3.").and_then(|r| r.split_once('.')).is_some_and(|(n, f)| n.parse::<u32>().is_ok() && matches!(f, "user" | "auth" | "auth_password" | "auth_password_file" | "priv" | "priv_password" | "priv_password_file"));
-        let exec = key.strip_prefix("exec.").and_then(|r| r.split_once('.')).is_some_and(|(n, f)| n.parse::<u32>().is_ok() && matches!(f, "command" | "name" | "match" | "exclude" | "severity" | "source" | "key" | "key_file"));
-        // E os equipamentos consultados: snmp_poll.1.target, .community, .credentials_file, .every, .source, .key, .key_file.
-        let poll = key.strip_prefix("snmp_poll.").and_then(|r| r.split_once('.')).is_some_and(|(n, f)| n.parse::<u32>().is_ok() && matches!(f, "target" | "community" | "credentials_file" | "every" | "source" | "key" | "key_file" | "names" | "wan"));
-        // E as impressoras: printer_poll.1.target, .community, .every, .source, .key, .key_file.
-        let printer = key.strip_prefix("printer_poll.").and_then(|r| r.split_once('.')).is_some_and(|(n, f)| n.parse::<u32>().is_ok() && matches!(f, "target" | "community" | "every" | "source" | "key" | "key_file"));
-        // E as linhas de log de pods: kubernetes.logs.1.namespace, .selector, .container, .match, .exclude, .severity, .source, .key, .key_file.
-        let pod_logs = key.strip_prefix("kubernetes.logs.").and_then(|r| r.split_once('.')).is_some_and(|(n, f)| n.parse::<u32>().is_ok() && matches!(f, "namespace" | "selector" | "container" | "match" | "exclude" | "severity" | "source" | "key" | "key_file"));
-        // E as ferramentas lidas pela API: pull.1.tool, .url, .token, .token_file, ...
-        let pull = key.strip_prefix("pull.").and_then(|r| r.split_once('.')).is_some_and(|(n, f)| n.parse::<u32>().is_ok() && matches!(f,
-            "tool" | "url" | "token" | "token_file" | "user" | "passhash" | "passhash_file" | "api_key" | "api_key_file" | "app_key" | "app_key_file" | "site"
-            | "ca_file" | "state_every" | "metrics_every" | "inventory_every" | "source" | "facts_source" | "key" | "key_file"));
-        // E as verificações sintéticas: check.1.type, .name, .target, ..., e check.1.header.X-Nome.
-        let check = key.strip_prefix("check.").and_then(|r| r.split_once('.')).is_some_and(|(n, f)| n.parse::<u32>().is_ok() && (matches!(f,
-            "type" | "name" | "target" | "every" | "timeout" | "method" | "expect_status" | "expect_text" | "not_text" | "user" | "password" | "password_file"
-            | "follow" | "insecure" | "warn_days" | "crit_days" | "expect_name" | "ca_file" | "expect" | "record" | "expect_banner" | "count")
-            || f.strip_prefix("header.").is_some_and(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))))
-            || matches!(key, "check.source" | "check.key" | "check.key_file");
-        if !KNOWN.contains(&key) && !numbered && !user && !exec && !poll && !printer && !pod_logs && !pull && !check {
+        if !is_setting(key) {
             return Err(Invalid(format!("line {}: `{key}` is not a setting of the collector", n + 1)));
         }
         if seen.insert(key.to_string(), value.to_string()).is_some() {
@@ -1145,7 +1195,8 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
     }
     let checks = checks_of(&seen, &get, read, &key_of, &source_of)?;
     let apm = apm_of(&get, &telemetry_input, get("site").or_else(|| get("name")).unwrap_or_else(|| "coletor".into()))?;
-    if apm.is_none() && syslog.is_none() && snmp.is_none() && email.is_none() && file.is_none() && execs.is_empty() && kubernetes.is_none() && pulls.is_empty() && checks.is_none()
+    let databases = databases_of(&get, &telemetry_input)?;
+    if apm.is_none() && databases.is_none() && syslog.is_none() && snmp.is_none() && email.is_none() && file.is_none() && execs.is_empty() && kubernetes.is_none() && pulls.is_empty() && checks.is_none()
         && winlog.is_none() && remote.is_none() && snmp_polls.is_empty() && printer_polls.is_empty() && host_metrics.is_none() && host_inventory.is_none() && discovery.is_none() {
         return Err(Invalid("nothing to listen to: configure an input or native telemetry".into()));
     }
@@ -1198,6 +1249,7 @@ pub fn parse(text: &str, read: &dyn Fn(&str) -> Option<String>) -> Result<Config
         pulls,
         checks,
         apm,
+        databases,
     })
 }
 
@@ -1297,6 +1349,47 @@ fn apm_of(get: &Lookup, telemetry_input: &dyn Fn(&str) -> Result<Input, Invalid>
 
 type Lookup<'a> = dyn Fn(&str) -> Option<String> + 'a;
 
+/// Os bancos em contêineres (`db.*`): ligados só com `db.discover = yes`.
+fn databases_of(get: &Lookup, telemetry_input: &dyn Fn(&str) -> Result<Input, Invalid>) -> Result<Option<Databases>, Invalid> {
+    match get("db.discover").as_deref() {
+        None | Some("no") => {
+            if let Some(key) = ["db.every", "db.mongo_every", "db.timeout", "db.exclude"].iter().find(|k| get(k).is_some()) {
+                return Err(Invalid(format!("`{key}` needs `db.discover = yes`")));
+            }
+            return Ok(None);
+        }
+        Some("yes") => {}
+        Some(other) => return Err(Invalid(format!("`db.discover`: {other:?} is not yes or no"))),
+    }
+    if !cfg!(unix) {
+        return Err(Invalid("`db.discover` asks Docker by its Unix socket: Linux and macOS, not Windows".into()));
+    }
+    let number = |key: &str, default: u64, min: u64, max: u64| -> Result<u64, Invalid> {
+        match get(key) {
+            Some(v) => v.parse().ok().filter(|n| (min..=max).contains(n)).ok_or_else(|| Invalid(format!("`{key}`: {v:?} is not a number between {min} and {max}"))),
+            None => Ok(default),
+        }
+    };
+    let every = number("db.every", 60, 30, 3600)?;
+    let mongo_every = number("db.mongo_every", 180, 30, 3600)?;
+    let timeout = number("db.timeout", 5, 1, 30)?;
+    if timeout >= every.min(mongo_every) {
+        return Err(Invalid("`db.timeout` must be shorter than `db.every` and `db.mongo_every`".into()));
+    }
+    let exclude = word_list(get("db.exclude"));
+    if let Some(bad) = exclude.iter().find(|n| {
+        let core = n.strip_prefix('*').or_else(|| n.strip_suffix('*')).unwrap_or(n);
+        core.contains('*') || n.len() > 128 || !core.chars().all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c))
+    }) {
+        return Err(Invalid(format!("`db.exclude`: {bad:?} is not the name of a container (a `*` may start or end it)")));
+    }
+    let docker_socket = PathBuf::from(get("apm.docker_socket").unwrap_or_else(|| crate::docker::SOCKET.into()));
+    if !docker_socket.is_absolute() {
+        return Err(Invalid(format!("`apm.docker_socket`: {:?} is not an absolute path", docker_socket.display().to_string())));
+    }
+    Ok(Some(Databases { every, mongo_every, timeout, exclude, docker_socket, input: telemetry_input("db")? }))
+}
+
 /// As verificações sintéticas (`check.N.*`): cada uma conferida já, para um alvo que não serve
 /// ser dito ao ler a configuração, e não na primeira vez que roda.
 fn checks_of(
@@ -1335,8 +1428,8 @@ fn checks_of(
         let prefix = format!("check.{n}");
         let field = |f: &str| format!("{prefix}.{f}");
         let need = |f: &str, what: &str| get(&field(f)).ok_or_else(|| Invalid(format!("`{prefix}.{f}` is required: {what}")));
-        let kind_text = need("type", "http, tcp, dns, ping, tls, smtp, imap or pop3")?;
-        let kind = CheckKind::parse(&kind_text).ok_or_else(|| Invalid(format!("`{prefix}.type`: {kind_text:?} is not http, tcp, dns, ping, tls, smtp, imap or pop3")))?;
+        let kind_text = need("type", "http, tcp, dns, ping, tls, smtp, imap, pop3 or db")?;
+        let kind = CheckKind::parse(&kind_text).ok_or_else(|| Invalid(format!("`{prefix}.type`: {kind_text:?} is not http, tcp, dns, ping, tls, smtp, imap, pop3 or db")))?;
         let name = need("name", "a label for the check, like site-erp")?;
         if name.chars().count() > 100 || name.chars().any(char::is_control) {
             return Err(Invalid(format!("`{prefix}.name`: {name:?} is not a label of up to 100 characters")));
@@ -1469,6 +1562,8 @@ fn valid_target(kind: CheckKind, target: &str) -> Result<String, String> {
                 _ => Err(format!("{target:?} is a URL starting with http:// or https://")),
             }
         }
+        CheckKind::Db => crate::checks::db::split_target(target).map(|(engine, address)| format!("{}://{address}", engine.name()))
+            .ok_or_else(|| format!("{target:?} is a database as postgres://host[:port], redis://, mongodb://, mysql:// or minio://, without user or password")),
         CheckKind::Dns | CheckKind::Ping => {
             if valid_host(target) { Ok(target.to_string()) } else { Err(format!("{target:?} is a host name or an IP address")) }
         }
@@ -1981,6 +2076,14 @@ mod tests {
             }
         }
         assert!(parse("vigia = https://v\ndir = /q\nsyslog.udp = 0.0.0.0:514\nsyslog.key = k\nsnmp.v3.1.user = u", &no_files).unwrap_err().0.contains("`snmp.udp` is not"));
+    }
+
+    #[test]
+    fn a_key_this_version_does_not_know_can_be_set_aside_for_check() {
+        let (known, unknown) = without_unknown("vigia = https://v\n# comentário = sim\ndir = /q\napm.nova_coisa = sim\ncheck.1.type = db\nsyslog.udp = 0.0.0.0:514\n");
+        assert_eq!(unknown, vec!["apm.nova_coisa"]);
+        assert_eq!(known, "vigia = https://v\n# comentário = sim\ndir = /q\ncheck.1.type = db\nsyslog.udp = 0.0.0.0:514\n");
+        assert!(is_setting("db.discover") && is_setting("check.7.header.X-Api") && !is_setting("db.senha"));
     }
 
     #[test]
