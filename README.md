@@ -859,9 +859,11 @@ privilégio nenhum (`CREATE USER 'vigia-coletor'@'%'`), e a verificação passa 
 Cada verificação é um `check.result` como as de cima, com o nome `db-<contêiner>`, `check_type`
 `db`, o alvo `<banco>://<endereço>` e, além dos campos do tipo, `container`, `project`,
 `service` e `image`. O MongoDB vai a cada `db.mongo_every` (180 s): cada conexão dele vira duas
-linhas no log dele. Um contêiner de banco que parou depois de ter sido verificado é crítico
-("contêiner parado: Exited (137) 5 seconds ago"); um que já estava parado quando foi achado só
-aparece na lista. O estado de cada um fica em `<dir>/db.state.json`.
+linhas no log dele. Um contêiner de banco que está em `restarting` no Docker é crítico
+("contêiner reiniciando em laço (42 reinícios)", a conta vem do `RestartCount` do Docker), e um
+que saiu com código diferente de zero também ("contêiner parado: Exited (137) 5 seconds ago"),
+mesmo se já estava assim quando foi achado. Um parado com código 0 (parado de propósito por quem
+opera a máquina) só aparece na lista, sem verificação. O estado de cada um fica em `<dir>/db.state.json`.
 
 O que se achou vai no fato `docker.databases` (ao mudar, e de 10 em 10 minutos), para a tela
 mostrar e oferecer: `docker` e `status` (como no `apm.docker`: "sem acesso ao Docker: reinstale

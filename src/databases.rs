@@ -48,6 +48,46 @@ pub(crate) struct Found {
     pub published: Option<u16>,
     pub running: bool,
     pub status: String,
+    /// O id do contêiner, para perguntar ao Docker o que a lista não diz.
+    pub id: String,
+    /// O que o estado do Docker diz dele; `Restarting` ganha o número de reinícios em `restarts`.
+    pub health: Health,
+    pub restarts: Option<u64>,
+}
+
+/// A saúde de um contêiner pelo estado que o Docker diz, antes de se falar com o banco.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Health {
+    /// No ar: o banco responde ou não.
+    Up,
+    /// `restarting`: caiu e o Docker o levanta de novo, em laço.
+    Restarting,
+    /// Saiu com um código diferente de zero (`Exited (137)`): caiu.
+    Crashed,
+    /// Saiu com zero: parado de propósito.
+    StoppedClean,
+    /// Outro (`created`, `paused`, `dead`, `exited` sem código): só conta se já era verificado.
+    Other,
+}
+
+impl Health {
+    fn of(state: &str, status: &str) -> Health {
+        match state {
+            "" | "running" => Health::Up,
+            "restarting" => Health::Restarting,
+            "exited" => match exit_code(status) {
+                Some(0) => Health::StoppedClean,
+                Some(_) => Health::Crashed,
+                None => Health::Other,
+            },
+            _ => Health::Other,
+        }
+    }
+}
+
+/// O código de `Exited (137) 5 seconds ago`.
+fn exit_code(status: &str) -> Option<i64> {
+    status.strip_prefix("Exited (")?.split_once(')')?.0.trim().parse().ok()
 }
 
 impl Found {
@@ -77,7 +117,8 @@ pub(crate) fn found(list: &[Container]) -> Vec<Found> {
         }
         addresses.dedup();
         Some(Found { container: c.name.clone(), image: c.image.clone(), project: c.project.clone(), service: c.service.clone(), engine, by, addresses, published,
-                     running: c.state.is_empty() || c.state == "running", status: c.status.clone() })
+                     running: c.state.is_empty() || c.state == "running", status: c.status.clone(),
+                     id: c.id.clone(), health: Health::of(&c.state, &c.status), restarts: None })
     }).collect();
     out.sort_by(|a, b| a.container.cmp(&b.container));
     out.truncate(MAX);
@@ -135,6 +176,13 @@ fn as_check(f: &Found, config: &Databases) -> Check {
 fn verify(f: &Found, timeout: Duration) -> Outcome {
     let mut out = if f.running {
         probe(f.engine, &f.addresses, timeout)
+    } else if f.health == Health::Restarting {
+        let mut out = Outcome::critical(match f.restarts {
+            Some(n) => format!("contêiner reiniciando em laço ({n} reinícios)"),
+            None => "contêiner reiniciando em laço".to_string(),
+        });
+        out.str("engine", f.engine.name());
+        out
     } else {
         let mut out = Outcome::critical(format!("contêiner parado: {}", if f.status.is_empty() { "sem estado" } else { &f.status }));
         out.str("engine", f.engine.name());
@@ -188,6 +236,9 @@ impl Monitor {
                 }
                 self.access = Access::Ok;
                 self.found = found(&list);
+                for f in self.found.iter_mut().filter(|f| f.health == Health::Restarting) {
+                    f.restarts = crate::docker::restart_count(&self.config.docker_socket, &f.id);
+                }
                 let names: Vec<String> = self.found.iter().map(Found::check_name).collect();
                 self.memory.keep_only(&names.iter().map(String::as_str).collect::<Vec<_>>());
             }
@@ -205,7 +256,7 @@ impl Monitor {
     /// Um ciclo: relê o Docker se é hora, diz o fato se mudou, e verifica os que venceram.
     pub(crate) fn cycle(&mut self, at: SystemTime, emit: &mut dyn FnMut(String)) {
         self.refresh();
-        let shape = format!("{:?}{:?}", self.access, self.found.iter().map(|f| (&f.container, f.engine, &f.addresses, f.running)).collect::<Vec<_>>());
+        let shape = format!("{:?}{:?}", self.access, self.found.iter().map(|f| (&f.container, f.engine, &f.addresses, f.running, f.health, f.restarts)).collect::<Vec<_>>());
         if self.said.as_ref().is_none_or(|(when, s)| *s != shape || when.elapsed() >= FACT_EVERY) {
             emit(fact(&self.node, &self.access, &self.found, &self.config, at));
             self.said = Some((Instant::now(), shape));
@@ -215,8 +266,14 @@ impl Monitor {
         let memory = &self.memory;
         let due: Vec<&Found> = self.found.iter()
             .filter(|f| !excluded(&config.exclude, &f.container))
-            // Um parado só conta se já foi verificado: o que já estava parado ao ser achado, não.
-            .filter(|f| f.running || memory.has(&f.check_name()))
+            // Um que caiu (reiniciando em laço, ou saído com código diferente de zero) é crítico
+            // mesmo se já estava assim ao ser achado; um parado de propósito (código 0) fica
+            // listado e sem verificação; os outros só contam se já foram verificados.
+            .filter(|f| match f.health {
+                Health::Up | Health::Restarting | Health::Crashed => true,
+                Health::StoppedClean => false,
+                Health::Other => memory.has(&f.check_name()),
+            })
             .filter(|f| self.due.get(&f.container).is_none_or(|d| *d <= now)).collect();
         if due.is_empty() {
             return;
@@ -332,6 +389,42 @@ mod tests {
         assert_eq!(after.len(), 2, "the fact changed, and the check");
         assert_eq!((after[1].get("state").text(), after[1].get("reason").text(), after[1].get("previous_state").text()), (Some("critical"), Some("contêiner parado: Exited (137) 5 seconds ago"), Some("ok")));
         assert!(std::fs::read_to_string(dir.join(STATE_FILE)).unwrap().contains("\"db-loja-cache-1\":\"critical\""));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_health_of_a_container_by_the_state_docker_says() {
+        let h = |state: &str, status: &str| Health::of(state, status);
+        assert_eq!((h("", ""), h("running", "Up 2 hours"), h("restarting", "Restarting (1) 3 seconds ago")), (Health::Up, Health::Up, Health::Restarting));
+        assert_eq!((h("exited", "Exited (137) 5 seconds ago"), h("exited", "Exited (0) 9 months ago"), h("exited", "")), (Health::Crashed, Health::StoppedClean, Health::Other));
+        assert_eq!((h("paused", "Up 1 hour (Paused)"), h("created", ""), h("dead", "")), (Health::Other, Health::Other, Health::Other));
+    }
+
+    /// A database that is restarting in a loop, or exited with a code, is critical even if it was
+    /// already so when first found; one stopped with exit 0 is listed and not checked.
+    #[cfg(unix)]
+    #[test]
+    fn a_database_down_when_found_is_critical_unless_it_was_stopped_cleanly() {
+        let dir = std::env::temp_dir().join(format!("vigia-db-down-{}", std::process::id()));
+        let list = r#"[
+            {"Id":"aaaaaaaaaaaa0001","Names":["/loja-pg-1"],"Image":"postgres:16","State":"restarting","Status":"Restarting (1) 3 seconds ago","Labels":{}},
+            {"Id":"aaaaaaaaaaaa0002","Names":["/loja-my-1"],"Image":"mysql:8","State":"exited","Status":"Exited (1) 2 hours ago","Labels":{}},
+            {"Id":"aaaaaaaaaaaa0003","Names":["/velho"],"Image":"postgres:12","State":"exited","Status":"Exited (0) 9 months ago","Labels":{}},
+            {"Id":"aaaaaaaaaaaa0004","Names":["/pausado"],"Image":"redis:7","State":"paused","Status":"Up 1 hour (Paused)","Labels":{}}]"#.to_string();
+        let routes = vec![("/containers/aaaaaaaaaaaa0001/json".to_string(), r#"{"Id":"aaaaaaaaaaaa0001","RestartCount":42}"#.to_string()), ("all=1".to_string(), list)];
+        let (socket, server) = crate::docker::tests::fake_routes(&dir, routes, 2);
+        let mut m = Monitor::named(config(&socket), &dir, "host-1".into(), Arc::new(|_: &str| {}));
+        let mut facts = Vec::new();
+        m.cycle(SystemTime::UNIX_EPOCH, &mut |f| facts.push(crate::json::parse(&f).unwrap()));
+        assert_eq!(server.join().unwrap().len(), 2, "the list, and the restarts of the one restarting");
+        assert_eq!(facts.len(), 3, "the fact, and the two that are down; the one stopped cleanly and the paused one are not checked");
+        assert_eq!(facts[0].get("databases").items().len(), 4);
+        let mut checks: Vec<_> = facts[1..].iter().map(|c| (c.get("name").text().unwrap().to_string(), c.get("state").text().unwrap().to_string(), c.get("reason").text().unwrap().to_string())).collect();
+        checks.sort();
+        assert_eq!(checks, vec![
+            ("db-loja-my-1".to_string(), "critical".to_string(), "contêiner parado: Exited (1) 2 hours ago".to_string()),
+            ("db-loja-pg-1".to_string(), "critical".to_string(), "contêiner reiniciando em laço (42 reinícios)".to_string()),
+        ]);
         std::fs::remove_dir_all(&dir).ok();
     }
 

@@ -133,6 +133,14 @@ pub(crate) fn list_all(socket: &Path) -> Result<Vec<Container>, Access> {
     ask(socket, "/containers/json?all=1").map(|answer| containers(&answer))
 }
 
+/// Quantas vezes o Docker reergueu um contêiner (`RestartCount` de `GET /containers/{id}/json`);
+/// a lista não o diz. `None` se o Docker não responde ou não diz.
+pub(crate) fn restart_count(socket: &Path, id: &str) -> Option<u64> {
+    let answer = ask(socket, &format!("/containers/{id}/json")).ok()?;
+    let n = crate::json::parse(&answer)?.get("RestartCount").number()?;
+    (n >= 0.0).then_some(n as u64)
+}
+
 /// Um GET à API do Docker pelo socket Unix, em HTTP/1.0 (sem pedaços): o corpo da resposta 200.
 #[cfg(unix)]
 pub(crate) fn ask(socket: &Path, path: &str) -> Result<String, Access> {
@@ -222,6 +230,12 @@ pub(crate) mod tests {
     /// Um Docker de mentira num socket Unix: responde `answer` a cada pergunta, `times` vezes.
     #[cfg(unix)]
     pub(crate) fn fake(dir: &Path, answer: String, times: usize) -> (std::path::PathBuf, std::thread::JoinHandle<Vec<String>>) {
+        fake_routes(dir, vec![(String::new(), answer)], times)
+    }
+
+    /// O mesmo, com uma resposta por pergunta: a do primeiro trecho que a linha do pedido contém.
+    #[cfg(unix)]
+    pub(crate) fn fake_routes(dir: &Path, routes: Vec<(String, String)>, times: usize) -> (std::path::PathBuf, std::thread::JoinHandle<Vec<String>>) {
         use std::io::{Read, Write};
         std::fs::create_dir_all(dir).unwrap();
         let socket = dir.join("docker.sock");
@@ -233,7 +247,9 @@ pub(crate) mod tests {
                 let (mut s, _) = listener.accept().unwrap();
                 let mut buf = [0u8; 1024];
                 let n = s.read(&mut buf).unwrap();
-                asked.push(String::from_utf8_lossy(&buf[..n]).lines().next().unwrap_or("").to_string());
+                let line = String::from_utf8_lossy(&buf[..n]).lines().next().unwrap_or("").to_string();
+                let answer = routes.iter().find(|(part, _)| line.contains(part.as_str())).map(|(_, a)| a.clone()).unwrap_or_default();
+                asked.push(line);
                 s.write_all(format!("HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n{answer}").as_bytes()).unwrap();
             }
             asked
