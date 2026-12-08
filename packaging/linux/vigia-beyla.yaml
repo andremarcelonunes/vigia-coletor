@@ -7,7 +7,16 @@
 # duas vezes numa máquina que também roda o APM do Kubernetes: o cluster os vê como pods. Para
 # incluí-los, apague a entrada `containers_only` abaixo e ponha `apm.include_containers = yes`
 # no arquivo do coletor.
+#
+# O custo: o Beyla relê os processos da máquina a cada `poll_interval` (5 s por omissão; aqui
+# 30 s) e só olha um processo que já vive há `min_process_age`; não propaga o contexto de
+# rastreamento nem guarda cabeçalhos (o coletor só lê métricas, nunca rastros). Medido numa
+# máquina com ~30 contêineres: de 33-36% para ~16% de CPU, e de 378 para ~300 MB. Um processo
+# novo passa a ser visto em até 30 s. O mapa de serviços não perde ligação: elas vêm das chamadas
+# de cliente (`http_client_*`, `db_client_*`, com o destino), não da propagação do contexto.
 discovery:
+  poll_interval: 30s
+  min_process_age: 10s
   instrument:
     - exe_path: "*"
   # Os do sistema, os do próprio vigia e os agentes: nada disso é aplicação.
@@ -27,9 +36,35 @@ discovery:
     - exe_path: "*/k3s"
     - exe_path: "*/kubelet"
     - exe_path: "*/vigia-*"
+    # O que roda em volta das aplicações e não atende nada: shells, o init dos contêineres, os
+    # utilitários, o build, a emulação de outra arquitetura, túneis e outros agentes de
+    # telemetria. As aplicações (java, php, nginx, os bancos...) ficam.
+    - exe_path: "*/bash"
+    - exe_path: "*/sh"
+    - exe_path: "*/dash"
+    - exe_path: "*/ash"
+    - exe_path: "*/zsh"
+    - exe_path: "*/pause"
+    - exe_path: "*/tini"
+    - exe_path: "*/tini-static"
+    - exe_path: "*/docker-init"
+    - exe_path: "*/dumb-init"
+    - exe_path: "*/sleep"
+    - exe_path: "*/tail"
+    - exe_path: "*/busybox"
+    - exe_path: "*/buildkitd"
+    - exe_path: "*/qemu-*"
+    - exe_path: "*/ngrok"
+    - exe_path: "*/gitlab-runner-helper"
+    - exe_path: "*/beyla"
+    - exe_path: "*/otelcol*"
+    - exe_path: "*localstack-supervisor*"
     # Qualquer processo dentro de um contêiner OCI (`containers_only`, Beyla 3).
     - exe_path: "*"
       containers_only: true
+ebpf:
+  context_propagation: disabled
+  track_request_headers: false
 routes:
   unmatched: heuristic
 name_resolver:
