@@ -59,24 +59,35 @@ const SECONDS: (u64, u64) = (5, 300);
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Node {
     pub value: u64,
+    /// Um quadro do kernel do Linux, como o perfilador o marca (`kind: "kernel"` no JSON).
+    pub kernel: bool,
     pub children: BTreeMap<String, Node>,
 }
 
 impl Node {
     /// Soma uma pilha, da raiz (o quadro mais de fora) para a folha.
     pub(crate) fn add(&mut self, frames: &[String], value: u64) {
+        self.add_marked(frames, &[], value);
+    }
+
+    /// Como `add`, com `kernel[i]` dizendo se `frames[i]` é do kernel (o que falta é do usuário).
+    pub(crate) fn add_marked(&mut self, frames: &[String], kernel: &[bool], value: u64) {
         self.value += value;
+        let is_kernel = |i: usize| kernel.get(i).copied().unwrap_or(false);
         let mut node = self;
+        let mut offset = 0;
         let frames = if frames.len() > MAX_DEPTH {
+            offset = frames.len() - (MAX_DEPTH - 1);
             node = node.children.entry(DEEPER.to_string()).or_default();
             node.value += value;
             &frames[frames.len() - (MAX_DEPTH - 1)..]
         } else {
             frames
         };
-        for frame in frames {
+        for (i, frame) in frames.iter().enumerate() {
             node = node.children.entry(frame.clone()).or_default();
             node.value += value;
+            node.kernel |= is_kernel(offset + i);
         }
     }
 
@@ -148,7 +159,11 @@ impl Node {
                 parts.push(format!(r#"{{"name":"{OTHERS}","value":{folded},"children":[]}}"#));
             }
             let mut o = Object::new();
-            o.str("name", name).uint("value", node.value).raw("children", &format!("[{}]", parts.join(",")));
+            o.str("name", name).uint("value", node.value);
+            if node.kernel {
+                o.str("kind", "kernel");
+            }
+            o.raw("children", &format!("[{}]", parts.join(",")));
             o.finish()
         }
         go(self, name, &mut Vec::new(), keep)
@@ -172,6 +187,8 @@ pub(crate) struct Stack {
     pub at: u64,
     pub value: u64,
     pub frames: Vec<String>,
+    /// Para cada quadro, se o perfilador o diz do kernel.
+    pub kernel: Vec<bool>,
     /// Do perfil de tempo fora da CPU (o tipo de amostra `off_cpu`), não do de CPU.
     pub off_cpu: bool,
     /// Os valores da amostra, um por instante (no `off_cpu`, os nanossegundos de espera).
@@ -180,6 +197,15 @@ pub(crate) struct Stack {
 
 /// O tipo de amostra do perfil que diz tempo fora da CPU (a extensão `offcpu` do perfilador).
 pub(crate) const OFF_CPU: &str = "off_cpu";
+
+/// O atributo de localização que diz o tipo do quadro (`kernel`, `native`, `jvm`, `cpython`...).
+const FRAME_TYPE: &str = "profile.frame.type";
+
+/// O arquivo de mapeamento do kernel: o perfilador (0.166) o chama `vmlinux`; outros, `[kernel.kallsyms]`.
+fn kernel_file(file: &str) -> bool {
+    let base = file.rsplit('/').next().unwrap_or(file);
+    base == "kernel" || base.starts_with("vmlinux") || base.starts_with("[kernel")
+}
 
 /// Um índice: o OTLP em JSON põe os inteiros de 64 bits como texto, e omite o zero.
 fn index(v: &Value) -> usize {
@@ -232,18 +258,20 @@ pub(crate) fn stacks(request: &Value) -> Vec<Stack> {
     let attributes = field(dict, "attributeTable", "attribute_table").items();
     let attribute = |i: usize| -> Option<(String, String)> { key_value(attributes.get(i)?, &owned) };
     // O nome de um quadro: a função; sem ela (código nativo sem símbolos), o arquivo.
-    let frame_names = |location: usize| -> Vec<String> {
-        let Some(loc) = locations.get(location) else { return vec!["[desconhecido]".into()] };
+    let frame_names = |location: usize| -> (Vec<String>, bool) {
+        let Some(loc) = locations.get(location) else { return (vec!["[desconhecido]".into()], false) };
+        let file = mappings.get(index(field(loc, "mappingIndex", "mapping_index"))).map(|m| string(index(field(m, "filenameStrindex", "filename_strindex")))).unwrap_or("");
+        let typed = field(loc, "attributeIndices", "attribute_indices").items().iter().any(|i| attribute(index(i)).is_some_and(|(k, v)| k == FRAME_TYPE && v == "kernel"));
+        let kernel = typed || kernel_file(file);
         let mut names: Vec<String> = loc.get("lines").items().iter().rev().map(|line| {
             let f = functions.get(index(field(line, "functionIndex", "function_index")));
             f.map(|f| string(index(field(f, "nameStrindex", "name_strindex"))).to_string()).unwrap_or_default()
         }).filter(|n| !n.is_empty()).collect();
         if names.is_empty() {
-            let file = mappings.get(index(field(loc, "mappingIndex", "mapping_index"))).map(|m| string(index(field(m, "filenameStrindex", "filename_strindex")))).unwrap_or("");
             let base = file.rsplit('/').next().unwrap_or("");
             names.push(if base.is_empty() { "[desconhecido]".into() } else { format!("[{base}]") });
         }
-        names
+        (names, kernel)
     };
     let mut out = Vec::new();
     for rp in field(request, "resourceProfiles", "resource_profiles").items() {
@@ -274,14 +302,19 @@ pub(crate) fn stacks(request: &Value) -> Vec<Stack> {
                         continue;
                     }
                     // A primeira localização é a folha: da raiz para a folha é de trás para a frente.
-                    let frames: Vec<String> = ids.iter().rev().flat_map(|l| frame_names(index(l))).collect();
+                    let (mut frames, mut kernel) = (Vec::new(), Vec::new());
+                    for l in ids.iter().rev() {
+                        let (names, k) = frame_names(index(l));
+                        kernel.extend(std::iter::repeat(k).take(names.len()));
+                        frames.extend(names);
+                    }
                     let timestamps: Vec<u64> = field(sample, "timestampsUnixNano", "timestamps_unix_nano").items().iter().filter_map(|t| int(t)).collect();
                     let values: Vec<u64> = sample.get("values").items().iter().map(|v| int(v).unwrap_or(0)).collect();
                     let value = values.first().copied().unwrap_or(1).max(1);
                     let a = |k: &str| attrs.get(k).cloned().unwrap_or_default();
                     let workloads = ["k8s.deployment.name", "k8s.statefulset.name", "k8s.daemonset.name", "service.name"].iter().map(|k| a(k)).filter(|w| !w.is_empty()).collect();
                     let pid = a("process.pid").parse().unwrap_or(0);
-                    out.push(Stack { container: a("container.id"), namespace: a("k8s.namespace.name"), pid, executable: a("process.executable.name"), workloads, timestamps, at: time, value, frames, off_cpu, values });
+                    out.push(Stack { container: a("container.id"), namespace: a("k8s.namespace.name"), pid, executable: a("process.executable.name"), workloads, timestamps, at: time, value, frames, kernel, off_cpu, values });
                 }
             }
         }
@@ -390,7 +423,7 @@ impl Window {
                 s.timestamps.iter().enumerate().filter(|(_, t)| (from..=to).contains(*t)).map(|(i, _)| s.values.get(i).copied().unwrap_or(0)).sum()
             };
             if waited > 0 {
-                self.offcpu.add(&s.frames, waited);
+                self.offcpu.add_marked(&s.frames, &s.kernel, waited);
                 self.waited += waited;
             }
             return;
@@ -401,7 +434,7 @@ impl Window {
             s.timestamps.iter().filter(|t| (from..=to).contains(*t)).count() as u64
         };
         if n > 0 {
-            self.root.add(&s.frames, n);
+            self.root.add_marked(&s.frames, &s.kernel, n);
             self.samples += n;
         }
     }
@@ -503,6 +536,7 @@ pub(crate) fn millis(ns: &Node) -> Node {
     }
     Node {
         value: ms(ns.value),
+        kernel: ns.kernel,
         children: ns.children.iter().filter(|(_, c)| ms(c.value) > 0).map(|(name, c)| (name.clone(), millis(c))).collect(),
     }
 }

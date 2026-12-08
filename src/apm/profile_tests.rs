@@ -394,7 +394,7 @@ fn on_a_machine_the_service_is_found_by_its_systemd_unit_or_executable_and_never
 fn the_wait_tree_is_in_milliseconds_and_without_the_extension_it_is_unsupported() {
     let stack = |frames: &[&str], at: &[u64], ns: &[u64]| Stack {
         container: FRETE.into(), namespace: String::new(), pid: 1, executable: "python3.12".into(), workloads: Vec::new(),
-        timestamps: at.to_vec(), at: 0, value: 1, frames: frames.iter().map(|f| f.to_string()).collect(), off_cpu: true, values: ns.to_vec(),
+        timestamps: at.to_vec(), at: 0, value: 1, frames: frames.iter().map(|f| f.to_string()).collect(), kernel: Vec::new(), off_cpu: true, values: ns.to_vec(),
     };
     let s = 1_000_000_000u64;
     let mut p = Profiles::default();
@@ -535,4 +535,44 @@ fn beylas_instance_outside_kubernetes_is_the_machine_and_the_pid() {
     let line = r#"http_client_request_duration_seconds_count{container_name="",error_type="",http_request_method="GET",http_response_status_code="200",instance="maquina:4242",job="tunel",server_address="localhost",server_port="30088",service_name="tunel",service_namespace="",url_scheme="http"} 46"#;
     let lines = crate::apm::expo::parse(line);
     assert_eq!(crate::apm::containers::pid_of(&lines[0].labels), Some(4242));
+}
+
+#[test]
+fn kernel_frames_carry_their_kind_into_the_tree() {
+    // O perfilador 0.166 mapeia as funções do kernel no arquivo `vmlinux`.
+    let v = crate::json::parse(PROFILER_0_166_OFFCPU).unwrap();
+    let s = stacks(&v);
+    let epoll = s.iter().find(|s| s.off_cpu && s.values == [443_710]).unwrap();
+    assert_eq!(epoll.kernel.len(), epoll.frames.len());
+    for (f, k) in epoll.frames.iter().zip(&epoll.kernel) {
+        assert_eq!(*k, ["do_epoll_wait", "ep_poll", "schedule", "x64_sys_call", "finish_task_switch.isra.0"].contains(&f.as_str()) || (*k && !f.contains('/') && !f.starts_with("runtime.")), "{f}");
+    }
+    assert!(epoll.frames.iter().zip(&epoll.kernel).any(|(f, k)| *k && f == "x64_sys_call"));
+    assert!(epoll.frames.iter().zip(&epoll.kernel).any(|(f, k)| !*k && f == "runtime.mcall"));
+    let mut root = Node::default();
+    root.add_marked(&epoll.frames, &epoll.kernel, 3);
+    let json = root.json("coredns", MAX_FRAMES);
+    assert!(json.contains(r#""name":"x64_sys_call","value":3,"kind":"kernel""#), "{json}");
+    assert!(!json.contains(r#""name":"runtime.mcall","value":3,"kind""#), "{json}");
+}
+
+#[test]
+fn the_frame_type_attribute_marks_kernel_frames_and_the_marks_survive_deep_stacks() {
+    let v = crate::json::parse(r#"{"resourceProfiles":[{"scopeProfiles":[{"profiles":[{"samples":[{"stackIndex":1}]}]}]}],
+      "dictionary":{"stringTable":["","exc_int3","main","profile.frame.type","kernel","native"],
+        "functionTable":[{},{"nameStrindex":1},{"nameStrindex":2}],
+        "attributeTable":[{},{"keyStrindex":3,"value":{"stringValue":"kernel"}},{"keyStrindex":3,"value":{"stringValue":"native"}}],
+        "locationTable":[{},{"lines":[{"functionIndex":1}],"attributeIndices":[1]},{"lines":[{"functionIndex":2}],"attributeIndices":[2]}],
+        "stackTable":[{},{"locationIndices":[1,2]}]}}"#).unwrap();
+    let s = stacks(&v);
+    assert_eq!((s[0].frames.clone(), s[0].kernel.clone()), (vec!["main".to_string(), "exc_int3".to_string()], vec![false, true]));
+    let mut frames: Vec<String> = (0..300).map(|i| format!("f{i}")).collect();
+    frames.push("rb_next".into());
+    let mut kernel = vec![false; 300];
+    kernel.push(true);
+    let mut root = Node::default();
+    root.add_marked(&frames, &kernel, 1);
+    let json = root.json("x", MAX_FRAMES);
+    assert!(json.contains(r#""name":"rb_next","value":1,"kind":"kernel""#), "{json}");
+    assert_eq!(json.matches(r#""kind":"kernel""#).count(), 1);
 }
