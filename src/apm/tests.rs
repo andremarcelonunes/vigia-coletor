@@ -692,7 +692,8 @@ fn the_state_of_docker_says_what_is_missing_to_see_the_containers() {
     assert_eq!(docker_status("docker", &Access::Ok, None), "ok");
     assert_eq!(docker_status("docker", &Access::Absent, None), "sem Docker nesta máquina");
     assert_eq!(docker_status("no", &Access::Denied, Some(false)), "ok", "nothing is missing for what was not asked");
-    let host = include_str!("../../packaging/linux/vigia-beyla.yaml");
+    // No Windows o git entrega o arquivo com CRLF: a comparação abaixo é sobre linhas, não sobre o fim delas.
+    let host = &include_str!("../../packaging/linux/vigia-beyla.yaml").replace("\r\n", "\n");
     assert!(!beyla_sees_containers(host));
     assert!(beyla_sees_containers(&host.replace("      containers_only: true\n", "")));
     assert!(beyla_sees_containers("discovery:\n  # containers_only: true\n"));
